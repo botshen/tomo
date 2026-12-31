@@ -2,6 +2,7 @@ package room
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -126,5 +127,30 @@ func TestSpawnSubthreadWakeAndParentCardSync(t *testing.T) {
 	posted, err := svc.PostCrossAgentMessage(parent.ID, "worker", "Cache check complete: looks clean.")
 	if err != nil || posted.AuthorName != "worker" {
 		t.Fatalf("PostCrossAgentMessage failed: %v %+v", err, posted)
+	}
+}
+
+func TestRoomBusyRejectsConcurrentSend(t *testing.T) {
+	runner := runtime.NewMultiRunner(nil)
+	runner.DemoDelay = 40 * time.Millisecond
+	svc := NewService("", runner)
+	rm := svc.CreateRoom("FSM Guard Room", []model.Member{
+		{Alias: "bot", Engine: model.EngineDemo, IsSteward: true},
+	}, "")
+
+	if _, _, err := svc.SendMessage(context.Background(), rm.ID, "first turn", ""); err != nil {
+		t.Fatalf("first SendMessage failed: %v", err)
+	}
+	if _, _, err := svc.SendMessage(context.Background(), rm.ID, "second turn while busy", ""); !errors.Is(err, ErrRoomBusy) {
+		t.Fatalf("expected ErrRoomBusy during active turn, got: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := svc.WaitRoom(ctx, rm.ID); err != nil {
+		t.Fatalf("WaitRoom failed: %v", err)
+	}
+	if _, _, err := svc.SendMessage(context.Background(), rm.ID, "next turn after idle", ""); err != nil {
+		t.Fatalf("SendMessage after idle failed: %v", err)
 	}
 }

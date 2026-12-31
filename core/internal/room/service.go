@@ -22,6 +22,7 @@ import (
 var (
 	ErrRoomNotFound   = errors.New("room not found")
 	ErrMemberNotFound = errors.New("member not found")
+	ErrRoomBusy       = errors.New("room is currently processing a turn")
 )
 
 type persistedState struct {
@@ -561,6 +562,10 @@ func (s *Service) SendMessage(ctx context.Context, roomID, text, target string) 
 	if !ok {
 		s.mu.Unlock()
 		return model.Message{}, nil, ErrRoomNotFound
+	}
+	if s.active[roomID] > 0 {
+		s.mu.Unlock()
+		return model.Message{}, nil, ErrRoomBusy
 	}
 
 	now := time.Now()

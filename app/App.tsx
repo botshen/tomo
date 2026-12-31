@@ -1,4 +1,5 @@
 import { computed, effect, Image, mount, Scroll, signal, Text, View } from "nsh";
+import type { InputRef, ScrollEvent, ViewRef } from "nsh";
 import { Input, TextView } from "nsh/base";
 import tomoIcon from "./assets/icon.png";
 import {
@@ -20,6 +21,14 @@ import {
   updateAgent,
   updateMember,
 } from "./src/api";
+import {
+  canSendInState,
+  createInitialChatState,
+  isPhaseBusy,
+  resolveTurnRecipients,
+  transitionChatState,
+} from "./src/chatFsm";
+import type { ChatEvent, ChatRoomState } from "./src/chatFsm";
 import { AgentFormDialog } from "./src/components/AgentFormDialog";
 import { Avatar } from "./src/components/Avatar";
 import { Drawer } from "./src/components/Drawer";
@@ -94,7 +103,7 @@ export function App() {
   const rooms = signal<Room[]>([]);
   const activeView = signal<"chat" | "agents">("chat");
   const activeRoomId = signal<string>("");
-  const messagesByRoom = signal<Record<string, Message[]>>({});
+  const roomStates = signal<Record<string, ChatRoomState>>({});
 
   const draft = signal("");
   const target = signal(""); // "" = Steward, "all" = broadcast, or member_id
@@ -107,9 +116,53 @@ export function App() {
   const editingAgent = signal<AgentProfile | null>(null);
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
+  const pinnedToBottom = signal(true);
+  const pulseTick = signal(0);
+  const nowTick = signal(Date.now());
+
+  let bottomAnchorRef: ViewRef | null = null;
+  let composerInputRef: InputRef | null = null;
+  let lastRoomsFp = "";
+
+  const getRoomState = (roomId: string): ChatRoomState =>
+    roomStates()[roomId] ?? createInitialChatState();
+
+  const dispatchRoom = (roomId: string, event: ChatEvent) => {
+    const cur = getRoomState(roomId);
+    const res = transitionChatState(cur, event);
+    if (!res.changed) return res;
+    roomStates.update((prev) => ({ ...prev, [roomId]: res.state }));
+    return res;
+  };
+
+  const roomsFingerprint = (list: Room[]) =>
+    list
+      .map((r) => `${r.id}:${r.status}:${r.title}:${r.members.length}:${r.last_preview ?? ""}:${r.updated_at}`)
+      .join("|");
+
+  const scrollToBottom = (animated: boolean) => {
+    setTimeout(() => {
+      bottomAnchorRef?.reveal({ vertical: "end", animated });
+    }, 16);
+  };
+
+  const handleChatScroll = (e: ScrollEvent) => {
+    const dist = e.contentSize.height - (e.offset.y + e.size.height);
+    const nearBottom = dist <= 80 || e.contentSize.height <= e.size.height + 24;
+    if (pinnedToBottom() !== nearBottom) {
+      pinnedToBottom.set(nearBottom);
+    }
+  };
 
   const topRooms = computed(() => rooms().filter((r) => !r.parent_id));
   const activeRoom = computed(() => rooms().find((r) => r.id === activeRoomId()));
+  const activeRoomState = computed(() => {
+    const rm = activeRoom();
+    return rm ? getRoomState(rm.id) : createInitialChatState();
+  });
+  const activePhase = computed(() => activeRoomState().phase);
+  const roomBusy = computed(() => isPhaseBusy(activePhase()));
+  const canSendNow = computed(() => canSendInState(activeRoomState(), draft()));
   const primaryMember = computed(() => {
     const rm = activeRoom();
     if (!rm || rm.members.length === 0) return undefined;
@@ -124,10 +177,7 @@ export function App() {
     if (!rm) return [];
     return rooms().filter((r) => r.parent_id === rm.id);
   });
-  const activeMessages = computed(() => {
-    const rm = activeRoom();
-    return rm ? (messagesByRoom()[rm.id] ?? []) : [];
-  });
+  const activeMessages = computed(() => activeRoomState().messages);
   const existingAgentIds = computed(() => {
     const rm = activeRoom();
     return rm ? rm.members.map((m) => m.agent_id || m.id) : [];
@@ -144,7 +194,7 @@ export function App() {
     if (!connected() || !roomId) return;
     try {
       const list = await fetchMessages(roomId);
-      messagesByRoom.update((prev) => ({ ...prev, [roomId]: list }));
+      dispatchRoom(roomId, { type: "SERVER_SYNC", messages: list });
     } catch {
       // Keep local view intact if daemon restarts
     }
@@ -158,9 +208,14 @@ export function App() {
         fetchRooms(),
         rm ? fetchMessages(rm.id) : Promise.resolve(null),
       ]);
-      rooms.set(rms);
+      const nextFp = roomsFingerprint(rms);
+      if (nextFp !== lastRoomsFp) {
+        lastRoomsFp = nextFp;
+        rooms.set(rms);
+      }
       if (msgs && rm) {
-        messagesByRoom.update((prev) => ({ ...prev, [rm.id]: msgs }));
+        // FSM rejects SERVER_SYNC while submitting & skips no-op polls (zero scroll bounce!)
+        dispatchRoom(rm.id, { type: "SERVER_SYNC", messages: msgs });
       }
     } catch {
       // Ignore transient poll error
@@ -194,10 +249,12 @@ export function App() {
         }
         if (rms.length > 0) {
           const firstTop = rms.find((r) => !r.parent_id) ?? rms[0];
+          lastRoomsFp = roomsFingerprint(rms);
           activeRoomId.set(firstTop.id);
           const msgs = await fetchMessages(firstTop.id);
           if (alive) {
-            messagesByRoom.set({ [firstTop.id]: msgs });
+            dispatchRoom(firstTop.id, { type: "SERVER_SYNC", messages: msgs });
+            scrollToBottom(false);
           }
         }
       } catch {
@@ -209,29 +266,46 @@ export function App() {
     };
   });
 
-  // Live poll while any room/sub-thread is working or streaming
+  // Live poll driven directly by FSM state (110ms when busy, 2400ms when idle)
   effect(() => {
     if (!connected()) return;
     const anyWorking =
+      roomBusy() ||
       rooms().some((r) => r.status === "working") ||
-      activeMessages().some(
-        (m) =>
-          m.status === "waiting" ||
-          m.status === "streaming" ||
-          m.subthread_status === "working",
-      );
-    const interval = anyWorking ? 160 : 2400;
+      activeMessages().some((m) => m.subthread_status === "working");
+    const interval = anyWorking ? 110 : 2400;
     const timer = setInterval(() => {
       void refreshRoomsAndActive();
     }, interval);
     return () => clearInterval(timer);
   });
 
+  // Animated 3-dot pulse + live elapsed timer ONLY while FSM is busy
+  effect(() => {
+    if (!roomBusy()) return;
+    nowTick.set(Date.now());
+    const timer = setInterval(() => {
+      pulseTick.update((n) => (n + 1) % 3);
+      nowTick.set(Date.now());
+    }, 320);
+    return () => clearInterval(timer);
+  });
+
+  // Auto-follow bottom ONLY when message fingerprint actually changes and user is pinned to bottom
+  effect(() => {
+    const rmId = activeRoomId();
+    const fp = activeRoomState().fingerprint;
+    if (activeView() !== "chat" || !rmId || fp === "0") return;
+    if (!pinnedToBottom()) return;
+    scrollToBottom(false);
+  });
+
   const selectRoom = (roomId: string) => {
     activeView.set("chat");
     activeRoomId.set(roomId);
     target.set("");
-    void refreshActiveMessages(roomId);
+    pinnedToBottom.set(true);
+    void refreshActiveMessages(roomId).then(() => scrollToBottom(false));
   };
 
   const toggleLocale = async () => {
@@ -328,7 +402,7 @@ export function App() {
         try {
           const rm = await createRoom(title, agentIds);
           rooms.update((prev) => [rm, ...prev]);
-          messagesByRoom.update((prev) => ({ ...prev, [rm.id]: [] }));
+          dispatchRoom(rm.id, { type: "SERVER_SYNC", messages: [] });
           selectRoom(rm.id);
           return;
         } catch {
@@ -348,7 +422,7 @@ export function App() {
         updated_at: new Date().toISOString(),
       };
       rooms.update((prev) => [localRoom, ...prev]);
-      messagesByRoom.update((prev) => ({ ...prev, [localId]: [] }));
+      dispatchRoom(localId, { type: "SERVER_SYNC", messages: [] });
       selectRoom(localId);
     } else {
       const rm = activeRoom();
@@ -434,10 +508,10 @@ export function App() {
           prompt: initialPrompt,
         });
         rooms.update((prev) => [res.subthread, ...prev]);
-        messagesByRoom.update((prev) => ({
-          ...prev,
-          [rm.id]: [...(prev[rm.id] ?? []), res.card],
-        }));
+        dispatchRoom(rm.id, {
+          type: "SERVER_SYNC",
+          messages: [...getRoomState(rm.id).messages, res.card],
+        });
         if (!initialPrompt) {
           selectRoom(res.subthread.id);
         }
@@ -481,10 +555,13 @@ export function App() {
       created_at: now,
     };
     rooms.update((prev) => [subRoom, ...prev]);
-    messagesByRoom.update((prev) => ({
-      ...prev,
-      [rm.id]: [...(prev[rm.id] ?? []), card],
-      [subId]: [
+    dispatchRoom(rm.id, {
+      type: "SERVER_SYNC",
+      messages: [...getRoomState(rm.id).messages, card],
+    });
+    dispatchRoom(subId, {
+      type: "SERVER_SYNC",
+      messages: [
         {
           id: `msg_sys_${Date.now()}`,
           room_id: subId,
@@ -495,61 +572,97 @@ export function App() {
           created_at: now,
         },
       ],
-    }));
+    });
   };
 
   const handleSend = async () => {
     const rm = activeRoom();
+    composerInputRef?.commitComposition();
     const content = draft().trim();
-    if (!rm || !content) return;
-    draft.set("");
+    if (!rm) return;
 
-    if (connected()) {
-      try {
-        const res = await sendMessage(rm.id, content, target());
-        messagesByRoom.update((prev) => ({
-          ...prev,
-          [rm.id]: [...(prev[rm.id] ?? []), res.user_message, ...res.bot_messages],
-        }));
-        setTimeout(() => void refreshRoomsAndActive(), 120);
-        return;
-      } catch (err) {
-        const now = new Date().toISOString();
-        messagesByRoom.update((prev) => ({
-          ...prev,
-          [rm.id]: [
-            ...(prev[rm.id] ?? []),
-            {
-              id: `msg_err_${Date.now()}`,
-              room_id: rm.id,
-              author_kind: "system",
-              author_name: "Tomo",
-              content: `发送失败：${String(err)}`,
-              status: "error",
-              created_at: now,
-            },
-          ],
-        }));
-        return;
-      }
+    // Strict FSM guard: blocks duplicate sends while submitting / waiting / streaming!
+    if (!canSendInState(getRoomState(rm.id), content)) return;
+
+    const chosenTarget = target();
+    const now = new Date().toISOString();
+    const optUserMsg: Message = {
+      id: `opt_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      room_id: rm.id,
+      author_kind: "user",
+      author_name: "You",
+      content,
+      status: "done",
+      created_at: now,
+    };
+
+    if (!connected()) {
+      draft.set("");
+      pinnedToBottom.set(true);
+      dispatchRoom(rm.id, {
+        type: "SERVER_SYNC",
+        messages: [...getRoomState(rm.id).messages, optUserMsg],
+      });
+      scrollToBottom(true);
+      return;
     }
 
-    const now = new Date().toISOString();
-    messagesByRoom.update((prev) => ({
-      ...prev,
-      [rm.id]: [
-        ...(prev[rm.id] ?? []),
-        {
-          id: `msg_u_${Date.now()}`,
-          room_id: rm.id,
-          author_kind: "user",
-          author_name: "You",
-          content,
-          status: "done",
-          created_at: now,
-        },
-      ],
+    const recipients = resolveTurnRecipients(rm.members, chosenTarget);
+    const botPlaceholders: Message[] = recipients.map((m, idx) => ({
+      id: `opt_b_${Date.now()}_${idx}`,
+      room_id: rm.id,
+      author_kind: "bot",
+      member_id: m.id,
+      author_name: m.alias,
+      avatar_color: m.avatar_color,
+      avatar_glyph: m.avatar_glyph,
+      is_steward: m.is_steward,
+      engine: m.engine,
+      model: m.model,
+      content: "",
+      stage: tr().waitingDefault,
+      status: "waiting",
+      created_at: now,
     }));
+
+    // FSM transition: idle | error -> submitting (0ms optimistic user + loading bubble)
+    const reqRes = dispatchRoom(rm.id, {
+      type: "SEND_REQUEST",
+      userMsg: optUserMsg,
+      botPlaceholders,
+    });
+    if (reqRes.rejected) return;
+
+    draft.set("");
+    pinnedToBottom.set(true);
+    scrollToBottom(true);
+
+    try {
+      const res = await sendMessage(rm.id, content, chosenTarget);
+      // FSM transition: submitting -> waiting | streaming | idle
+      dispatchRoom(rm.id, {
+        type: "SEND_ACCEPTED",
+        userMsg: res.user_message,
+        botMsgs: res.bot_messages,
+      });
+      setTimeout(() => void refreshRoomsAndActive(), 90);
+    } catch (err) {
+      // FSM transition: submitting -> error
+      dispatchRoom(rm.id, {
+        type: "SEND_FAILED",
+        error: String(err),
+        errorMsg: {
+          id: `msg_err_${Date.now()}`,
+          room_id: rm.id,
+          author_kind: "system",
+          author_name: "Tomo",
+          content: `发送失败：${String(err)}`,
+          status: "error",
+          created_at: new Date().toISOString(),
+        },
+      });
+      scrollToBottom(true);
+    }
   };
 
   return (
@@ -919,7 +1032,12 @@ export function App() {
           </View>
 
           {/* Message timeline */}
-          <Scroll class="flex-1 overflow-hidden px-6" contentClass="gap-4 py-4">
+          <Scroll
+            onScroll={handleChatScroll}
+            scrollEventThrottle={60}
+            class="flex-1 overflow-hidden px-6"
+            contentClass="gap-4 py-4"
+          >
             {activeMessages().map((msg) => {
               if (msg.author_kind === "system") {
                 return (
@@ -988,9 +1106,17 @@ export function App() {
                 );
               }
 
-              const isWaiting = msg.status === "waiting" && !msg.content && !msg.thinking;
+              const isPendingReply =
+                (msg.status === "waiting" || msg.status === "streaming") && !msg.content;
+              const isStreamingText = msg.status === "streaming" && Boolean(msg.content);
               const showThinking = Boolean(expandedThinking()[msg.id]);
               const meta = formatMeta(msg);
+              const tick = pulseTick();
+              const startedAt = Date.parse(msg.created_at);
+              const liveSec =
+                isPendingReply && Number.isFinite(startedAt)
+                  ? Math.max(0.1, (nowTick() - startedAt) / 1000).toFixed(1)
+                  : "";
 
               return (
                 <View class="flex-row items-start gap-2.5">
@@ -1014,10 +1140,30 @@ export function App() {
                     </View>
 
                     <View class="px-3.5 py-2.5 rounded-2xl bg-[#F4F5F7] border border-[#E7E9EE] gap-1.5">
-                      {isWaiting ? (
-                        <Text class="text-sm text-muted-foreground">
-                          ◌ {msg.stage || tr().waitingDefault}
-                        </Text>
+                      {isPendingReply ? (
+                        <View class="flex-row items-center gap-2 py-0.5">
+                          <View class="flex-row items-center gap-1">
+                            <View
+                              class={`w-1.5 h-1.5 rounded-full ${
+                                tick === 0 ? "bg-primary" : "bg-primary/30"
+                              }`}
+                            />
+                            <View
+                              class={`w-1.5 h-1.5 rounded-full ${
+                                tick === 1 ? "bg-primary" : "bg-primary/30"
+                              }`}
+                            />
+                            <View
+                              class={`w-1.5 h-1.5 rounded-full ${
+                                tick === 2 ? "bg-primary" : "bg-primary/30"
+                              }`}
+                            />
+                          </View>
+                          <Text class="text-xs text-muted-foreground">
+                            {msg.stage || tr().waitingDefault}
+                            {liveSec ? ` · ${liveSec}s` : ""}
+                          </Text>
+                        </View>
                       ) : null}
 
                       {msg.thinking ? (
@@ -1055,6 +1201,13 @@ export function App() {
                       ) : null}
                     </View>
 
+                    {isStreamingText ? (
+                      <View class="flex-row items-center gap-1.5 pl-1">
+                        <View class="w-1.5 h-1.5 rounded-full bg-primary" />
+                        <Text class="text-xs text-muted-foreground">{tr().streamingHint}</Text>
+                      </View>
+                    ) : null}
+
                     {msg.status === "done" && meta ? (
                       <Text class="text-xs text-muted-foreground pl-1">{meta}</Text>
                     ) : null}
@@ -1062,10 +1215,31 @@ export function App() {
                 </View>
               );
             })}
+            <View
+              ref={(el) => {
+                bottomAnchorRef = el;
+              }}
+              class="h-2"
+            />
           </Scroll>
 
           {/* Bottom recipient bar + pill composer + micro-toolbar */}
           <View class="shrink-0 px-6 pb-3.5 pt-1 gap-2">
+            {!pinnedToBottom() && activeMessages().length > 0 ? (
+              <View class="items-center">
+                <View
+                  role="button"
+                  accessibilityLabel={tr().backToBottom}
+                  onPress={() => {
+                    pinnedToBottom.set(true);
+                    scrollToBottom(true);
+                  }}
+                  class="px-3 h-7 rounded-full bg-background border border-border shadow-sm items-center justify-center active:bg-muted"
+                >
+                  <Text class="text-xs font-medium text-primary">{tr().backToBottom}</Text>
+                </View>
+              </View>
+            ) : null}
             {(activeRoom()?.members.length ?? 0) > 1 ? (
               <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <View class="flex-row flex-wrap items-center gap-1.5">
@@ -1118,11 +1292,24 @@ export function App() {
               </View>
             ) : null}
 
-            <View class="flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full bg-background border border-border shadow-sm">
+            <View
+              class={`flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full border shadow-sm ${
+                roomBusy()
+                  ? "bg-muted/50 border-border/70"
+                  : "bg-background border-border"
+              }`}
+            >
               <View class="flex-1">
                 <Input
+                  ref={(el) => {
+                    composerInputRef = el;
+                  }}
                   value={draft()}
-                  placeholder={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
+                  placeholder={
+                    roomBusy()
+                      ? tr().composerBusy
+                      : tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")
+                  }
                   submitBehavior="submit"
                   onChange={({ value }) => draft.set(value)}
                   onSubmit={() => void handleSend()}
@@ -1132,17 +1319,18 @@ export function App() {
               <View
                 role="button"
                 accessibilityLabel="Send"
+                accessibilityState={{ disabled: !canSendNow() }}
                 onPress={() => void handleSend()}
                 class={`w-8 h-8 rounded-full items-center justify-center ${
-                  draft().trim() ? "bg-primary active:bg-primary/90" : "bg-muted"
+                  canSendNow() ? "bg-primary active:bg-primary/90" : "bg-muted"
                 }`}
               >
                 <Text
                   class={`text-sm font-bold ${
-                    draft().trim() ? "text-primary-foreground" : "text-muted-foreground"
+                    canSendNow() ? "text-primary-foreground" : "text-muted-foreground"
                   }`}
                 >
-                  ↑
+                  {roomBusy() ? "…" : "↑"}
                 </Text>
               </View>
             </View>

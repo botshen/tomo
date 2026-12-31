@@ -286,6 +286,10 @@ func (s *Server) routes() {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -314,6 +318,10 @@ func (s *Server) routes() {
 		rm, err := s.rooms.AddMembers(id, members)
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
@@ -409,6 +417,10 @@ func (s *Server) routes() {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			writeErr(w, http.StatusGatewayTimeout, err.Error())
 			return
@@ -430,6 +442,10 @@ func (s *Server) routes() {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -441,6 +457,10 @@ func (s *Server) routes() {
 		msgs, err := s.rooms.ListMessages(r.PathValue("id"))
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
 		if msgs == nil {
@@ -461,6 +481,10 @@ func (s *Server) routes() {
 		userMsg, botMsgs, err := s.rooms.SendMessage(context.Background(), r.PathValue("id"), body.Content, strings.TrimSpace(body.Target))
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if errors.Is(err, room.ErrRoomBusy) {
+			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
 		if err != nil {
