@@ -69,10 +69,12 @@ export function fallbackStarterRoom(): { room: Room; messages: Message[] } {
   const now = new Date().toISOString();
   const room: Room = {
     id: "room_local_welcome",
+    kind: "group",
     title: "欢迎小队",
     steward_id: "mem_lead",
     handoff_budget: 0,
-    last_preview: "点下方 @所有人 或左上角「新建群聊」接入本机真实模型！",
+    status: "idle",
+    last_preview: "点下方 @所有人 或「⚡ 唤起子区」开启独立单聊！",
     updated_at: now,
     members: [
       {
@@ -80,7 +82,7 @@ export function fallbackStarterRoom(): { room: Room; messages: Message[] } {
         alias: "tomo-lead",
         engine: "demo",
         model: "tomo-demo-fast",
-        soul: "友好简洁的群总管，擅长拆解任务并协调成员。",
+        soul: "友好简洁的群总管，擅长拆解任务并唤起子区交给成员执行。",
         avatar_color: "#22C55E",
         avatar_glyph: "◉",
         is_steward: true,
@@ -103,7 +105,7 @@ export function fallbackStarterRoom(): { room: Room; messages: Message[] } {
       room_id: room.id,
       author_kind: "system",
       author_name: "Tomo",
-      content: "欢迎使用 Tomo！当前为内置演示小队，点左上角「+ 新建群聊」即可拉入你本机真实的 Codex / Claude / Pi / Antigravity / OpenAI 模型。",
+      content: "欢迎使用 Tomo！点击「+ 新建群聊」拉入本机真实模型，或点「⚡ 唤起子区」为任意成员开启独立单聊子区。",
       status: "done",
       created_at: now,
     },
@@ -176,6 +178,16 @@ export async function inviteMembers(roomId: string, members: Omit<Member, "id">[
     body: JSON.stringify({ members }),
   });
   return data.room;
+}
+
+export async function spawnSubthread(
+  parentId: string,
+  payload: { member_id?: string; alias?: string; title?: string; prompt?: string },
+): Promise<{ subthread: Room; card: Message }> {
+  return reqJSON<{ subthread: Room; card: Message }>(`/api/rooms/${parentId}/subthreads`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function updateMember(

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 	"tomo.dev/core/internal/room"
 )
 
-// Server exposes Tomo's REST and SSE HTTP API.
+// Server exposes Tomo's REST and SSE HTTP API for both the NSH client and the `tomo` CLI.
 type Server struct {
 	rooms *room.Service
 	cfg   *config.Store
@@ -48,7 +49,7 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"service": "tomod",
-			"version": "0.1.0",
+			"version": "0.2.0",
 		})
 	})
 
@@ -99,8 +100,9 @@ func (s *Server) routes() {
 	})
 
 	s.mux.HandleFunc("GET /api/rooms", func(w http.ResponseWriter, r *http.Request) {
+		parentID := strings.TrimSpace(r.URL.Query().Get("parent_id"))
 		writeJSON(w, http.StatusOK, map[string]any{
-			"rooms": s.rooms.ListRooms(),
+			"rooms": s.rooms.ListRooms(parentID),
 		})
 	})
 
@@ -177,6 +179,91 @@ func (s *Server) routes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
+	})
+
+	// Spawn a child sub-thread (independent single-agent direct session) under room {id}.
+	s.mux.HandleFunc("POST /api/rooms/{id}/subthreads", func(w http.ResponseWriter, r *http.Request) {
+		parentID := r.PathValue("id")
+		var body struct {
+			MemberID   string           `json:"member_id"`
+			Alias      string           `json:"alias"`
+			Engine     model.EngineKind `json:"engine"`
+			EndpointID string           `json:"endpoint_id"`
+			Model      string           `json:"model"`
+			Soul       string           `json:"soul"`
+			Title      string           `json:"title"`
+			Prompt     string           `json:"prompt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		child, card, err := s.rooms.SpawnSubthread(context.Background(), parentID, room.SpawnSubthreadRequest{
+			MemberID:   body.MemberID,
+			Alias:      body.Alias,
+			Engine:     body.Engine,
+			EndpointID: body.EndpointID,
+			Model:      body.Model,
+			Soul:       body.Soul,
+			Title:      body.Title,
+			Prompt:     body.Prompt,
+		})
+		if errors.Is(err, room.ErrRoomNotFound) || errors.Is(err, room.ErrMemberNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"subthread": child,
+			"card":      card,
+		})
+	})
+
+	// Block until room {id} finishes all in-flight turns (used by `tomo wait <id>`).
+	s.mux.HandleFunc("GET /api/rooms/{id}/wait", func(w http.ResponseWriter, r *http.Request) {
+		sec := 120
+		if raw := r.URL.Query().Get("timeout"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 600 {
+				sec = n
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(sec)*time.Second)
+		defer cancel()
+		rm, err := s.rooms.WaitRoom(ctx, r.PathValue("id"))
+		if errors.Is(err, room.ErrRoomNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusGatewayTimeout, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
+	})
+
+	// Cross-agent post into a room (used by `tomo post <room_id> "..."`).
+	s.mux.HandleFunc("POST /api/rooms/{id}/post", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Author  string `json:"author"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		msg, err := s.rooms.PostCrossAgentMessage(r.PathValue("id"), body.Author, body.Content)
+		if errors.Is(err, room.ErrRoomNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"message": msg})
 	})
 
 	s.mux.HandleFunc("GET /api/rooms/{id}/messages", func(w http.ResponseWriter, r *http.Request) {

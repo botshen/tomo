@@ -1,4 +1,5 @@
 export type EngineKind = "demo" | "codex" | "claude" | "pi" | "agy" | "openai" | "ollama";
+export type RoomKind = "group" | "direct" | "subthread";
 
 export interface CLIStatus {
   engine: EngineKind;
@@ -49,11 +50,15 @@ export interface Member {
 
 export interface Room {
   id: string;
+  kind: RoomKind;
+  parent_id?: string;
+  owner_member_id?: string;
   title: string;
   members: Member[];
   steward_id?: string;
   handoff_budget: number;
   work_dir?: string;
+  status: string; // "idle" | "working" | "done" | "error"
   last_preview?: string;
   updated_at: string;
 }
@@ -63,7 +68,7 @@ export type MessageStatus = "waiting" | "streaming" | "done" | "error";
 export interface Message {
   id: string;
   room_id: string;
-  author_kind: "user" | "bot" | "system";
+  author_kind: "user" | "bot" | "system" | "subthread";
   member_id?: string;
   author_name: string;
   avatar_color?: string;
@@ -79,5 +84,8 @@ export interface Message {
   elapsed_ms?: number;
   completion_tokens?: number;
   tps?: number;
+  subthread_id?: string;
+  subthread_title?: string;
+  subthread_status?: string;
   created_at: string;
 }

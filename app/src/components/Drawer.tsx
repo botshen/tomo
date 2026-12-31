@@ -6,8 +6,11 @@ import type { Member, Room } from "../types";
 
 interface DrawerProps {
   room: () => Room | undefined;
+  subthreads: () => Room[];
   onClose: () => void;
   onInvite: () => void;
+  onOpenSubthread: (roomId: string) => void;
+  onSpawnSubthread: (member: Member) => void;
   onSetSteward: (memberId: string) => void;
   onSaveSoul: (memberId: string, soul: string) => void;
 }
@@ -30,8 +33,8 @@ export function Drawer(props: DrawerProps) {
   if (!rm) return null;
 
   return (
-    <View class="w-[300px] h-full border-l border-border bg-background flex-col">
-      <View class="h-12 px-4 flex-row items-center justify-between border-b border-border/70">
+    <View class="w-[304px] h-full border-l border-border bg-background flex-col">
+      <View class="shrink-0 h-12 px-4 flex-row items-center justify-between border-b border-border/70">
         <Text class="text-sm font-semibold text-foreground">{tr().roomInfo}</Text>
         <View
           role="button"
@@ -43,7 +46,7 @@ export function Drawer(props: DrawerProps) {
         </View>
       </View>
 
-      <Scroll class="flex-1 px-4 py-3" contentClass="gap-4 pb-6">
+      <Scroll class="flex-1 overflow-hidden px-4" contentClass="gap-4 py-3 pb-6">
         {/* Room summary */}
         <View class="items-center gap-2 py-2">
           <View class="flex-row items-center gap-1.5">
@@ -55,19 +58,55 @@ export function Drawer(props: DrawerProps) {
           <Text class="text-xs text-muted-foreground">{tr().membersCount(rm.members.length)}</Text>
         </View>
 
+        {/* Active child sub-threads of this room */}
+        {props.subthreads().length > 0 ? (
+          <View class="gap-2">
+            <Text class="text-xs font-semibold text-muted-foreground">
+              {tr().subthreadsHeader(props.subthreads().length)}
+            </Text>
+            {props.subthreads().map((sub) => {
+              const owner = sub.members[0];
+              return (
+                <View
+                  role="button"
+                  onPress={() => props.onOpenSubthread(sub.id)}
+                  class="flex-row items-center gap-2 px-2.5 py-2 rounded-xl bg-accent/60 border border-primary/25 active:bg-accent"
+                >
+                  <Avatar
+                    color={owner?.avatar_color ?? "#3B82F6"}
+                    glyph={owner?.avatar_glyph ?? "◈"}
+                    size={22}
+                  />
+                  <View class="flex-1 gap-0.5">
+                    <Text class="text-xs font-medium text-foreground line-clamp-1">
+                      {sub.title}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground line-clamp-1">
+                      {sub.last_preview || owner?.alias || tr().subthreadBadge}
+                    </Text>
+                  </View>
+                  <Text class="text-xs font-medium text-primary">›</Text>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+
         {/* Members roster */}
         <View class="gap-2">
           <View class="flex-row items-center justify-between">
             <Text class="text-xs font-semibold text-muted-foreground">
               {tr().membersHeader(rm.members.length)}
             </Text>
-            <View
-              role="button"
-              onPress={props.onInvite}
-              class="px-2.5 h-6 rounded-md bg-accent items-center justify-center"
-            >
-              <Text class="text-xs font-medium text-primary">{tr().inviteShort}</Text>
-            </View>
+            {!rm.parent_id ? (
+              <View
+                role="button"
+                onPress={props.onInvite}
+                class="px-2.5 h-6 rounded-md bg-accent items-center justify-center"
+              >
+                <Text class="text-xs font-medium text-primary">{tr().inviteShort}</Text>
+              </View>
+            ) : null}
           </View>
 
           {rm.members.map((m) => {
@@ -131,7 +170,14 @@ export function Drawer(props: DrawerProps) {
                     </View>
                   </View>
                 ) : (
-                  <View class="flex-row items-center gap-2">
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <View
+                      role="button"
+                      onPress={() => props.onSpawnSubthread(m)}
+                      class="px-2 h-6 rounded-md bg-accent border border-primary/25 items-center justify-center"
+                    >
+                      <Text class="text-xs font-medium text-primary">{tr().spawnSubthreadShort}</Text>
+                    </View>
                     <View
                       role="button"
                       onPress={() => startEdit(m)}
@@ -139,7 +185,7 @@ export function Drawer(props: DrawerProps) {
                     >
                       <Text class="text-xs text-foreground">{tr().editSoul}</Text>
                     </View>
-                    {!m.is_steward ? (
+                    {!m.is_steward && !rm.parent_id ? (
                       <View
                         role="button"
                         onPress={() => props.onSetSteward(m.id)}

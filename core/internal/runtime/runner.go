@@ -87,7 +87,20 @@ func buildPrompt(req Request) string {
 		b.WriteString("\n\n")
 	}
 	if req.Member.IsSteward && len(req.Room.Members) > 1 {
-		b.WriteString("You are the Steward in a Tomo multi-AI group chat. Reply naturally and concisely.\n\n")
+		var peers []string
+		for _, m := range req.Room.Members {
+			if m.ID != req.Member.ID {
+				peers = append(peers, fmt.Sprintf("@%s (%s)", m.Alias, m.Engine))
+			}
+		}
+		b.WriteString("You are the Steward of this Tomo group chat.\n")
+		if len(peers) > 0 {
+			b.WriteString("Other members in this group: " + strings.Join(peers, ", ") + ".\n")
+			b.WriteString("If a task benefits from delegating to another member in their own sub-thread, you may run the `tomo` CLI:\n")
+			b.WriteString("  tomo spawn --parent \"$TOMO_SESSION_ID\" --member <alias> --title \"<short title>\" --prompt \"<task>\" --wait\n")
+			b.WriteString("  tomo read <subthread_id>\n")
+			b.WriteString("Only spawn sub-threads when genuinely helpful; for casual messages reply directly and concisely.\n\n")
+		}
 	}
 	// Include last few turns of conversation context for multi-turn continuity.
 	var recent []model.Message
@@ -111,6 +124,25 @@ func buildPrompt(req Request) string {
 	return b.String()
 }
 
+func attachTomoEnv(cmd *exec.Cmd, req Request) {
+	env := os.Environ()
+	apiURL := strings.TrimSpace(os.Getenv("TOMO_API_URL"))
+	if apiURL == "" {
+		addr := strings.TrimSpace(os.Getenv("TOMO_ADDR"))
+		if addr == "" {
+			addr = "127.0.0.1:4789"
+		}
+		apiURL = "http://" + addr
+	}
+	env = append(env,
+		"TOMO_API_URL="+apiURL,
+		"TOMO_SESSION_ID="+req.Room.ID,
+		"TOMO_PARENT_ID="+req.Room.ParentID,
+		"TOMO_MEMBER_ALIAS="+req.Member.Alias,
+	)
+	cmd.Env = env
+}
+
 // runPi streams real NDJSON events from `pi --mode json --no-session -p`.
 func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	bin := discover.FindBinary("pi")
@@ -127,6 +159,7 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	args = append(args, buildPrompt(req))
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	attachTomoEnv(cmd, req)
 	if req.Room.WorkDir != "" {
 		cmd.Dir = req.Room.WorkDir
 	}
@@ -206,6 +239,7 @@ func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk
 	args = append(args, buildPrompt(req))
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	attachTomoEnv(cmd, req)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return Result{}, err

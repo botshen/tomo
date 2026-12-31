@@ -22,7 +22,6 @@ func TestParallelFanOutAndTPS(t *testing.T) {
 		t.Fatalf("unexpected room setup: %+v", rm)
 	}
 
-	// @all fans out to both members concurrently
 	_, bots, err := svc.SendMessage(context.Background(), rm.ID, "@all hello team", "")
 	if err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
@@ -31,21 +30,22 @@ func TestParallelFanOutAndTPS(t *testing.T) {
 		t.Fatalf("expected 2 concurrent bot replies, got %d", len(bots))
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		msgs, _ := svc.ListMessages(rm.ID)
-		doneCount := 0
-		for _, m := range msgs {
-			if m.AuthorKind == "bot" && m.Status == model.StatusDone && m.Content != "" && m.TPS > 0 {
-				doneCount++
-			}
-		}
-		if doneCount == 2 {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := svc.WaitRoom(ctx, rm.ID); err != nil {
+		t.Fatalf("WaitRoom failed: %v", err)
 	}
-	t.Fatalf("timed out waiting for parallel bot replies with TPS")
+
+	msgs, _ := svc.ListMessages(rm.ID)
+	doneCount := 0
+	for _, m := range msgs {
+		if m.AuthorKind == "bot" && m.Status == model.StatusDone && m.Content != "" && m.TPS > 0 {
+			doneCount++
+		}
+	}
+	if doneCount != 2 {
+		t.Fatalf("expected 2 done replies with TPS, got %d", doneCount)
+	}
 }
 
 func TestStewardDefaultRoutingAndSoul(t *testing.T) {
@@ -66,12 +66,65 @@ func TestStewardDefaultRoutingAndSoul(t *testing.T) {
 		t.Fatalf("soul not saved")
 	}
 
-	// No @mention routes exclusively to Steward
 	_, bots, err := svc.SendMessage(context.Background(), rm.ID, "status check", "")
 	if err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	if len(bots) != 1 || bots[0].MemberID != rm.StewardID {
 		t.Fatalf("expected only steward to reply, got %+v", bots)
+	}
+}
+
+func TestSpawnSubthreadWakeAndParentCardSync(t *testing.T) {
+	runner := &runtime.MultiRunner{DemoDelay: 2 * time.Millisecond}
+	svc := NewService(t.TempDir(), runner)
+
+	parent := svc.CreateRoom("Main Group", []model.Member{
+		{Alias: "steward", Engine: model.EngineDemo, Model: "demo-1", IsSteward: true},
+		{Alias: "worker", Engine: model.EngineDemo, Model: "demo-2"},
+	}, "")
+
+	child, card, err := svc.SpawnSubthread(context.Background(), parent.ID, SpawnSubthreadRequest{
+		Alias:  "worker",
+		Title:  "Investigate cache",
+		Prompt: "check memory footprint",
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubthread failed: %v", err)
+	}
+	if child.Kind != model.RoomKindSubthread || child.ParentID != parent.ID {
+		t.Fatalf("unexpected child room: %+v", child)
+	}
+	if card.AuthorKind != "subthread" || card.SubthreadID != child.ID {
+		t.Fatalf("unexpected parent card: %+v", card)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	waited, err := svc.WaitRoom(ctx, child.ID)
+	if err != nil {
+		t.Fatalf("WaitRoom on child failed: %v", err)
+	}
+	if waited.Status != "done" {
+		t.Fatalf("expected child status done, got %q", waited.Status)
+	}
+
+	// Verify parent sub-thread card synced to "done" with real child preview!
+	parentMsgs, _ := svc.ListMessages(parent.ID)
+	var synced *model.Message
+	for i := range parentMsgs {
+		if parentMsgs[i].SubthreadID == child.ID {
+			synced = &parentMsgs[i]
+			break
+		}
+	}
+	if synced == nil || synced.SubthreadStatus != "done" || synced.Content == "" {
+		t.Fatalf("parent subthread card did not sync: %+v", synced)
+	}
+
+	// Verify cross-agent post back into parent room
+	posted, err := svc.PostCrossAgentMessage(parent.ID, "worker", "Cache check complete: looks clean.")
+	if err != nil || posted.AuthorName != "worker" {
+		t.Fatalf("PostCrossAgentMessage failed: %v %+v", err, posted)
 	}
 }

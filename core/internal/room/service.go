@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,12 +29,26 @@ type persistedState struct {
 	Messages map[string][]model.Message `json:"messages"`
 }
 
-// Service manages rooms, member rosters, routing, parallel streaming, and SSE subscribers.
+// SpawnSubthreadRequest configures a new child direct session under a parent room.
+type SpawnSubthreadRequest struct {
+	MemberID   string
+	Alias      string
+	Engine     model.EngineKind
+	EndpointID string
+	Model      string
+	Soul       string
+	Title      string
+	Prompt     string
+}
+
+// Service manages the unified Session tree (direct chats, groups, child sub-threads),
+// parallel bot execution, cross-agent waking, and live SSE broadcasts.
 type Service struct {
 	mu       sync.RWMutex
 	rooms    map[string]model.Room
 	messages map[string][]model.Message
 	subs     map[string]map[chan model.StreamEvent]struct{}
+	active   map[string]int // in-flight bot turns per room
 	runner   runtime.Runner
 	stateDir string
 }
@@ -47,6 +62,7 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		rooms:    make(map[string]model.Room),
 		messages: make(map[string][]model.Message),
 		subs:     make(map[string]map[chan model.StreamEvent]struct{}),
+		active:   make(map[string]int),
 		runner:   runner,
 		stateDir: stateDir,
 	}
@@ -65,7 +81,7 @@ func (s *Service) seedStarterRoomLocked() {
 		Alias:       "tomo-lead",
 		Engine:      model.EngineDemo,
 		Model:       "tomo-demo-fast",
-		Soul:        "Helpful, concise Steward who breaks down work clearly.",
+		Soul:        "友好简洁的群总管，擅长拆解任务并唤起子区交给成员执行。",
 		AvatarColor: "#22C55E",
 		AvatarGlyph: "◉",
 		IsSteward:   true,
@@ -75,16 +91,18 @@ func (s *Service) seedStarterRoomLocked() {
 		Alias:       "tomo-spark",
 		Engine:      model.EngineDemo,
 		Model:       "tomo-demo-creative",
-		Soul:        "Creative systems thinker who suggests clean alternatives.",
+		Soul:        "富有创意的系统架构师，负责深入调研和方案设计。",
 		AvatarColor: "#3B82F6",
 		AvatarGlyph: "✦",
 	}
 	rm := model.Room{
 		ID:          newID("room"),
-		Title:       "Welcome Squad",
+		Kind:        model.RoomKindGroup,
+		Title:       "欢迎小队",
 		Members:     []model.Member{m1, m2},
 		StewardID:   m1.ID,
-		LastPreview: "Pick @all or any bot below to start chatting!",
+		Status:      "idle",
+		LastPreview: "试试 @所有人 并发群聊，或点击成员「唤起子区」开启独立单聊！",
 		UpdatedAt:   now,
 	}
 	s.rooms[rm.ID] = rm
@@ -94,19 +112,22 @@ func (s *Service) seedStarterRoomLocked() {
 			RoomID:     rm.ID,
 			AuthorKind: "system",
 			AuthorName: "Tomo",
-			Content:    "Welcome to Tomo! Try sending a message to @all to see parallel streaming with live tok/s, or click + to invite more bots.",
+			Content:    "欢迎使用 Tomo！点左上角「+ 新建群聊」拉入本机真实 Codex / Claude / Pi / Antigravity / OpenAI 模型，或点下方成员旁的「⚡ 子区」为任意 Agent 唤起独立子区单聊。",
 			Status:     model.StatusDone,
 			CreatedAt:  now,
 		},
 	}
 }
 
-// ListRooms returns all rooms sorted by most recently updated.
-func (s *Service) ListRooms() []model.Room {
+// ListRooms returns rooms (all if parentFilter == "", or only children of parentFilter).
+func (s *Service) ListRooms(parentFilter string) []model.Room {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]model.Room, 0, len(s.rooms))
 	for _, r := range s.rooms {
+		if parentFilter != "" && r.ParentID != parentFilter {
+			continue
+		}
 		out = append(out, cloneRoom(r))
 	}
 	slices.SortFunc(out, func(a, b model.Room) int {
@@ -121,7 +142,18 @@ func (s *Service) ListRooms() []model.Room {
 	return out
 }
 
-// CreateRoom creates a new single-bot or multi-bot room.
+// GetRoom returns a single room by ID.
+func (s *Service) GetRoom(roomID string) (model.Room, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rm, ok := s.rooms[roomID]
+	if !ok {
+		return model.Room{}, false
+	}
+	return cloneRoom(rm), true
+}
+
+// CreateRoom creates a new top-level single-bot direct chat or multi-bot group chat.
 func (s *Service) CreateRoom(title string, members []model.Member, workDir string) model.Room {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,16 +186,23 @@ func (s *Service) CreateRoom(title string, members []model.Member, workDir strin
 		if len(names) > 0 {
 			title = strings.Join(names, "、")
 		} else {
-			title = "New Room"
+			title = "新会话"
 		}
+	}
+
+	kind := model.RoomKindGroup
+	if len(cleanMembers) <= 1 {
+		kind = model.RoomKindDirect
 	}
 
 	rm := model.Room{
 		ID:        newID("room"),
+		Kind:      kind,
 		Title:     title,
 		Members:   cleanMembers,
 		StewardID: stewardID,
 		WorkDir:   strings.TrimSpace(workDir),
+		Status:    "idle",
 		UpdatedAt: now,
 	}
 	s.rooms[rm.ID] = rm
@@ -171,6 +210,210 @@ func (s *Service) CreateRoom(title string, members []model.Member, workDir strin
 	s.saveLocked()
 	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: rm.ID, Room: ptr(cloneRoom(rm))})
 	return cloneRoom(rm)
+}
+
+// SpawnSubthread creates an independent single-agent child session under parentID,
+// posts a live sub-thread card into the parent room, and optionally wakes the agent
+// immediately with req.Prompt.
+func (s *Service) SpawnSubthread(ctx context.Context, parentID string, req SpawnSubthreadRequest) (model.Room, model.Message, error) {
+	s.mu.Lock()
+	parent, ok := s.rooms[parentID]
+	if !ok {
+		s.mu.Unlock()
+		return model.Room{}, model.Message{}, ErrRoomNotFound
+	}
+
+	var chosen model.Member
+	found := false
+	for _, m := range parent.Members {
+		if req.MemberID != "" && m.ID == req.MemberID {
+			chosen, found = m, true
+			break
+		}
+		if req.Alias != "" && strings.EqualFold(m.Alias, strings.TrimSpace(req.Alias)) {
+			chosen, found = m, true
+			break
+		}
+	}
+	if !found && req.Engine != "" {
+		chosen = model.Member{
+			ID:          newID("mem"),
+			Alias:       sanitizeAlias(cmp.Or(req.Alias, req.Model, string(req.Engine))),
+			Engine:      req.Engine,
+			EndpointID:  req.EndpointID,
+			Model:       req.Model,
+			Soul:        strings.TrimSpace(req.Soul),
+			AvatarColor: paletteColor(len(parent.Members)),
+			AvatarGlyph: "◈",
+			IsSteward:   true,
+		}
+		found = true
+	}
+	if !found && len(parent.Members) > 0 {
+		// Default to first non-steward member if available, otherwise steward.
+		chosen = parent.Members[0]
+		for _, m := range parent.Members {
+			if m.ID != parent.StewardID {
+				chosen = m
+				break
+			}
+		}
+		found = true
+	}
+	if !found {
+		s.mu.Unlock()
+		return model.Room{}, model.Message{}, ErrMemberNotFound
+	}
+
+	if strings.TrimSpace(req.Soul) != "" {
+		chosen.Soul = strings.TrimSpace(req.Soul)
+	}
+	childMember := chosen
+	childMember.ID = newID("mem")
+	childMember.IsSteward = true
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		if p := strings.TrimSpace(req.Prompt); p != "" {
+			title = chosen.Alias + " · " + truncateRunes(p, 20)
+		} else {
+			title = chosen.Alias + " 子区"
+		}
+	}
+
+	now := time.Now()
+	child := model.Room{
+		ID:            newID("sub"),
+		Kind:          model.RoomKindSubthread,
+		ParentID:      parentID,
+		OwnerMemberID: childMember.ID,
+		Title:         title,
+		Members:       []model.Member{childMember},
+		StewardID:     childMember.ID,
+		WorkDir:       parent.WorkDir,
+		Status:        "idle",
+		LastPreview:   strings.TrimSpace(req.Prompt),
+		UpdatedAt:     now,
+	}
+	s.rooms[child.ID] = child
+	s.messages[child.ID] = []model.Message{
+		{
+			ID:         newID("msg"),
+			RoomID:     child.ID,
+			AuthorKind: "system",
+			AuthorName: "Tomo",
+			Content:    fmt.Sprintf("由主群「%s」唤起的 %s 独立子区单聊，可随时直接插话或接管。", parent.Title, childMember.Alias),
+			Status:     model.StatusDone,
+			CreatedAt:  now,
+		},
+	}
+
+	// Post a live sub-thread card into the parent group timeline!
+	cardStatus := "idle"
+	cardPreview := "子区已就绪，点击进入独立单聊"
+	if strings.TrimSpace(req.Prompt) != "" {
+		cardStatus = "working"
+		cardPreview = "任务：" + truncateRunes(strings.TrimSpace(req.Prompt), 100)
+		child.Status = "working"
+		s.rooms[child.ID] = child
+	}
+	cardMsg := model.Message{
+		ID:              newID("msg"),
+		RoomID:          parentID,
+		AuthorKind:      "subthread",
+		MemberID:        childMember.ID,
+		AuthorName:      childMember.Alias,
+		AvatarColor:     childMember.AvatarColor,
+		AvatarGlyph:     childMember.AvatarGlyph,
+		Engine:          childMember.Engine,
+		Model:           childMember.Model,
+		Content:         cardPreview,
+		Status:          model.StatusDone,
+		SubthreadID:     child.ID,
+		SubthreadTitle:  child.Title,
+		SubthreadStatus: cardStatus,
+		CreatedAt:       now,
+	}
+	s.messages[parentID] = append(s.messages[parentID], cardMsg)
+	parent.LastPreview = fmt.Sprintf("[子区] %s: %s", childMember.Alias, child.Title)
+	parent.UpdatedAt = now
+	s.rooms[parentID] = parent
+	s.saveLocked()
+	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: child.ID, Room: ptr(cloneRoom(child))})
+	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: parentID, Room: ptr(cloneRoom(parent))})
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: parentID, Message: ptr(cardMsg)})
+	s.mu.Unlock()
+
+	if strings.TrimSpace(req.Prompt) != "" {
+		_, _, _ = s.SendMessage(ctx, child.ID, req.Prompt, childMember.ID)
+	}
+
+	return cloneRoom(child), cardMsg, nil
+}
+
+// PostCrossAgentMessage appends a report or message posted via `tomo post` into a room.
+func (s *Service) PostCrossAgentMessage(roomID, authorName, content string) (model.Message, error) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return model.Message{}, errors.New("empty content")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rm, ok := s.rooms[roomID]
+	if !ok {
+		return model.Message{}, ErrRoomNotFound
+	}
+	authorName = cmp.Or(strings.TrimSpace(authorName), "Agent")
+	color, glyph := "#6366F1", "◈"
+	for _, m := range rm.Members {
+		if strings.EqualFold(m.Alias, authorName) {
+			color, glyph = m.AvatarColor, m.AvatarGlyph
+			break
+		}
+	}
+	now := time.Now()
+	msg := model.Message{
+		ID:          newID("msg"),
+		RoomID:      roomID,
+		AuthorKind:  "bot",
+		AuthorName:  authorName,
+		AvatarColor: color,
+		AvatarGlyph: glyph,
+		Content:     content,
+		Status:      model.StatusDone,
+		CreatedAt:   now,
+	}
+	s.messages[roomID] = append(s.messages[roomID], msg)
+	rm.LastPreview = authorName + ": " + truncateRunes(content, 80)
+	rm.UpdatedAt = now
+	s.rooms[roomID] = rm
+	s.saveLocked()
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(msg)})
+	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: roomID, Room: ptr(cloneRoom(rm))})
+	return msg, nil
+}
+
+// WaitRoom blocks until the room has no in-flight bot turns or ctx expires.
+func (s *Service) WaitRoom(ctx context.Context, roomID string) (model.Room, error) {
+	ticker := time.NewTicker(60 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.mu.RLock()
+		rm, ok := s.rooms[roomID]
+		busy := s.active[roomID] > 0
+		s.mu.RUnlock()
+		if !ok {
+			return model.Room{}, ErrRoomNotFound
+		}
+		if !busy {
+			return cloneRoom(rm), nil
+		}
+		select {
+		case <-ctx.Done():
+			return cloneRoom(rm), ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // UpdateRoom patches a room's title, steward, handoff budget, or workDir.
@@ -221,6 +464,9 @@ func (s *Service) AddMembers(roomID string, incoming []model.Member) (model.Room
 			m.IsSteward = true
 		}
 		rm.Members = append(rm.Members, m)
+	}
+	if len(rm.Members) > 1 && rm.Kind == model.RoomKindDirect {
+		rm.Kind = model.RoomKindGroup
 	}
 	rm.UpdatedAt = time.Now()
 	s.rooms[roomID] = rm
@@ -303,11 +549,18 @@ func (s *Service) SendMessage(ctx context.Context, roomID, text, target string) 
 	s.messages[roomID] = append(s.messages[roomID], userMsg)
 	rm.LastPreview = text
 	rm.UpdatedAt = now
-	s.rooms[roomID] = rm
-	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(userMsg)})
 
 	targets := resolveTargets(rm, text, target)
 	botPlaceholders := make([]model.Message, 0, len(targets))
+	if len(targets) > 0 {
+		rm.Status = "working"
+		s.active[roomID] += len(targets)
+	}
+	s.rooms[roomID] = rm
+	s.syncParentSubthreadCardLocked(rm, "working", "处理中…")
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(userMsg)})
+	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: roomID, Room: ptr(cloneRoom(rm))})
+
 	for _, m := range targets {
 		bm := model.Message{
 			ID:          newID("msg"),
@@ -320,7 +573,7 @@ func (s *Service) SendMessage(ctx context.Context, roomID, text, target string) 
 			IsSteward:   m.ID == rm.StewardID,
 			Engine:      m.Engine,
 			Model:       m.Model,
-			Stage:       "Connecting…",
+			Stage:       "正在连接…",
 			Status:      model.StatusWaiting,
 			CreatedAt:   time.Now(),
 		}
@@ -333,7 +586,6 @@ func (s *Service) SendMessage(ctx context.Context, roomID, text, target string) 
 	s.saveLocked()
 	s.mu.Unlock()
 
-	// Execute all targeted bots concurrently in parallel goroutines!
 	for i, m := range targets {
 		member := m
 		msgID := botPlaceholders[i].ID
@@ -368,7 +620,7 @@ func (s *Service) executeBotTurn(ctx context.Context, rm model.Room, m model.Mem
 			if ch.CompletionTokens > 0 {
 				msg.CompletionTokens = ch.CompletionTokens
 			}
-		}, false)
+		}, false, false)
 	})
 
 	s.updateMessage(rm.ID, msgID, func(msg *model.Message) {
@@ -384,10 +636,10 @@ func (s *Service) executeBotTurn(ctx context.Context, rm model.Room, m model.Mem
 		} else {
 			msg.Status = model.StatusDone
 		}
-	}, true)
+	}, true, true)
 }
 
-func (s *Service) updateMessage(roomID, msgID string, mutate func(*model.Message), persist bool) {
+func (s *Service) updateMessage(roomID, msgID string, mutate func(*model.Message), persist bool, finishTurn bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := s.messages[roomID]
@@ -395,18 +647,65 @@ func (s *Service) updateMessage(roomID, msgID string, mutate func(*model.Message
 		if list[i].ID == msgID {
 			mutate(&list[i])
 			updated := list[i]
-			if persist {
-				if rm, ok := s.rooms[roomID]; ok {
+			if finishTurn && s.active[roomID] > 0 {
+				s.active[roomID]--
+			}
+			if rm, ok := s.rooms[roomID]; ok {
+				if finishTurn && s.active[roomID] == 0 {
+					if updated.Status == model.StatusError {
+						rm.Status = "error"
+					} else {
+						rm.Status = "done"
+					}
+				}
+				if persist {
 					if strings.TrimSpace(updated.Content) != "" {
-						rm.LastPreview = updated.AuthorName + ": " + updated.Content
+						rm.LastPreview = updated.AuthorName + ": " + truncateRunes(strings.TrimSpace(updated.Content), 80)
+					} else if updated.Error != "" {
+						rm.LastPreview = updated.AuthorName + ": " + truncateRunes(updated.Error, 80)
 					}
 					rm.UpdatedAt = time.Now()
 					s.rooms[roomID] = rm
+					preview := strings.TrimSpace(updated.Content)
+					if preview == "" {
+						preview = updated.Error
+					}
+					s.syncParentSubthreadCardLocked(rm, rm.Status, truncateRunes(preview, 140))
 					s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: roomID, Room: ptr(cloneRoom(rm))})
+					s.saveLocked()
+				} else {
+					s.rooms[roomID] = rm
+					if strings.TrimSpace(updated.Content) != "" {
+						s.syncParentSubthreadCardLocked(rm, "working", truncateRunes(strings.TrimSpace(updated.Content), 140))
+					}
 				}
-				s.saveLocked()
 			}
 			s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(updated)})
+			return
+		}
+	}
+}
+
+// syncParentSubthreadCardLocked keeps the live sub-thread card in the parent room
+// synchronized with the child session's status and latest output snippet.
+func (s *Service) syncParentSubthreadCardLocked(child model.Room, status, preview string) {
+	if child.ParentID == "" {
+		return
+	}
+	parentMsgs := s.messages[child.ParentID]
+	for i := len(parentMsgs) - 1; i >= 0; i-- {
+		if parentMsgs[i].AuthorKind == "subthread" && parentMsgs[i].SubthreadID == child.ID {
+			if status != "" {
+				parentMsgs[i].SubthreadStatus = status
+			}
+			if preview != "" {
+				parentMsgs[i].Content = preview
+			}
+			s.broadcastLocked(model.StreamEvent{
+				Type:    "message_upsert",
+				RoomID:  child.ParentID,
+				Message: ptr(parentMsgs[i]),
+			})
 			return
 		}
 	}
@@ -488,6 +787,18 @@ func (s *Service) loadLocked() {
 		return
 	}
 	for _, r := range ps.Rooms {
+		if r.Kind == "" {
+			if r.ParentID != "" {
+				r.Kind = model.RoomKindSubthread
+			} else if len(r.Members) <= 1 {
+				r.Kind = model.RoomKindDirect
+			} else {
+				r.Kind = model.RoomKindGroup
+			}
+		}
+		if r.Status == "" || r.Status == "working" {
+			r.Status = "idle"
+		}
 		s.rooms[r.ID] = r
 	}
 	for k, v := range ps.Messages {
@@ -527,6 +838,14 @@ func sanitizeAlias(raw string) string {
 		raw = string(r[:26])
 	}
 	return cmp.Or(raw, "bot")
+}
+
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	return string(r[:maxLen]) + "…"
 }
 
 func paletteColor(i int) string {
