@@ -51,12 +51,14 @@ type Runner interface {
 type MultiRunner struct {
 	Config    *config.Store
 	DemoDelay time.Duration
+	agyACP    *acpClient
 }
 
 func NewMultiRunner(cfg *config.Store) *MultiRunner {
 	return &MultiRunner{
 		Config:    cfg,
 		DemoDelay: 20 * time.Millisecond,
+		agyACP:    newACPClient("agy", "acp"),
 	}
 }
 
@@ -140,7 +142,7 @@ func attachTomoEnv(cmd *exec.Cmd, req Request) {
 		"TOMO_PARENT_ID="+req.Room.ParentID,
 		"TOMO_MEMBER_ALIAS="+req.Member.Alias,
 	)
-	cmd.Env = env
+	cmd.Env = appendSystemProxy(env)
 }
 
 // runPi streams real NDJSON events from `pi --mode json --no-session -p`.
@@ -238,7 +240,7 @@ func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk
 		args = append(args, "-m", m)
 	}
 	if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
-		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", eff))
+		args = append(args, "--effort", eff)
 	}
 	if req.Room.WorkDir != "" {
 		args = append(args, "-C", req.Room.WorkDir)
@@ -332,6 +334,7 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	args = append(args, buildPrompt(req))
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	attachTomoEnv(cmd, req)
 	if req.Room.WorkDir != "" {
 		cmd.Dir = req.Room.WorkDir
 	}
@@ -398,92 +401,13 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	return finishMetrics(start, max(realTokens, tokens)), nil
 }
 
-// runAgy streams real NDJSON events from `agy -p --output-format stream-json`.
+// runAgy streams via the official Antigravity ACP v1 stdio JSON-RPC server (`agy acp`),
+// matching the safe session-reusing protocol used by modern coding clients.
 func (r *MultiRunner) runAgy(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
-	bin := discover.FindBinary("agy")
-	if bin == "" {
-		return Result{}, errors.New("未找到本地 agy CLI，请先安装或切换其他引擎")
+	if r.agyACP == nil {
+		r.agyACP = newACPClient("agy", "acp")
 	}
-	start := time.Now()
-	emit(Chunk{Stage: "正在连接 Antigravity…"})
-
-	args := []string{"-p", "--output-format", "stream-json"}
-	if m := strings.TrimSpace(req.Member.Model); m != "" {
-		args = append(args, "--model", m)
-	}
-	if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
-		args = append(args, "--effort", eff)
-	}
-	args = append(args, buildPrompt(req))
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	if req.Room.WorkDir != "" {
-		cmd.Dir = req.Room.WorkDir
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return Result{}, err
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 128*1024), 4*1024*1024)
-	tokens := 0
-	realTokens := 0
-	streamed := false
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var ev struct {
-			Type    string `json:"type"`
-			Text    string `json:"text"`
-			Delta   string `json:"delta"`
-			Result  string `json:"result"`
-			Message *struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-			Usage *struct {
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		if ev.Delta != "" {
-			streamed = true
-			tokens += max(1, len([]rune(ev.Delta))/2)
-			emit(Chunk{Stage: "回复中…", TextDelta: ev.Delta, CompletionTokens: tokens})
-		} else if ev.Type == "assistant" && ev.Message != nil {
-			for _, c := range ev.Message.Content {
-				if c.Type == "text" && c.Text != "" {
-					streamed = true
-					tokens += max(1, len([]rune(c.Text))/2)
-					emit(Chunk{Stage: "回复中…", TextDelta: c.Text, CompletionTokens: tokens})
-				}
-			}
-		} else if ev.Type == "result" {
-			if !streamed && ev.Result != "" {
-				tokens += max(1, len([]rune(ev.Result))/2)
-				emit(Chunk{TextDelta: ev.Result, CompletionTokens: tokens})
-			}
-			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
-				realTokens = ev.Usage.OutputTokens
-			}
-		}
-	}
-	if err := cmd.Wait(); err != nil {
-		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
-	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return r.agyACP.RunTurn(ctx, req, emit)
 }
 
 // runOpenAI streams SSE from any OpenAI-compatible HTTP endpoint (env or saved local config).
