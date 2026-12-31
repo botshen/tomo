@@ -1,0 +1,17 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Go build & local state
+/bin/
+/dist/
+*.exe
+*.out
+.tomo/
+
+# NSH build outputs
+app/.nsh/build/
+app/.nsh/cache/
+app/dist/
+node_modules/

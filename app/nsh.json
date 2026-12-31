@@ -1,0 +1,22 @@
+{
+  "name": "Tomo",
+  "id": "dev.tomo.app",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "theme": "theme.json",
+  "window": {
+    "title": "Tomo",
+    "defaultSize": { "width": 1180, "height": 780 },
+    "titleBar": {
+      "style": "hidden",
+      "height": 44,
+      "controlsOffset": { "x": 16, "y": 15 }
+    }
+  },
+  "capabilities": {
+    "network": {
+      "hosts": ["127.0.0.1", "localhost", "*"]
+    }
+  }
+}

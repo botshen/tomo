@@ -1,0 +1,83 @@
+export type EngineKind = "demo" | "codex" | "claude" | "pi" | "agy" | "openai" | "ollama";
+
+export interface CLIStatus {
+  engine: EngineKind;
+  label: string;
+  binary: string;
+  path?: string;
+  available: boolean;
+}
+
+export interface OpenAIEndpoint {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  models: string[];
+}
+
+export interface LocalConfig {
+  locale?: "zh" | "en";
+  openai_endpoints?: OpenAIEndpoint[];
+}
+
+export interface CatalogItem {
+  id: string;
+  name: string;
+  alias: string;
+  engine: EngineKind;
+  engine_label: string;
+  endpoint_id?: string;
+  model: string;
+  subtitle: string;
+  avatar_color: string;
+  avatar_glyph: string;
+  available: boolean;
+}
+
+export interface Member {
+  id: string;
+  alias: string;
+  engine: EngineKind;
+  endpoint_id?: string;
+  model: string;
+  soul?: string;
+  avatar_color: string;
+  avatar_glyph: string;
+  is_steward: boolean;
+}
+
+export interface Room {
+  id: string;
+  title: string;
+  members: Member[];
+  steward_id?: string;
+  handoff_budget: number;
+  work_dir?: string;
+  last_preview?: string;
+  updated_at: string;
+}
+
+export type MessageStatus = "waiting" | "streaming" | "done" | "error";
+
+export interface Message {
+  id: string;
+  room_id: string;
+  author_kind: "user" | "bot" | "system";
+  member_id?: string;
+  author_name: string;
+  avatar_color?: string;
+  avatar_glyph?: string;
+  is_steward?: boolean;
+  engine?: EngineKind;
+  model?: string;
+  stage?: string;
+  thinking?: string;
+  content: string;
+  status: MessageStatus;
+  error?: string;
+  elapsed_ms?: number;
+  completion_tokens?: number;
+  tps?: number;
+  created_at: string;
+}
