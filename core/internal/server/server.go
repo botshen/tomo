@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"tomo.dev/core/internal/agents"
 	"tomo.dev/core/internal/config"
 	"tomo.dev/core/internal/discover"
 	"tomo.dev/core/internal/model"
@@ -18,16 +20,18 @@ import (
 
 // Server exposes Tomo's REST and SSE HTTP API for both the NSH client and the `tomo` CLI.
 type Server struct {
-	rooms *room.Service
-	cfg   *config.Store
-	mux   *http.ServeMux
+	rooms  *room.Service
+	agents *agents.Store
+	cfg    *config.Store
+	mux    *http.ServeMux
 }
 
-func New(rooms *room.Service, cfg *config.Store) *Server {
+func New(rooms *room.Service, agentStore *agents.Store, cfg *config.Store) *Server {
 	s := &Server{
-		rooms: rooms,
-		cfg:   cfg,
-		mux:   http.NewServeMux(),
+		rooms:  rooms,
+		agents: agentStore,
+		cfg:    cfg,
+		mux:    http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -49,14 +53,77 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"service": "tomod",
-			"version": "0.2.0",
+			"version": "0.4.0",
 		})
 	})
 
+	// --- User-created Agents (Roster) ---
+	s.mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
+		var list []model.AgentProfile
+		if s.agents != nil {
+			list = s.agents.List()
+		}
+		if list == nil {
+			list = []model.AgentProfile{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"agents": list})
+	})
+
+	s.mux.HandleFunc("POST /api/agents", func(w http.ResponseWriter, r *http.Request) {
+		if s.agents == nil {
+			writeErr(w, http.StatusInternalServerError, "agent store unavailable")
+			return
+		}
+		var in model.AgentProfile
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		created, err := s.agents.Create(in)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"agent": created})
+	})
+
+	s.mux.HandleFunc("PATCH /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if s.agents == nil {
+			writeErr(w, http.StatusInternalServerError, "agent store unavailable")
+			return
+		}
+		var in model.AgentProfile
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		updated, err := s.agents.Update(r.PathValue("id"), in)
+		if errors.Is(err, agents.ErrAgentNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"agent": updated})
+	})
+
+	s.mux.HandleFunc("DELETE /api/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if s.agents == nil {
+			writeErr(w, http.StatusInternalServerError, "agent store unavailable")
+			return
+		}
+		if err := s.agents.Delete(r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// --- Model Providers & Local CLI Discovery ---
 	s.mux.HandleFunc("GET /api/clis", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"clis": discover.ProbeCLIs(),
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"clis": discover.ProbeCLIs()})
 	})
 
 	s.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
@@ -90,15 +157,58 @@ func (s *Server) routes() {
 		})
 	})
 
-	s.mux.HandleFunc("POST /api/catalog/refresh", func(w http.ResponseWriter, r *http.Request) {
-		discover.InvalidateCache()
-		var cur model.LocalConfig
-		if s.cfg != nil {
-			cur = s.cfg.Get()
+	// Probe an OpenAI-compatible /models endpoint so users can auto-detect models.
+	s.mux.HandleFunc("POST /api/providers/probe", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			BaseURL string `json:"base_url"`
+			APIKey  string `json:"api_key"`
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items": discover.Catalog(cur),
-		})
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		base := strings.TrimRight(strings.TrimSpace(body.BaseURL), "/")
+		if base == "" {
+			writeErr(w, http.StatusBadRequest, "base_url is required")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if key := strings.TrimSpace(body.APIKey); key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		if resp.StatusCode >= 300 {
+			writeErr(w, http.StatusBadGateway, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))))
+			return
+		}
+		var parsed struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			writeErr(w, http.StatusBadGateway, "unexpected /models response")
+			return
+		}
+		models := make([]string, 0, len(parsed.Data))
+		for _, m := range parsed.Data {
+			if m.ID != "" {
+				models = append(models, m.ID)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models": models})
 	})
 
 	s.mux.HandleFunc("GET /api/catalog", func(w http.ResponseWriter, r *http.Request) {
@@ -106,29 +216,56 @@ func (s *Server) routes() {
 		if s.cfg != nil {
 			cur = s.cfg.Get()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items": discover.Catalog(cur),
-		})
+		items := discover.Catalog(cur)
+		if items == nil {
+			items = []model.CatalogItem{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 	})
 
+	s.mux.HandleFunc("POST /api/catalog/refresh", func(w http.ResponseWriter, r *http.Request) {
+		discover.InvalidateCache()
+		var cur model.LocalConfig
+		if s.cfg != nil {
+			cur = s.cfg.Get()
+		}
+		items := discover.Catalog(cur)
+		if items == nil {
+			items = []model.CatalogItem{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+
+	// --- Rooms & Child Sub-threads ---
 	s.mux.HandleFunc("GET /api/rooms", func(w http.ResponseWriter, r *http.Request) {
 		parentID := strings.TrimSpace(r.URL.Query().Get("parent_id"))
-		writeJSON(w, http.StatusOK, map[string]any{
-			"rooms": s.rooms.ListRooms(parentID),
-		})
+		rooms := s.rooms.ListRooms(parentID)
+		if rooms == nil {
+			rooms = []model.Room{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
 	})
 
 	s.mux.HandleFunc("POST /api/rooms", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Title   string         `json:"title"`
-			Members []model.Member `json:"members"`
-			WorkDir string         `json:"work_dir"`
+			Title    string         `json:"title"`
+			AgentIDs []string       `json:"agent_ids"`
+			Members  []model.Member `json:"members"`
+			WorkDir  string         `json:"work_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		rm := s.rooms.CreateRoom(body.Title, body.Members, body.WorkDir)
+		members := body.Members
+		if len(body.AgentIDs) > 0 && s.agents != nil {
+			for i, aid := range body.AgentIDs {
+				if ag, ok := s.agents.Get(aid); ok {
+					members = append(members, agentToMember(ag, i == 0 && len(members) == 0))
+				}
+			}
+		}
+		rm := s.rooms.CreateRoom(body.Title, members, body.WorkDir)
 		writeJSON(w, http.StatusCreated, map[string]any{"room": rm})
 	})
 
@@ -159,13 +296,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rooms/{id}/members", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		var body struct {
-			Members []model.Member `json:"members"`
+			AgentIDs []string       `json:"agent_ids"`
+			Members  []model.Member `json:"members"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		rm, err := s.rooms.AddMembers(id, body.Members)
+		members := body.Members
+		if len(body.AgentIDs) > 0 && s.agents != nil {
+			for _, aid := range body.AgentIDs {
+				if ag, ok := s.agents.Get(aid); ok {
+					members = append(members, agentToMember(ag, false))
+				}
+			}
+		}
+		rm, err := s.rooms.AddMembers(id, members)
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -209,7 +355,6 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
 	})
 
-	// Spawn a child sub-thread (independent single-agent direct session) under room {id}.
 	s.mux.HandleFunc("POST /api/rooms/{id}/subthreads", func(w http.ResponseWriter, r *http.Request) {
 		parentID := r.PathValue("id")
 		var body struct {
@@ -250,7 +395,6 @@ func (s *Server) routes() {
 		})
 	})
 
-	// Block until room {id} finishes all in-flight turns (used by `tomo wait <id>`).
 	s.mux.HandleFunc("GET /api/rooms/{id}/wait", func(w http.ResponseWriter, r *http.Request) {
 		sec := 120
 		if raw := r.URL.Query().Get("timeout"); raw != "" {
@@ -272,7 +416,6 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
 	})
 
-	// Cross-agent post into a room (used by `tomo post <room_id> "..."`).
 	s.mux.HandleFunc("POST /api/rooms/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Author  string `json:"author"`
@@ -299,6 +442,9 @@ func (s *Server) routes() {
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
+		}
+		if msgs == nil {
+			msgs = []model.Message{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 	})
@@ -328,6 +474,21 @@ func (s *Server) routes() {
 	})
 
 	s.mux.HandleFunc("GET /api/rooms/{id}/events", s.handleSSE)
+}
+
+func agentToMember(a model.AgentProfile, steward bool) model.Member {
+	return model.Member{
+		AgentID:     a.ID,
+		Alias:       a.Name,
+		Engine:      a.Engine,
+		EndpointID:  a.EndpointID,
+		Model:       a.Model,
+		Effort:      a.Effort,
+		Soul:        a.Soul,
+		AvatarColor: a.AvatarColor,
+		AvatarGlyph: a.AvatarGlyph,
+		IsSteward:   steward,
+	}
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {

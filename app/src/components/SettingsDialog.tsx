@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
+import { probeProviderModels } from "../api";
 import { tr } from "../i18n";
 import type { CLIStatus, LocalConfig, OpenAIEndpoint } from "../types";
 
@@ -15,8 +16,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const name = signal("");
   const baseUrl = signal("https://api.openai.com/v1");
   const apiKey = signal("");
-  const modelsText = signal("gpt-4o-mini");
+  const modelsText = signal("");
+  const probing = signal(false);
   const notice = signal("");
+
+  const handleProbe = async () => {
+    const url = baseUrl().trim();
+    if (!url || probing()) return;
+    probing.set(true);
+    notice.set("");
+    try {
+      const list = await probeProviderModels(url, apiKey().trim());
+      if (list.length > 0) {
+        modelsText.set(list.slice(0, 12).join(", "));
+        notice.set(`已探测到 ${list.length} 个模型`);
+      } else {
+        notice.set("连接成功，但未返回模型列表，请手动填写");
+      }
+    } catch (err) {
+      notice.set(`探测失败: ${String(err)}`);
+    } finally {
+      probing.set(false);
+    }
+  };
 
   const addEndpoint = async () => {
     const url = baseUrl().trim();
@@ -40,6 +62,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     await props.onSaveConfig(next);
     name.set("");
     apiKey.set("");
+    modelsText.set("");
     notice.set(tr().savedHint);
   };
 
@@ -59,7 +82,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       backdropClass="bg-black/35"
       class="flex-1 w-full h-full items-center justify-center p-6"
     >
-      <View class="w-[620px] max-w-full h-[560px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
+      <View class="w-[620px] max-w-full h-[580px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
         <View class="shrink-0 flex-row items-center justify-between px-5 pt-4 pb-3 border-b border-border/70">
           <Text class="text-base font-semibold text-foreground">{tr().settingsTitle}</Text>
           <View
@@ -156,16 +179,27 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   class="text-sm text-foreground"
                 />
               </View>
-              <View class="bg-background rounded-lg px-3 h-9 justify-center border border-border">
-                <Input
-                  value={modelsText()}
-                  placeholder={tr().endpointModels}
-                  onChange={({ value }) => modelsText.set(value)}
-                  class="text-sm text-foreground"
-                />
+              <View class="flex-row items-center gap-2">
+                <View class="flex-1 bg-background rounded-lg px-3 h-9 justify-center border border-border">
+                  <Input
+                    value={modelsText()}
+                    placeholder={tr().endpointModels}
+                    onChange={({ value }) => modelsText.set(value)}
+                    class="text-sm text-foreground"
+                  />
+                </View>
+                <View
+                  role="button"
+                  onPress={() => void handleProbe()}
+                  class="px-3 h-9 rounded-lg bg-accent border border-primary/30 items-center justify-center"
+                >
+                  <Text class="text-xs font-medium text-primary">
+                    {probing() ? tr().probing : tr().probeModels}
+                  </Text>
+                </View>
               </View>
               <View class="flex-row items-center justify-between pt-1">
-                <Text class="text-xs text-emerald-600">{notice()}</Text>
+                <Text class="flex-1 text-xs text-emerald-600 line-clamp-1">{notice()}</Text>
                 <View
                   role="button"
                   onPress={() => void addEndpoint()}
@@ -190,7 +224,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </View>
         </Scroll>
 
-        <View class="px-5 py-3 border-t border-border/70 flex-row justify-end">
+        <View class="shrink-0 px-5 py-3 border-t border-border/70 flex-row justify-end">
           <View
             role="button"
             onPress={props.onClose}

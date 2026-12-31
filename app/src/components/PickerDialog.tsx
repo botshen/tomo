@@ -2,72 +2,36 @@ import { computed, Scroll, signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { tr } from "../i18n";
 import { Avatar } from "./Avatar";
-import type { CatalogItem } from "../types";
+import type { AgentProfile } from "../types";
 
 interface PickerDialogProps {
   open: () => boolean;
   mode: () => "create" | "invite";
-  catalog: () => CatalogItem[];
-  existingModels: () => string[];
+  agents: () => AgentProfile[];
+  existingAgentIds: () => string[];
   onClose: () => void;
-  onRefresh?: () => void;
-  onConfirm: (title: string, picked: CatalogItem[]) => void;
-}
-
-interface EngineGroup {
-  id: string;
-  label: string;
-  items: CatalogItem[];
+  onCreateAgent: () => void;
+  onConfirm: (title: string, picked: AgentProfile[]) => void;
 }
 
 export function PickerDialog(props: PickerDialogProps) {
   const groupName = signal("");
   const query = signal("");
-  const activeEngine = signal("all");
   const selectedIds = signal<string[]>([]);
 
-  const groups = computed<EngineGroup[]>(() => {
-    const map = new Map<string, EngineGroup>();
-    for (const item of props.catalog()) {
-      const key = `${item.engine}:${item.engine_label}`;
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(item);
-      } else {
-        map.set(key, {
-          id: key,
-          label: item.engine_label,
-          items: [item],
-        });
-      }
-    }
-    return Array.from(map.values());
-  });
-
-  const filteredGroups = computed<EngineGroup[]>(() => {
+  const filteredAgents = computed<AgentProfile[]>(() => {
     const q = query().trim().toLowerCase();
-    const eng = activeEngine();
-    const out: EngineGroup[] = [];
-    for (const g of groups()) {
-      if (eng !== "all" && g.id !== eng) continue;
-      const items = g.items.filter((it) => {
-        if (!q) return true;
-        return `${it.name} ${it.alias} ${it.model} ${it.engine_label} ${it.subtitle}`
-          .toLowerCase()
-          .includes(q);
-      });
-      if (items.length > 0) {
-        out.push({ ...g, items });
-      }
-    }
-    return out;
+    return props.agents().filter((a) => {
+      if (!q) return true;
+      return `${a.name} ${a.engine} ${a.model} ${a.soul ?? ""}`.toLowerCase().includes(q);
+    });
   });
 
-  const pickedItems = computed<CatalogItem[]>(() => {
-    const byId = new Map(props.catalog().map((c) => [c.id, c]));
+  const pickedAgents = computed<AgentProfile[]>(() => {
+    const byId = new Map(props.agents().map((a) => [a.id, a]));
     return selectedIds()
       .map((id) => byId.get(id))
-      .filter((x): x is CatalogItem => Boolean(x));
+      .filter((x): x is AgentProfile => Boolean(x));
   });
 
   const toggle = (id: string) => {
@@ -79,17 +43,25 @@ export function PickerDialog(props: PickerDialogProps) {
   const resetAndClose = () => {
     groupName.set("");
     query.set("");
-    activeEngine.set("all");
     selectedIds.set([]);
     props.onClose();
   };
 
   const submit = () => {
-    const picked = pickedItems();
+    const picked = pickedAgents();
     if (picked.length === 0) return;
     props.onConfirm(groupName().trim(), picked);
     resetAndClose();
   };
+
+  const rows = computed<AgentProfile[][]>(() => {
+    const list = filteredAgents();
+    const out: AgentProfile[][] = [];
+    for (let i = 0; i < list.length; i += 2) {
+      out.push(list.slice(i, i + 2));
+    }
+    return out;
+  });
 
   return (
     <Dialog
@@ -98,22 +70,23 @@ export function PickerDialog(props: PickerDialogProps) {
       backdropClass="bg-black/35"
       class="flex-1 w-full h-full items-center justify-center p-6"
     >
-      <View class="w-[660px] max-w-full h-[590px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
+      <View class="w-[620px] max-w-full h-[540px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
         {/* Header */}
         <View class="shrink-0 flex-row items-center justify-between px-5 pt-4 pb-3 border-b border-border/70">
           <View class="flex-row items-center gap-2.5">
             <Text class="text-base font-semibold text-foreground">
               {props.mode() === "create" ? tr().newGroupTitle : tr().inviteTitle}
             </Text>
-            {props.onRefresh ? (
-              <View
-                role="button"
-                onPress={props.onRefresh}
-                class="px-2 h-6 rounded-md bg-muted/70 border border-border/70 items-center justify-center active:bg-muted"
-              >
-                <Text class="text-xs text-muted-foreground">↻ {tr().refresh}</Text>
-              </View>
-            ) : null}
+            <View
+              role="button"
+              onPress={() => {
+                resetAndClose();
+                props.onCreateAgent();
+              }}
+              class="px-2.5 h-6 rounded-md bg-accent border border-primary/25 items-center justify-center"
+            >
+              <Text class="text-xs font-medium text-primary">{tr().createAgentBtn}</Text>
+            </View>
           </View>
           <View
             role="button"
@@ -141,146 +114,97 @@ export function PickerDialog(props: PickerDialogProps) {
             <View class="flex-1 bg-muted/70 rounded-xl px-3 h-9 justify-center border border-border/80">
               <Input
                 value={query()}
-                placeholder={tr().searchPlaceholder}
+                placeholder={tr().searchAgentsPlaceholder}
                 onChange={({ value }) => query.set(value)}
                 class="text-sm text-foreground"
               />
             </View>
           </View>
-
-          {/* Engine filter tabs */}
-          <View class="flex-row flex-wrap gap-1.5">
-            <View
-              role="button"
-              onPress={() => activeEngine.set("all")}
-              class={`px-3 h-7 rounded-full flex-row items-center gap-1 border ${
-                activeEngine() === "all"
-                  ? "bg-accent border-primary/45"
-                  : "bg-muted/60 border-border/80"
-              }`}
-            >
-              <Text
-                class={`text-xs font-medium ${
-                  activeEngine() === "all" ? "text-primary" : "text-foreground"
-                }`}
-              >
-                {tr().all} {props.catalog().length}
-              </Text>
-            </View>
-            {groups().map((g) => {
-              const on = activeEngine() === g.id;
-              return (
-                <View
-                  role="button"
-                  onPress={() => activeEngine.set(g.id)}
-                  class={`px-3 h-7 rounded-full flex-row items-center gap-1 border ${
-                    on ? "bg-accent border-primary/45" : "bg-muted/60 border-border/80"
-                  }`}
-                >
-                  <Text class={`text-xs font-medium ${on ? "text-primary" : "text-foreground"}`}>
-                    {g.label} {g.items.length}
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
         </View>
 
-        {/* Grouped 2-column card grid with clean spacing */}
-        <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-4 pt-3 pb-4">
-          {filteredGroups().map((g) => {
-            const rows: CatalogItem[][] = [];
-            for (let i = 0; i < g.items.length; i += 2) {
-              rows.push(g.items.slice(i, i + 2));
-            }
-            return (
-              <View class="gap-2">
-                <View class="flex-row items-center gap-2">
-                  <View class="w-2 h-2 rounded-full bg-primary" />
-                  <Text class="text-xs font-semibold text-foreground">{g.label}</Text>
-                  <Text class="text-xs text-muted-foreground">
-                    {g.items.length} {tr().availableSuffix}
-                  </Text>
-                  <View class="flex-1 h-[1px] bg-border/70" />
-                </View>
-
-                <View class="gap-2.5">
-                  {rows.map((pair) => (
-                    <View class="flex-row gap-2.5">
-                      {pair.map((item) => {
-                        const alreadyIn =
-                          props.mode() === "invite" &&
-                          props.existingModels().includes(`${item.engine}:${item.model}`);
-                        const disabled = alreadyIn || !item.available;
-                        const checked = selectedIds().includes(item.id);
-                        return (
-                          <View
-                            role="button"
-                            accessibilityLabel={item.name}
-                            onPress={() => {
-                              if (!disabled) toggle(item.id);
-                            }}
-                            class={`flex-1 flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border ${
-                              disabled
-                                ? "bg-muted/45 border-border/50 opacity-55"
-                                : checked
-                                  ? "bg-accent border-primary"
-                                  : "bg-background border-border"
-                            }`}
-                          >
-                            <Avatar color={item.avatar_color} glyph={item.avatar_glyph} size={32} />
-                            <View class="flex-1 gap-0.5">
-                              <Text class="text-sm font-medium text-foreground line-clamp-1">
-                                {item.name}
-                              </Text>
-                              <Text class="text-xs text-muted-foreground line-clamp-1">
-                                {item.subtitle}
-                              </Text>
-                            </View>
-                            {alreadyIn ? (
-                              <View class="px-1.5 py-0.5 rounded bg-muted">
-                                <Text class="text-xs text-muted-foreground">{tr().inRoom}</Text>
-                              </View>
-                            ) : !item.available ? (
-                              <View class="px-1.5 py-0.5 rounded bg-muted">
-                                <Text class="text-xs text-muted-foreground">{tr().notDetected}</Text>
-                              </View>
-                            ) : (
-                              <View
-                                class={`w-5 h-5 rounded-full items-center justify-center border ${
-                                  checked
-                                    ? "bg-primary border-primary"
-                                    : "bg-background border-border"
-                                }`}
-                              >
-                                {checked ? (
-                                  <Text class="text-xs text-white font-bold">✓</Text>
-                                ) : null}
-                              </View>
-                            )}
-                          </View>
-                        );
-                      })}
-                      {pair.length === 1 ? <View class="flex-1" /> : null}
-                    </View>
-                  ))}
-                </View>
+        {/* 2-column grid of USER-CREATED agents */}
+        <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-2.5 pt-3 pb-4">
+          {props.agents().length === 0 ? (
+            <View class="py-16 items-center justify-center gap-3">
+              <Text class="text-sm font-medium text-foreground">{tr().noAgentsTitle}</Text>
+              <Text class="text-xs text-muted-foreground">{tr().goCreateAgentFirst}</Text>
+              <View
+                role="button"
+                onPress={() => {
+                  resetAndClose();
+                  props.onCreateAgent();
+                }}
+                class="px-4 h-8 rounded-lg bg-primary items-center justify-center"
+              >
+                <Text class="text-xs font-medium text-primary-foreground">
+                  {tr().createAgentBtn}
+                </Text>
               </View>
-            );
-          })}
+            </View>
+          ) : (
+            rows().map((pair) => (
+              <View class="flex-row gap-2.5">
+                {pair.map((agent) => {
+                  const alreadyIn =
+                    props.mode() === "invite" && props.existingAgentIds().includes(agent.id);
+                  const checked = selectedIds().includes(agent.id);
+                  return (
+                    <View
+                      role="button"
+                      accessibilityLabel={agent.name}
+                      onPress={() => {
+                        if (!alreadyIn) toggle(agent.id);
+                      }}
+                      class={`flex-1 flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border ${
+                        alreadyIn
+                          ? "bg-muted/45 border-border/50 opacity-55"
+                          : checked
+                            ? "bg-accent border-primary"
+                            : "bg-background border-border"
+                      }`}
+                    >
+                      <Avatar color={agent.avatar_color} glyph={agent.avatar_glyph} size={32} />
+                      <View class="flex-1 gap-0.5">
+                        <Text class="text-sm font-medium text-foreground line-clamp-1">
+                          {agent.name}
+                        </Text>
+                        <Text class="text-xs text-muted-foreground line-clamp-1">
+                          {agent.engine} · {agent.model || "default"}
+                        </Text>
+                      </View>
+                      {alreadyIn ? (
+                        <View class="px-1.5 py-0.5 rounded bg-muted">
+                          <Text class="text-xs text-muted-foreground">{tr().inRoom}</Text>
+                        </View>
+                      ) : (
+                        <View
+                          class={`w-5 h-5 rounded-full items-center justify-center border ${
+                            checked ? "bg-primary border-primary" : "bg-background border-border"
+                          }`}
+                        >
+                          {checked ? <Text class="text-xs text-white font-bold">✓</Text> : null}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+                {pair.length === 1 ? <View class="flex-1" /> : null}
+              </View>
+            ))
+          )}
         </Scroll>
 
         {/* Selected chips preview */}
-        {pickedItems().length > 0 ? (
-          <View class="px-5 py-2 border-t border-border/60 flex-row flex-wrap gap-1.5">
-            {pickedItems().map((item) => (
+        {pickedAgents().length > 0 ? (
+          <View class="shrink-0 px-5 py-2 border-t border-border/60 flex-row flex-wrap gap-1.5">
+            {pickedAgents().map((agent) => (
               <View
                 role="button"
-                onPress={() => toggle(item.id)}
+                onPress={() => toggle(agent.id)}
                 class="flex-row items-center gap-1.5 pl-1.5 pr-2.5 h-6 rounded-full bg-accent border border-primary/35"
               >
-                <Avatar color={item.avatar_color} glyph={item.avatar_glyph} size={16} />
-                <Text class="text-xs font-medium text-foreground">{item.name}</Text>
+                <Avatar color={agent.avatar_color} glyph={agent.avatar_glyph} size={16} />
+                <Text class="text-xs font-medium text-foreground">{agent.name}</Text>
                 <Text class="text-xs text-muted-foreground">×</Text>
               </View>
             ))}
@@ -288,7 +212,7 @@ export function PickerDialog(props: PickerDialogProps) {
         ) : null}
 
         {/* Footer */}
-        <View class="px-5 py-3 border-t border-border/70 flex-row items-center justify-between">
+        <View class="shrink-0 px-5 py-3 border-t border-border/70 flex-row items-center justify-between">
           <View class="flex-row items-center gap-3">
             <Text class="text-xs text-muted-foreground">
               {tr().selectedCount(selectedIds().length)}

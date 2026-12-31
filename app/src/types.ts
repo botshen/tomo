@@ -22,6 +22,20 @@ export interface LocalConfig {
   openai_endpoints?: OpenAIEndpoint[];
 }
 
+export interface AgentProfile {
+  id: string;
+  name: string;
+  engine: EngineKind;
+  endpoint_id?: string;
+  model: string;
+  effort?: string;
+  soul?: string;
+  avatar_color: string;
+  avatar_glyph: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface CatalogItem {
   id: string;
   name: string;
@@ -40,6 +54,7 @@ export interface CatalogItem {
 
 export interface Member {
   id: string;
+  agent_id?: string;
   alias: string;
   engine: EngineKind;
   endpoint_id?: string;

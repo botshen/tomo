@@ -2,7 +2,7 @@ package model
 
 import "time"
 
-// EngineKind identifies the runtime backend behind a bot member.
+// EngineKind identifies the runtime backend behind an agent or model.
 type EngineKind string
 
 const (
@@ -12,7 +12,7 @@ const (
 	EngineClaude      EngineKind = "claude"
 	EngineOpenAI      EngineKind = "openai"
 	EngineOllama      EngineKind = "ollama"
-	EngineDemo        EngineKind = "demo" // kept only for unit tests
+	EngineDemo        EngineKind = "demo" // used strictly in unit tests
 )
 
 // RoomKind distinguishes top-level chats from child sub-threads spawned under a parent room.
@@ -39,7 +39,23 @@ type LocalConfig struct {
 	OpenAIEndpoints []OpenAIEndpoint `json:"openai_endpoints,omitempty"`
 }
 
-// CatalogItem describes an invitable real bot/model discovered on the host.
+// AgentProfile is a user-created reusable Bot in the user's personal roster (~/.tomo/agents.json).
+// Tomo ships with zero built-in agents; users create each Bot and invite it into any room.
+type AgentProfile struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Engine      EngineKind `json:"engine"`
+	EndpointID  string     `json:"endpoint_id,omitempty"`
+	Model       string     `json:"model"`
+	Effort      string     `json:"effort,omitempty"` // "" | "low" | "medium" | "high" | "xhigh"
+	Soul        string     `json:"soul,omitempty"`
+	AvatarColor string     `json:"avatar_color"`
+	AvatarGlyph string     `json:"avatar_glyph"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// CatalogItem describes a real model discovered from local CLIs or configured OpenAI endpoints.
 type CatalogItem struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
@@ -56,14 +72,15 @@ type CatalogItem struct {
 	Available     bool       `json:"available"`
 }
 
-// Member represents a bot participant inside a Tomo session.
+// Member represents a Bot participant inside a Tomo room (instantiated from an AgentProfile).
 type Member struct {
 	ID          string     `json:"id"`
+	AgentID     string     `json:"agent_id,omitempty"`
 	Alias       string     `json:"alias"`
 	Engine      EngineKind `json:"engine"`
 	EndpointID  string     `json:"endpoint_id,omitempty"`
 	Model       string     `json:"model"`
-	Effort      string     `json:"effort,omitempty"` // "" | "low" | "medium" | "high" | "xhigh"
+	Effort      string     `json:"effort,omitempty"`
 	Soul        string     `json:"soul,omitempty"`
 	AvatarColor string     `json:"avatar_color"`
 	AvatarGlyph string     `json:"avatar_glyph"`

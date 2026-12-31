@@ -1,4 +1,5 @@
 import type {
+  AgentProfile,
   CatalogItem,
   CLIStatus,
   LocalConfig,
@@ -55,43 +56,6 @@ export const FALLBACK_CATALOG: CatalogItem[] = [
   },
 ];
 
-export function fallbackStarterRoom(): { room: Room; messages: Message[] } {
-  const now = new Date().toISOString();
-  const room: Room = {
-    id: "room_local_starter",
-    kind: "group",
-    title: "新对话",
-    steward_id: "mem_1",
-    handoff_budget: 0,
-    status: "idle",
-    last_preview: "",
-    updated_at: now,
-    members: [
-      {
-        id: "mem_1",
-        alias: "codex",
-        engine: "codex",
-        model: "gpt-5.4",
-        effort: "medium",
-        avatar_color: "#10B981",
-        avatar_glyph: "◉",
-        is_steward: true,
-      },
-      {
-        id: "mem_2",
-        alias: "gemini-4-neon",
-        engine: "agy",
-        model: "gemini-4-neon",
-        effort: "high",
-        avatar_color: "#F97316",
-        avatar_glyph: "✦",
-        is_steward: false,
-      },
-    ],
-  };
-  return { room, messages: [] };
-}
-
 async function reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
     ...init,
@@ -101,7 +65,8 @@ async function reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+    const txt = await res.text().catch(() => "");
+    throw new Error(txt || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
@@ -113,6 +78,36 @@ export async function fetchHealth(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function fetchAgents(): Promise<AgentProfile[]> {
+  const data = await reqJSON<{ agents: AgentProfile[] }>("/api/agents");
+  return data.agents ?? [];
+}
+
+export async function createAgent(
+  input: Omit<AgentProfile, "id" | "created_at" | "updated_at">,
+): Promise<AgentProfile> {
+  const data = await reqJSON<{ agent: AgentProfile }>("/api/agents", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export async function updateAgent(
+  id: string,
+  input: Omit<AgentProfile, "id" | "created_at" | "updated_at">,
+): Promise<AgentProfile> {
+  const data = await reqJSON<{ agent: AgentProfile }>(`/api/agents/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return data.agent;
+}
+
+export async function deleteAgent(id: string): Promise<void> {
+  await reqJSON<{ ok: boolean }>(`/api/agents/${id}`, { method: "DELETE" });
 }
 
 export async function fetchCatalog(): Promise<CatalogItem[]> {
@@ -140,6 +135,17 @@ export async function saveConfig(
   });
 }
 
+export async function probeProviderModels(
+  baseUrl: string,
+  apiKey: string,
+): Promise<string[]> {
+  const data = await reqJSON<{ ok: boolean; models: string[] }>("/api/providers/probe", {
+    method: "POST",
+    body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+  });
+  return data.models ?? [];
+}
+
 export async function fetchRooms(): Promise<Room[]> {
   const data = await reqJSON<{ rooms: Room[] }>("/api/rooms");
   return data.rooms ?? [];
@@ -150,18 +156,26 @@ export async function fetchMessages(roomId: string): Promise<Message[]> {
   return data.messages ?? [];
 }
 
-export async function createRoom(title: string, members: Omit<Member, "id">[]): Promise<Room> {
+export async function createRoom(
+  title: string,
+  agentIds: string[],
+  members?: Omit<Member, "id">[],
+): Promise<Room> {
   const data = await reqJSON<{ room: Room }>("/api/rooms", {
     method: "POST",
-    body: JSON.stringify({ title, members }),
+    body: JSON.stringify({ title, agent_ids: agentIds, members }),
   });
   return data.room;
 }
 
-export async function inviteMembers(roomId: string, members: Omit<Member, "id">[]): Promise<Room> {
+export async function inviteMembers(
+  roomId: string,
+  agentIds: string[],
+  members?: Omit<Member, "id">[],
+): Promise<Room> {
   const data = await reqJSON<{ room: Room }>(`/api/rooms/${roomId}/members`, {
     method: "POST",
-    body: JSON.stringify({ members }),
+    body: JSON.stringify({ agent_ids: agentIds, members }),
   });
   return data.room;
 }

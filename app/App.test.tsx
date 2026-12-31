@@ -1,30 +1,38 @@
 import { expect, open, test } from "nsh/test";
 
-test("renders real-model UI, spawns sub-thread, opens member profile modal, and creates group", async () => {
-  const app = await open("./App.tsx");
+test("starts with zero built-in agents/rooms, lets user create agents, then create group and spawn sub-thread", async () => {
+  const app = await open("./App.tsx", { width: 1200, height: 800 });
   expect(app.texts()).toContain("Tomo");
-  expect(app.texts()).toContain("新对话");
+  expect(app.texts()).toContain("开始你的第一个 AI 群聊");
 
-  // 1. Spawn a child sub-thread from the group
+  // 1. Create first agent (Codex)
+  await app.press("① 创建智能体");
+  expect(app.texts()).toContain("新建智能体");
+  await app.press("创建");
+
+  // 2. Open Agents roster and create second agent (Gemini Neon)
+  await app.press("智能体");
+  expect(app.texts()).toContain("团队成员 · 1");
+  await app.press("+ 新建智能体");
+  await app.press("Antigravity (agy)");
+  await app.press("创建");
+  expect(app.texts()).toContain("团队成员 · 2");
+
+  // 3. Create group from the two user-created agents
+  await app.press("发起群聊 / 单聊");
+  await app.press("codex");
+  await app.press("gemini-4-neon");
+  await app.press("发起会话");
+  expect(app.texts()).toContain("codex、gemini-4-neon");
+
+  // 4. Spawn sub-thread card and navigate in & back
   await app.press("⚡ 唤起子区");
   expect(app.texts()).toContain("gemini-4-neon 子区");
-  expect(app.texts()).toContain("进入单聊 ›");
-
-  // 2. Enter sub-thread and return to parent
   await app.press("gemini-4-neon 子区 >> nth=1");
   expect(app.texts()).toContain("← 返回主群");
   await app.press("← 返回主群");
 
-  // 3. Open grouped picker (no fake demo bots!) and create a new group
-  await app.press("发起 AI 群聊");
-  expect(app.texts()).toContain("Codex 订阅");
-  expect(app.texts()).toContain("Antigravity (agy)");
-  await app.press("Codex");
-  await app.press("Gemini Neon");
-  await app.press("创建群聊");
-  expect(app.texts()).toContain("Codex、Gemini Neon");
-
-  // 4. Switch language to English
+  // 5. Toggle language to English
   await app.press("Switch Language");
-  expect(app.texts()).toContain("+ New");
+  expect(app.texts()).toContain("Agents");
 });

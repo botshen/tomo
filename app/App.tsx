@@ -2,9 +2,11 @@ import { computed, effect, Image, mount, Scroll, signal, Text, View } from "nsh"
 import { Input, TextView } from "nsh/base";
 import tomoIcon from "./assets/icon.png";
 import {
+  createAgent,
   createRoom,
+  deleteAgent,
   FALLBACK_CATALOG,
-  fallbackStarterRoom,
+  fetchAgents,
   fetchCatalog,
   fetchConfig,
   fetchHealth,
@@ -15,8 +17,10 @@ import {
   saveConfig,
   sendMessage,
   spawnSubthread,
+  updateAgent,
   updateMember,
 } from "./src/api";
+import { AgentFormDialog } from "./src/components/AgentFormDialog";
 import { Avatar } from "./src/components/Avatar";
 import { Drawer } from "./src/components/Drawer";
 import { MemberModal } from "./src/components/MemberModal";
@@ -24,6 +28,7 @@ import { PickerDialog } from "./src/components/PickerDialog";
 import { SettingsDialog } from "./src/components/SettingsDialog";
 import { locale, tr } from "./src/i18n";
 import type {
+  AgentProfile,
   CatalogItem,
   CLIStatus,
   LocalConfig,
@@ -80,27 +85,31 @@ function statusLabel(status?: string): string {
 }
 
 export function App() {
-  const starter = fallbackStarterRoom();
+  // Zero built-in agents & zero built-in rooms by design!
   const connected = signal(false);
   const catalog = signal<CatalogItem[]>(FALLBACK_CATALOG);
   const clis = signal<CLIStatus[]>([]);
   const localConfig = signal<LocalConfig>({ locale: "zh", openai_endpoints: [] });
-  const rooms = signal<Room[]>([starter.room]);
-  const activeRoomId = signal<string>(starter.room.id);
-  const messagesByRoom = signal<Record<string, Message[]>>({
-    [starter.room.id]: starter.messages,
-  });
+  const agents = signal<AgentProfile[]>([]);
+  const rooms = signal<Room[]>([]);
+  const activeView = signal<"chat" | "agents">("chat");
+  const activeRoomId = signal<string>("");
+  const messagesByRoom = signal<Record<string, Message[]>>({});
+
   const draft = signal("");
   const target = signal(""); // "" = Steward, "all" = broadcast, or member_id
+  const agentSearch = signal("");
   const drawerOpen = signal(false);
   const pickerOpen = signal(false);
   const pickerMode = signal<"create" | "invite">("create");
   const settingsOpen = signal(false);
+  const agentFormOpen = signal(false);
+  const editingAgent = signal<AgentProfile | null>(null);
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
 
   const topRooms = computed(() => rooms().filter((r) => !r.parent_id));
-  const activeRoom = computed(() => rooms().find((r) => r.id === activeRoomId()) ?? rooms()[0]);
+  const activeRoom = computed(() => rooms().find((r) => r.id === activeRoomId()));
   const primaryMember = computed(() => {
     const rm = activeRoom();
     if (!rm || rm.members.length === 0) return undefined;
@@ -119,13 +128,20 @@ export function App() {
     const rm = activeRoom();
     return rm ? (messagesByRoom()[rm.id] ?? []) : [];
   });
-  const existingModels = computed(() => {
+  const existingAgentIds = computed(() => {
     const rm = activeRoom();
-    return rm ? rm.members.map((m) => `${m.engine}:${m.model}`) : [];
+    return rm ? rm.members.map((m) => m.agent_id || m.id) : [];
+  });
+  const filteredRoster = computed(() => {
+    const q = agentSearch().trim().toLowerCase();
+    return agents().filter((a) => {
+      if (!q) return true;
+      return `${a.name} ${a.engine} ${a.model} ${a.soul ?? ""}`.toLowerCase().includes(q);
+    });
   });
 
   const refreshActiveMessages = async (roomId: string) => {
-    if (!connected()) return;
+    if (!connected() || !roomId) return;
     try {
       const list = await fetchMessages(roomId);
       messagesByRoom.update((prev) => ({ ...prev, [roomId]: list }));
@@ -137,20 +153,21 @@ export function App() {
   const refreshRoomsAndActive = async () => {
     if (!connected()) return;
     try {
+      const rm = activeRoom();
       const [rms, msgs] = await Promise.all([
         fetchRooms(),
-        activeRoom() ? fetchMessages(activeRoom()!.id) : Promise.resolve(null),
+        rm ? fetchMessages(rm.id) : Promise.resolve(null),
       ]);
-      if (rms.length > 0) rooms.set(rms);
-      if (msgs && activeRoom()) {
-        messagesByRoom.update((prev) => ({ ...prev, [activeRoom()!.id]: msgs }));
+      rooms.set(rms);
+      if (msgs && rm) {
+        messagesByRoom.update((prev) => ({ ...prev, [rm.id]: msgs }));
       }
     } catch {
       // Ignore transient poll error
     }
   };
 
-  // Initial sync with tomod
+  // Initial sync with tomod (never injects ghost rooms!)
   effect(() => {
     let alive = true;
     (async () => {
@@ -158,13 +175,16 @@ export function App() {
       if (!alive || !ok) return;
       connected.set(true);
       try {
-        const [cat, rms, cfgRes] = await Promise.all([
+        const [cat, ags, rms, cfgRes] = await Promise.all([
           fetchCatalog(),
+          fetchAgents(),
           fetchRooms(),
           fetchConfig(),
         ]);
         if (!alive) return;
         catalog.set(cat);
+        agents.set(ags);
+        rooms.set(rms);
         if (cfgRes.clis) clis.set(cfgRes.clis);
         if (cfgRes.config) {
           localConfig.set(cfgRes.config);
@@ -173,7 +193,6 @@ export function App() {
           }
         }
         if (rms.length > 0) {
-          rooms.set(rms);
           const firstTop = rms.find((r) => !r.parent_id) ?? rms[0];
           activeRoomId.set(firstTop.id);
           const msgs = await fetchMessages(firstTop.id);
@@ -201,7 +220,7 @@ export function App() {
           m.status === "streaming" ||
           m.subthread_status === "working",
       );
-    const interval = anyWorking ? 180 : 2200;
+    const interval = anyWorking ? 160 : 2400;
     const timer = setInterval(() => {
       void refreshRoomsAndActive();
     }, interval);
@@ -209,6 +228,7 @@ export function App() {
   });
 
   const selectRoom = (roomId: string) => {
+    activeView.set("chat");
     activeRoomId.set(roomId);
     target.set("");
     void refreshActiveMessages(roomId);
@@ -223,7 +243,7 @@ export function App() {
       try {
         await saveConfig(nextCfg);
       } catch {
-        // keep UI preference locally
+        // ignore
       }
     }
   };
@@ -247,32 +267,76 @@ export function App() {
     }
   };
 
-  const handleConfirmPicker = async (title: string, picked: CatalogItem[]) => {
-    const payload = picked.map((c, idx) => ({
-      alias: c.alias,
-      engine: c.engine,
-      endpoint_id: c.endpoint_id,
-      model: c.model,
-      effort: c.default_effort ?? "",
-      avatar_color: c.avatar_color,
-      avatar_glyph: c.avatar_glyph,
+  const handleSaveAgent = async (
+    data: Omit<AgentProfile, "id" | "created_at" | "updated_at">,
+    editId?: string,
+  ) => {
+    if (editId) {
+      if (connected()) {
+        try {
+          const updated = await updateAgent(editId, data);
+          agents.update((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      agents.update((prev) => prev.map((a) => (a.id === editId ? { ...a, ...data } : a)));
+    } else {
+      if (connected()) {
+        try {
+          const created = await createAgent(data);
+          agents.update((prev) => [created, ...prev]);
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      const localAg: AgentProfile = { ...data, id: `agt_${Date.now()}_${Math.random()}` };
+      agents.update((prev) => [localAg, ...prev]);
+    }
+  };
+
+  const handleDeleteAgent = async (id: string) => {
+    if (connected()) {
+      try {
+        await deleteAgent(id);
+      } catch {
+        // ignore
+      }
+    }
+    agents.update((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const handleConfirmPicker = async (title: string, picked: AgentProfile[]) => {
+    const agentIds = picked.map((a) => a.id);
+    const membersPayload = picked.map((a, idx) => ({
+      agent_id: a.id,
+      alias: a.name,
+      engine: a.engine,
+      endpoint_id: a.endpoint_id,
+      model: a.model,
+      effort: a.effort ?? "",
+      soul: a.soul ?? "",
+      avatar_color: a.avatar_color,
+      avatar_glyph: a.avatar_glyph,
       is_steward: idx === 0 && pickerMode() === "create",
     }));
 
     if (pickerMode() === "create") {
       if (connected()) {
         try {
-          const rm = await createRoom(title, payload);
+          const rm = await createRoom(title, agentIds);
           rooms.update((prev) => [rm, ...prev]);
           messagesByRoom.update((prev) => ({ ...prev, [rm.id]: [] }));
           selectRoom(rm.id);
           return;
         } catch {
-          // fall through to local mode
+          // fall through to offline test mode
         }
       }
       const localId = `room_${Date.now()}`;
-      const localMembers = payload.map((m, i) => ({ ...m, id: `mem_${Date.now()}_${i}` }));
+      const localMembers = membersPayload.map((m, i) => ({ ...m, id: `mem_${Date.now()}_${i}` }));
       const localRoom: Room = {
         id: localId,
         kind: localMembers.length > 1 ? "group" : "direct",
@@ -291,14 +355,14 @@ export function App() {
       if (!rm) return;
       if (connected()) {
         try {
-          const updated = await inviteMembers(rm.id, payload);
+          const updated = await inviteMembers(rm.id, agentIds);
           rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
           return;
         } catch {
           // fall through
         }
       }
-      const added = payload.map((m, i) => ({
+      const added = membersPayload.map((m, i) => ({
         ...m,
         id: `mem_${Date.now()}_${i}`,
         is_steward: false,
@@ -349,7 +413,6 @@ export function App() {
     );
   };
 
-  // Spawn an independent child direct chat (sub-thread) for a member under the current room
   const handleSpawnSubthread = async (member?: Member) => {
     const rm = activeRoom();
     if (!rm) return;
@@ -380,7 +443,7 @@ export function App() {
         }
         return;
       } catch {
-        // fall through to offline local sub-thread
+        // fall through
       }
     }
 
@@ -450,30 +513,48 @@ export function App() {
         }));
         setTimeout(() => void refreshRoomsAndActive(), 120);
         return;
-      } catch {
-        // fall through
+      } catch (err) {
+        const now = new Date().toISOString();
+        messagesByRoom.update((prev) => ({
+          ...prev,
+          [rm.id]: [
+            ...(prev[rm.id] ?? []),
+            {
+              id: `msg_err_${Date.now()}`,
+              room_id: rm.id,
+              author_kind: "system",
+              author_name: "Tomo",
+              content: `发送失败：${String(err)}`,
+              status: "error",
+              created_at: now,
+            },
+          ],
+        }));
+        return;
       }
     }
 
     const now = new Date().toISOString();
-    const userMsg: Message = {
-      id: `msg_u_${Date.now()}`,
-      room_id: rm.id,
-      author_kind: "user",
-      author_name: "You",
-      content,
-      status: "done",
-      created_at: now,
-    };
     messagesByRoom.update((prev) => ({
       ...prev,
-      [rm.id]: [...(prev[rm.id] ?? []), userMsg],
+      [rm.id]: [
+        ...(prev[rm.id] ?? []),
+        {
+          id: `msg_u_${Date.now()}`,
+          room_id: rm.id,
+          author_kind: "user",
+          author_name: "You",
+          content,
+          status: "done",
+          created_at: now,
+        },
+      ],
     }));
   };
 
   return (
     <View class="flex-1 flex-row bg-background">
-      {/* Left Sidebar: Unified Room + Child Sub-thread Tree */}
+      {/* Left Sidebar: Agents + Providers + Unified Room/Sub-thread Tree */}
       <View class="w-[264px] h-full border-r border-border/80 bg-muted/35 flex-col pt-11">
         <View class="shrink-0 px-4 pb-3 flex-row items-center justify-between">
           <View class="flex-row items-center gap-2">
@@ -483,6 +564,48 @@ export function App() {
               class={`w-2 h-2 rounded-full ${connected() ? "bg-emerald-500" : "bg-amber-400"}`}
             />
           </View>
+        </View>
+
+        {/* Primary Nav: Agents & Providers */}
+        <View class="shrink-0 px-2.5 pb-3 gap-1">
+          <View
+            role="button"
+            accessibilityLabel={tr().agentsNav}
+            onPress={() => activeView.set("agents")}
+            class={`flex-row items-center justify-between px-3 h-9 rounded-xl border ${
+              activeView() === "agents"
+                ? "bg-[#E9EEF6] border-border/80"
+                : "border-transparent active:bg-muted/80"
+            }`}
+          >
+            <View class="flex-row items-center gap-2">
+              <Text class="text-sm text-primary">◈</Text>
+              <Text class="text-sm font-medium text-foreground">{tr().agentsNav}</Text>
+            </View>
+            <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
+              <Text class="text-xs text-muted-foreground">{agents().length}</Text>
+            </View>
+          </View>
+
+          <View
+            role="button"
+            accessibilityLabel={tr().providersNav}
+            onPress={() => settingsOpen.set(true)}
+            class="flex-row items-center justify-between px-3 h-9 rounded-xl border border-transparent active:bg-muted/80"
+          >
+            <View class="flex-row items-center gap-2">
+              <Text class="text-sm text-muted-foreground">⚙</Text>
+              <Text class="text-sm font-medium text-foreground">{tr().providersNav}</Text>
+            </View>
+            <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
+              <Text class="text-xs text-muted-foreground">{catalog().length}</Text>
+            </View>
+          </View>
+        </View>
+
+        {/* Chats & Groups Section Header */}
+        <View class="shrink-0 px-4 pt-1 pb-2 flex-row items-center justify-between">
+          <Text class="text-xs font-semibold text-muted-foreground">{tr().roomsSection}</Text>
           <View
             role="button"
             accessibilityLabel={tr().newGroupTitle}
@@ -490,15 +613,16 @@ export function App() {
               pickerMode.set("create");
               pickerOpen.set(true);
             }}
-            class="px-2.5 h-7 rounded-lg bg-background border border-border/80 items-center justify-center active:bg-muted"
+            class="px-2 h-6 rounded-md bg-background border border-border/80 items-center justify-center active:bg-muted"
           >
             <Text class="text-xs font-medium text-foreground">{tr().newGroup}</Text>
           </View>
         </View>
 
+        {/* Rooms + Indented Sub-threads */}
         <Scroll class="flex-1 overflow-hidden px-2.5" contentClass="gap-1 pb-4">
           {topRooms().map((rm) => {
-            const selected = rm.id === activeRoom()?.id;
+            const selected = activeView() === "chat" && rm.id === activeRoom()?.id;
             const first = rm.members[0];
             const children = rooms().filter((c) => c.parent_id === rm.id);
             return (
@@ -517,7 +641,7 @@ export function App() {
                     glyph={first?.avatar_glyph ?? "◉"}
                     size={34}
                   />
-                  <View class="flex-1 gap-0.5">
+                  <View class="flex-1 min-w-0 gap-0.5">
                     <View class="flex-row items-center justify-between gap-1">
                       <Text class="text-sm font-medium text-foreground line-clamp-1">
                         {rm.title}
@@ -539,11 +663,10 @@ export function App() {
                   </View>
                 </View>
 
-                {/* Indented child sub-threads */}
                 {children.length > 0 ? (
                   <View class="pl-4 ml-3.5 border-l border-border/80 gap-0.5 py-0.5">
                     {children.map((sub) => {
-                      const subSel = sub.id === activeRoom()?.id;
+                      const subSel = activeView() === "chat" && sub.id === activeRoom()?.id;
                       const owner = sub.members[0];
                       return (
                         <View
@@ -575,24 +698,14 @@ export function App() {
           })}
         </Scroll>
 
-        {/* Sidebar Footer: Engine/API Settings + Language Toggle */}
+        {/* Sidebar Footer */}
         <View class="shrink-0 px-3 py-2.5 border-t border-border/70 flex-row items-center justify-between gap-2">
-          <View
-            role="button"
-            accessibilityLabel={tr().settingsBtn}
-            onPress={() => settingsOpen.set(true)}
-            class="flex-1 flex-row items-center gap-1.5 px-2.5 h-8 rounded-lg bg-background border border-border/80 active:bg-muted"
-          >
-            <Text class="text-xs text-muted-foreground">⚙</Text>
-            <Text class="text-xs font-medium text-foreground line-clamp-1">
-              {tr().settingsBtn}
-            </Text>
-          </View>
+          <Text class="text-xs text-muted-foreground">v0.4 · NSH + Go</Text>
           <View
             role="button"
             accessibilityLabel="Switch Language"
             onPress={() => void toggleLocale()}
-            class="px-2.5 h-8 rounded-lg bg-background border border-border/80 items-center justify-center active:bg-muted"
+            class="px-2.5 h-7 rounded-lg bg-background border border-border/80 items-center justify-center active:bg-muted"
           >
             <Text class="text-xs font-semibold text-primary">
               {locale() === "zh" ? "EN" : "中文"}
@@ -601,326 +714,472 @@ export function App() {
         </View>
       </View>
 
-      {/* Center Chat Stage */}
-      <View class="flex-1 h-full flex-col bg-background">
-        {/* Clean centered floating pill header */}
-        <View class="shrink-0 h-14 px-5 pt-2 flex-row items-center justify-between">
-          <View class="min-w-[100px] flex-row items-center">
-            {parentRoom() ? (
-              <View
-                role="button"
-                accessibilityLabel={tr().backToParent}
-                onPress={() => selectRoom(parentRoom()!.id)}
-                class="px-2.5 h-7 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
-              >
-                <Text class="text-xs font-medium text-primary">{tr().backToParent}</Text>
-              </View>
-            ) : null}
-          </View>
-
-          <View class="flex-row items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-muted/65 border border-border/65">
-            <View class="flex-row items-center gap-1">
-              {(activeRoom()?.members ?? []).slice(0, 3).map((m) => (
-                <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={22} />
-              ))}
+      {/* Main Content Area: Agents Roster Page OR Active Chat OR Clean Empty Onboarding */}
+      {activeView() === "agents" ? (
+        <View class="flex-1 h-full flex-col bg-background">
+          <View class="shrink-0 px-8 pt-10 pb-5 border-b border-border/60 flex-row items-center justify-between gap-4">
+            <View class="flex-1 gap-1">
+              <Text class="text-xl font-bold text-foreground">{tr().agentsPageTitle}</Text>
+              <Text class="text-xs text-muted-foreground">{tr().agentsPageDesc}</Text>
             </View>
-            <View>
-              <View class="flex-row items-center gap-1.5">
-                {activeRoom()?.parent_id ? (
-                  <View class="px-1.5 py-0.5 rounded bg-accent">
-                    <Text class="text-xs font-medium text-primary">{tr().subthreadBadge}</Text>
-                  </View>
-                ) : null}
-                <Text class="text-sm font-semibold text-foreground line-clamp-1">
-                  {activeRoom()?.title ?? "Tomo"}
-                </Text>
-              </View>
-              <Text class="text-xs text-muted-foreground line-clamp-1">
-                {parentRoom()
-                  ? `${parentRoom()!.title} · ${(activeRoom()?.members ?? []).map((m) => m.alias).join("、")}`
-                  : activeRoom()?.members.length === 1
-                    ? activeRoom()!.members[0].model || activeRoom()!.members[0].alias
-                    : (activeRoom()?.members ?? []).map((m) => m.alias).join("、")}
-              </Text>
-            </View>
-          </View>
-
-          <View class="min-w-[100px] flex-row justify-end">
             <View
               role="button"
-              accessibilityLabel={tr().roomInfo}
-              onPress={() => drawerOpen.update((v) => !v)}
-              class="w-8 h-8 rounded-lg items-center justify-center active:bg-muted"
+              accessibilityLabel={tr().createAgentBtn}
+              onPress={() => {
+                editingAgent.set(null);
+                agentFormOpen.set(true);
+              }}
+              class="px-4 h-9 rounded-xl bg-primary items-center justify-center active:bg-primary/90"
             >
-              <Text class="text-sm text-muted-foreground">◫</Text>
+              <Text class="text-sm font-medium text-primary-foreground">{tr().createAgentBtn}</Text>
             </View>
           </View>
-        </View>
 
-        {/* Message timeline */}
-        <Scroll class="flex-1 overflow-hidden px-6" contentClass="gap-4 py-4">
-          {activeMessages().map((msg) => {
-            if (msg.author_kind === "system") {
-              return (
-                <View class="items-center py-1">
-                  <View class="px-3.5 py-1.5 rounded-full bg-muted/70 border border-border/55">
-                    <Text class="text-xs text-muted-foreground">{msg.content}</Text>
-                  </View>
-                </View>
-              );
-            }
-
-            // Interactive Sub-Thread Card embedded inside the main group
-            if (msg.author_kind === "subthread" && msg.subthread_id) {
-              const targetSubId = msg.subthread_id;
-              return (
-                <View class="flex-row items-start gap-2.5">
-                  <View class="pt-1">
-                    <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
-                  </View>
-                  <View
-                    role="button"
-                    accessibilityLabel={msg.subthread_title || msg.author_name}
-                    onPress={() => selectRoom(targetSubId)}
-                    class="w-[460px] max-w-[78%] p-3.5 rounded-2xl bg-accent/55 border border-primary/30 gap-2 active:bg-accent"
-                  >
-                    <View class="flex-row items-center justify-between gap-2">
-                      <View class="flex-row items-center gap-1.5 flex-1">
-                        <View class="px-1.5 py-0.5 rounded bg-primary/15">
-                          <Text class="text-xs font-semibold text-primary">
-                            {tr().subthreadBadge}
-                          </Text>
-                        </View>
-                        <Text class="text-sm font-semibold text-foreground line-clamp-1">
-                          {msg.subthread_title || msg.author_name}
-                        </Text>
-                      </View>
-                      <View class="flex-row items-center gap-1.5">
-                        <View
-                          class={`w-2 h-2 rounded-full ${statusDotClass(msg.subthread_status)}`}
-                        />
-                        <Text class="text-xs text-muted-foreground">
-                          {statusLabel(msg.subthread_status)}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <Text class="text-xs text-muted-foreground line-clamp-2">{msg.content}</Text>
-
-                    <View class="flex-row items-center justify-between pt-0.5">
-                      <Text class="text-xs text-muted-foreground">
-                        {msg.author_name} · {msg.engine}
-                      </Text>
-                      <Text class="text-xs font-medium text-primary">{tr().openSubthread}</Text>
-                    </View>
-                  </View>
-                </View>
-              );
-            }
-
-            // Calm, native IM-style soft-blue user bubble with dark readable text
-            if (msg.author_kind === "user") {
-              return (
-                <View class="flex-row justify-end">
-                  <View class="max-w-[72%] px-3.5 py-2.5 rounded-2xl bg-[#E8F0FE] border border-[#D4E3FC]">
-                    <Text class="text-sm text-foreground">{msg.content}</Text>
-                  </View>
-                </View>
-              );
-            }
-
-            const isWaiting = msg.status === "waiting" && !msg.content && !msg.thinking;
-            const showThinking = Boolean(expandedThinking()[msg.id]);
-            const meta = formatMeta(msg);
-
-            return (
-              <View class="flex-row items-start gap-2.5">
-                <View class="pt-5">
-                  <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
-                </View>
-                <View class="max-w-[76%] gap-1">
-                  <View class="flex-row items-center gap-1.5">
-                    <Text class="text-xs font-medium text-muted-foreground">{msg.author_name}</Text>
-                    {msg.is_steward && (activeRoom()?.members.length ?? 0) > 1 ? (
-                      <View class="px-1.5 py-0.5 rounded bg-emerald-500/15">
-                        <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
-                      </View>
-                    ) : (
-                      <View class="px-1.5 py-0.5 rounded bg-accent">
-                        <Text class="text-xs font-medium text-primary">{tr().botBadge}</Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View class="px-3.5 py-2.5 rounded-2xl bg-[#F4F5F7] border border-[#E7E9EE] gap-1.5">
-                    {isWaiting ? (
-                      <Text class="text-sm text-muted-foreground">
-                        ◌ {msg.stage || tr().waitingDefault}
-                      </Text>
-                    ) : null}
-
-                    {msg.thinking ? (
-                      <View class="gap-1">
-                        <View
-                          role="button"
-                          onPress={() =>
-                            expandedThinking.update((prev) => ({
-                              ...prev,
-                              [msg.id]: !prev[msg.id],
-                            }))
-                          }
-                          class="self-start px-2 py-0.5 rounded-md bg-background/85 border border-border/50"
-                        >
-                          <Text class="text-xs text-muted-foreground">
-                            {tr().thinking} {showThinking ? "▾" : "▸"}
-                          </Text>
-                        </View>
-                        {showThinking ? (
-                          <Text class="text-xs text-muted-foreground">{msg.thinking}</Text>
-                        ) : null}
-                      </View>
-                    ) : null}
-
-                    {msg.content ? (
-                      <TextView
-                        markdown={msg.content}
-                        options={{ streaming: msg.status !== "done" }}
-                        selectable
-                      />
-                    ) : null}
-
-                    {msg.error ? (
-                      <Text class="text-xs text-destructive">{msg.error}</Text>
-                    ) : null}
-                  </View>
-
-                  {msg.status === "done" && meta ? (
-                    <Text class="text-xs text-muted-foreground pl-1">{meta}</Text>
-                  ) : null}
-                </View>
-              </View>
-            );
-          })}
-        </Scroll>
-
-        {/* Bottom recipient chips + flat pill composer + quiet micro-toolbar */}
-        <View class="shrink-0 px-6 pb-3.5 pt-1 gap-2">
-          {(activeRoom()?.members.length ?? 0) > 1 ? (
-            <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Text class="text-xs text-muted-foreground">{tr().sendTo}</Text>
-                <View
-                  role="button"
-                  onPress={() => target.set(target() === "all" ? "" : "all")}
-                  class={`px-2.5 h-6 rounded-full border items-center justify-center ${
-                    target() === "all"
-                      ? "bg-accent border-primary/45"
-                      : "bg-background border-border"
-                  }`}
-                >
-                  <Text
-                    class={`text-xs font-medium ${
-                      target() === "all" ? "text-primary" : "text-foreground"
-                    }`}
-                  >
-                    {tr().everyone}
-                  </Text>
-                </View>
-                {(activeRoom()?.members ?? []).map((m) => {
-                  const on = target() === m.id || (target() === "" && m.is_steward);
-                  return (
-                    <View
-                      role="button"
-                      onPress={() => target.set(target() === m.id ? "" : m.id)}
-                      class={`flex-row items-center gap-1.5 pl-1 pr-2.5 h-6 rounded-full border ${
-                        on ? "bg-accent border-primary/45" : "bg-background border-border"
-                      }`}
-                    >
-                      <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={16} />
-                      <Text class="text-xs text-foreground">{m.alias}</Text>
-                      {m.is_steward ? (
-                        <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-
-              <View
-                role="button"
-                accessibilityLabel={tr().spawnSubthread}
-                onPress={() => void handleSpawnSubthread()}
-                class="px-2.5 h-6 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
-              >
-                <Text class="text-xs font-medium text-primary">{tr().spawnSubthread}</Text>
-              </View>
+          <Scroll class="flex-1 overflow-hidden px-8" contentClass="gap-4 py-6 max-w-[760px]">
+            <View class="flex-row items-center justify-between">
+              <Text class="text-xs font-semibold text-muted-foreground">
+                {tr().agentsRosterHeader(agents().length)}
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                {tr().detectedModelsHint(catalog().length)}
+              </Text>
             </View>
-          ) : null}
 
-          <View class="flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full bg-background border border-border shadow-sm">
-            <View class="flex-1">
+            <View class="bg-muted/60 rounded-xl px-3.5 h-9 justify-center border border-border/75">
               <Input
-                value={draft()}
-                placeholder={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
-                submitBehavior="submit"
-                onChange={({ value }) => draft.set(value)}
-                onSubmit={() => void handleSend()}
+                value={agentSearch()}
+                placeholder={tr().searchAgentsPlaceholder}
+                onChange={({ value }) => agentSearch.set(value)}
                 class="text-sm text-foreground"
               />
             </View>
-            <View
-              role="button"
-              accessibilityLabel="Send"
-              onPress={() => void handleSend()}
-              class={`w-8 h-8 rounded-full items-center justify-center ${
-                draft().trim() ? "bg-primary active:bg-primary/90" : "bg-muted"
-              }`}
-            >
-              <Text
-                class={`text-sm font-bold ${
-                  draft().trim() ? "text-primary-foreground" : "text-muted-foreground"
-                }`}
-              >
-                ↑
+
+            {agents().length === 0 ? (
+              <View class="p-8 rounded-2xl bg-muted/40 border border-dashed border-border items-center gap-3">
+                <Image src={tomoIcon} class="w-12 h-12 rounded-2xl" />
+                <Text class="text-base font-semibold text-foreground">{tr().noAgentsTitle}</Text>
+                <Text class="text-xs text-muted-foreground text-center">{tr().noAgentsDesc}</Text>
+                <View
+                  role="button"
+                  onPress={() => {
+                    editingAgent.set(null);
+                    agentFormOpen.set(true);
+                  }}
+                  class="mt-1 px-4 h-9 rounded-xl bg-primary items-center justify-center"
+                >
+                  <Text class="text-sm font-medium text-primary-foreground">
+                    {tr().createAgentBtn}
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <View class="rounded-2xl bg-muted/35 border border-border/75 overflow-hidden">
+                {filteredRoster().map((ag) => (
+                  <View class="px-4 py-3 flex-row items-center gap-3 border-b border-border/50">
+                    <Avatar color={ag.avatar_color} glyph={ag.avatar_glyph} size={36} />
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text class="text-sm font-semibold text-foreground line-clamp-1">
+                        {ag.name}
+                      </Text>
+                      <Text class="text-xs text-muted-foreground line-clamp-1">
+                        {ag.engine} · {ag.model || "default"}
+                        {ag.effort ? ` · ${tr().thinkingShort(ag.effort)}` : ""}
+                      </Text>
+                    </View>
+                    <View class="flex-row items-center gap-2">
+                      <View
+                        role="button"
+                        onPress={() => {
+                          pickerMode.set("create");
+                          void handleConfirmPicker(ag.name, [ag]);
+                        }}
+                        class="px-2.5 h-7 rounded-lg bg-accent border border-primary/25 items-center justify-center"
+                      >
+                        <Text class="text-xs font-medium text-primary">{tr().startDirectChat}</Text>
+                      </View>
+                      <View
+                        role="button"
+                        onPress={() => {
+                          editingAgent.set(ag);
+                          agentFormOpen.set(true);
+                        }}
+                        class="px-2.5 h-7 rounded-lg bg-background border border-border items-center justify-center"
+                      >
+                        <Text class="text-xs text-foreground">{tr().editBtn}</Text>
+                      </View>
+                      <View
+                        role="button"
+                        onPress={() => void handleDeleteAgent(ag.id)}
+                        class="w-7 h-7 rounded-lg items-center justify-center active:bg-muted"
+                      >
+                        <Text class="text-xs text-muted-foreground">✕</Text>
+                      </View>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            )}
+          </Scroll>
+        </View>
+      ) : !activeRoom() ? (
+        /* Clean Zero-Builtin Onboarding Canvas */
+        <View class="flex-1 h-full items-center justify-center p-8 bg-background">
+          <View class="w-[460px] max-w-full p-7 rounded-3xl bg-muted/35 border border-border/80 items-center gap-4">
+            <Image src={tomoIcon} class="w-16 h-16 rounded-2xl" />
+            <Text class="text-xl font-bold text-foreground">{tr().noRoomsTitle}</Text>
+            <Text class="text-xs text-muted-foreground text-center">{tr().noRoomsDesc}</Text>
+            <View class="px-3 py-1 rounded-full bg-accent border border-primary/25">
+              <Text class="text-xs font-medium text-primary">
+                {tr().detectedModelsHint(catalog().length)}
               </Text>
+            </View>
+            <View class="flex-row items-center gap-3 pt-2">
+              <View
+                role="button"
+                accessibilityLabel={tr().step1CreateAgent}
+                onPress={() => {
+                  editingAgent.set(null);
+                  agentFormOpen.set(true);
+                }}
+                class="px-4 h-9 rounded-xl bg-primary items-center justify-center active:bg-primary/90"
+              >
+                <Text class="text-sm font-medium text-primary-foreground">
+                  {tr().step1CreateAgent}
+                </Text>
+              </View>
+              <View
+                role="button"
+                accessibilityLabel={tr().step2CreateRoom}
+                onPress={() => {
+                  pickerMode.set("create");
+                  pickerOpen.set(true);
+                }}
+                class="px-4 h-9 rounded-xl bg-background border border-border items-center justify-center active:bg-muted"
+              >
+                <Text class="text-sm font-medium text-foreground">{tr().step2CreateRoom}</Text>
+              </View>
+            </View>
+          </View>
+        </View>
+      ) : (
+        /* Active Chat Stage */
+        <View class="flex-1 h-full flex-col bg-background">
+          {/* Clean centered floating pill header */}
+          <View class="shrink-0 h-14 px-5 pt-2 flex-row items-center justify-between">
+            <View class="min-w-[100px] flex-row items-center">
+              {parentRoom() ? (
+                <View
+                  role="button"
+                  accessibilityLabel={tr().backToParent}
+                  onPress={() => selectRoom(parentRoom()!.id)}
+                  class="px-2.5 h-7 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
+                >
+                  <Text class="text-xs font-medium text-primary">{tr().backToParent}</Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View class="flex-row items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-muted/65 border border-border/65">
+              <View class="flex-row items-center gap-1">
+                {(activeRoom()?.members ?? []).slice(0, 3).map((m) => (
+                  <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={22} />
+                ))}
+              </View>
+              <View>
+                <View class="flex-row items-center gap-1.5">
+                  {activeRoom()?.parent_id ? (
+                    <View class="px-1.5 py-0.5 rounded bg-accent">
+                      <Text class="text-xs font-medium text-primary">{tr().subthreadBadge}</Text>
+                    </View>
+                  ) : null}
+                  <Text class="text-sm font-semibold text-foreground line-clamp-1">
+                    {activeRoom()?.title ?? "Tomo"}
+                  </Text>
+                </View>
+                <Text class="text-xs text-muted-foreground line-clamp-1">
+                  {parentRoom()
+                    ? `${parentRoom()!.title} · ${(activeRoom()?.members ?? []).map((m) => m.alias).join("、")}`
+                    : activeRoom()?.members.length === 1
+                      ? activeRoom()!.members[0].model || activeRoom()!.members[0].alias
+                      : (activeRoom()?.members ?? []).map((m) => m.alias).join("、")}
+                </Text>
+              </View>
+            </View>
+
+            <View class="min-w-[100px] flex-row justify-end">
+              <View
+                role="button"
+                accessibilityLabel={tr().roomInfo}
+                onPress={() => drawerOpen.update((v) => !v)}
+                class="w-8 h-8 rounded-lg items-center justify-center active:bg-muted"
+              >
+                <Text class="text-sm text-muted-foreground">◫</Text>
+              </View>
             </View>
           </View>
 
-          {/* Quiet bottom micro-toolbar (Workspace + 1-click Model & Thinking Effort picker) */}
-          <View class="flex-row items-center justify-between px-1">
-            <View class="flex-row items-center gap-3">
+          {/* Message timeline */}
+          <Scroll class="flex-1 overflow-hidden px-6" contentClass="gap-4 py-4">
+            {activeMessages().map((msg) => {
+              if (msg.author_kind === "system") {
+                return (
+                  <View class="items-center py-1">
+                    <View class="px-3.5 py-1.5 rounded-full bg-muted/70 border border-border/55">
+                      <Text class="text-xs text-muted-foreground">{msg.content}</Text>
+                    </View>
+                  </View>
+                );
+              }
+
+              if (msg.author_kind === "subthread" && msg.subthread_id) {
+                const targetSubId = msg.subthread_id;
+                return (
+                  <View class="flex-row items-start gap-2.5">
+                    <View class="pt-1">
+                      <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
+                    </View>
+                    <View
+                      role="button"
+                      accessibilityLabel={msg.subthread_title || msg.author_name}
+                      onPress={() => selectRoom(targetSubId)}
+                      class="w-[460px] max-w-[78%] p-3.5 rounded-2xl bg-accent/55 border border-primary/30 gap-2 active:bg-accent"
+                    >
+                      <View class="flex-row items-center justify-between gap-2">
+                        <View class="flex-row items-center gap-1.5 flex-1">
+                          <View class="px-1.5 py-0.5 rounded bg-primary/15">
+                            <Text class="text-xs font-semibold text-primary">
+                              {tr().subthreadBadge}
+                            </Text>
+                          </View>
+                          <Text class="text-sm font-semibold text-foreground line-clamp-1">
+                            {msg.subthread_title || msg.author_name}
+                          </Text>
+                        </View>
+                        <View class="flex-row items-center gap-1.5">
+                          <View
+                            class={`w-2 h-2 rounded-full ${statusDotClass(msg.subthread_status)}`}
+                          />
+                          <Text class="text-xs text-muted-foreground">
+                            {statusLabel(msg.subthread_status)}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <Text class="text-xs text-muted-foreground line-clamp-2">{msg.content}</Text>
+
+                      <View class="flex-row items-center justify-between pt-0.5">
+                        <Text class="text-xs text-muted-foreground">
+                          {msg.author_name} · {msg.engine}
+                        </Text>
+                        <Text class="text-xs font-medium text-primary">{tr().openSubthread}</Text>
+                      </View>
+                    </View>
+                  </View>
+                );
+              }
+
+              if (msg.author_kind === "user") {
+                return (
+                  <View class="flex-row justify-end">
+                    <View class="max-w-[72%] px-3.5 py-2.5 rounded-2xl bg-[#E8F0FE] border border-[#D4E3FC]">
+                      <Text class="text-sm text-foreground">{msg.content}</Text>
+                    </View>
+                  </View>
+                );
+              }
+
+              const isWaiting = msg.status === "waiting" && !msg.content && !msg.thinking;
+              const showThinking = Boolean(expandedThinking()[msg.id]);
+              const meta = formatMeta(msg);
+
+              return (
+                <View class="flex-row items-start gap-2.5">
+                  <View class="pt-5">
+                    <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
+                  </View>
+                  <View class="max-w-[76%] gap-1">
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {msg.author_name}
+                      </Text>
+                      {msg.is_steward && (activeRoom()?.members.length ?? 0) > 1 ? (
+                        <View class="px-1.5 py-0.5 rounded bg-emerald-500/15">
+                          <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
+                        </View>
+                      ) : (
+                        <View class="px-1.5 py-0.5 rounded bg-accent">
+                          <Text class="text-xs font-medium text-primary">{tr().botBadge}</Text>
+                        </View>
+                      )}
+                    </View>
+
+                    <View class="px-3.5 py-2.5 rounded-2xl bg-[#F4F5F7] border border-[#E7E9EE] gap-1.5">
+                      {isWaiting ? (
+                        <Text class="text-sm text-muted-foreground">
+                          ◌ {msg.stage || tr().waitingDefault}
+                        </Text>
+                      ) : null}
+
+                      {msg.thinking ? (
+                        <View class="gap-1">
+                          <View
+                            role="button"
+                            onPress={() =>
+                              expandedThinking.update((prev) => ({
+                                ...prev,
+                                [msg.id]: !prev[msg.id],
+                              }))
+                            }
+                            class="self-start px-2 py-0.5 rounded-md bg-background/85 border border-border/50"
+                          >
+                            <Text class="text-xs text-muted-foreground">
+                              {tr().thinking} {showThinking ? "▾" : "▸"}
+                            </Text>
+                          </View>
+                          {showThinking ? (
+                            <Text class="text-xs text-muted-foreground">{msg.thinking}</Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+
+                      {msg.content ? (
+                        <TextView
+                          markdown={msg.content}
+                          options={{ streaming: msg.status !== "done" }}
+                          selectable
+                        />
+                      ) : null}
+
+                      {msg.error ? (
+                        <Text class="text-xs text-destructive">{msg.error}</Text>
+                      ) : null}
+                    </View>
+
+                    {msg.status === "done" && meta ? (
+                      <Text class="text-xs text-muted-foreground pl-1">{meta}</Text>
+                    ) : null}
+                  </View>
+                </View>
+              );
+            })}
+          </Scroll>
+
+          {/* Bottom recipient bar + pill composer + micro-toolbar */}
+          <View class="shrink-0 px-6 pb-3.5 pt-1 gap-2">
+            {(activeRoom()?.members.length ?? 0) > 1 ? (
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <View class="flex-row flex-wrap items-center gap-1.5">
+                  <Text class="text-xs text-muted-foreground">{tr().sendTo}</Text>
+                  <View
+                    role="button"
+                    onPress={() => target.set(target() === "all" ? "" : "all")}
+                    class={`px-2.5 h-6 rounded-full border items-center justify-center ${
+                      target() === "all"
+                        ? "bg-accent border-primary/45"
+                        : "bg-background border-border"
+                    }`}
+                  >
+                    <Text
+                      class={`text-xs font-medium ${
+                        target() === "all" ? "text-primary" : "text-foreground"
+                      }`}
+                    >
+                      {tr().everyone}
+                    </Text>
+                  </View>
+                  {(activeRoom()?.members ?? []).map((m) => {
+                    const on = target() === m.id || (target() === "" && m.is_steward);
+                    return (
+                      <View
+                        role="button"
+                        onPress={() => target.set(target() === m.id ? "" : m.id)}
+                        class={`flex-row items-center gap-1.5 pl-1 pr-2.5 h-6 rounded-full border ${
+                          on ? "bg-accent border-primary/45" : "bg-background border-border"
+                        }`}
+                      >
+                        <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={16} />
+                        <Text class="text-xs text-foreground">{m.alias}</Text>
+                        {m.is_steward ? (
+                          <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+
+                <View
+                  role="button"
+                  accessibilityLabel={tr().spawnSubthread}
+                  onPress={() => void handleSpawnSubthread()}
+                  class="px-2.5 h-6 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
+                >
+                  <Text class="text-xs font-medium text-primary">{tr().spawnSubthread}</Text>
+                </View>
+              </View>
+            ) : null}
+
+            <View class="flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full bg-background border border-border shadow-sm">
+              <View class="flex-1">
+                <Input
+                  value={draft()}
+                  placeholder={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
+                  submitBehavior="submit"
+                  onChange={({ value }) => draft.set(value)}
+                  onSubmit={() => void handleSend()}
+                  class="text-sm text-foreground"
+                />
+              </View>
+              <View
+                role="button"
+                accessibilityLabel="Send"
+                onPress={() => void handleSend()}
+                class={`w-8 h-8 rounded-full items-center justify-center ${
+                  draft().trim() ? "bg-primary active:bg-primary/90" : "bg-muted"
+                }`}
+              >
+                <Text
+                  class={`text-sm font-bold ${
+                    draft().trim() ? "text-primary-foreground" : "text-muted-foreground"
+                  }`}
+                >
+                  ↑
+                </Text>
+              </View>
+            </View>
+
+            <View class="flex-row items-center justify-between px-1">
               <Text class="text-xs text-muted-foreground">
                 📂 {activeRoom()?.work_dir || tr().blankWorkspace}
               </Text>
+              {primaryMember() ? (
+                <View
+                  role="button"
+                  accessibilityLabel={tr().engineModelLabel}
+                  onPress={() => editingMember.set(primaryMember()!)}
+                  class="flex-row items-center gap-1.5 px-2 h-6 rounded-md active:bg-muted"
+                >
+                  <Avatar
+                    color={primaryMember()!.avatar_color}
+                    glyph={primaryMember()!.avatar_glyph}
+                    size={15}
+                  />
+                  <Text class="text-xs font-medium text-foreground">
+                    {(activeRoom()?.members.length ?? 0) > 1
+                      ? `${tr().steward} · ${primaryMember()!.alias}`
+                      : primaryMember()!.alias}
+                  </Text>
+                  <Text class="text-xs font-medium text-primary">
+                    {tr().thinkingShort(primaryMember()!.effort ?? "")}
+                  </Text>
+                </View>
+              ) : null}
             </View>
-            {primaryMember() ? (
-              <View
-                role="button"
-                accessibilityLabel={tr().engineModelLabel}
-                onPress={() => editingMember.set(primaryMember()!)}
-                class="flex-row items-center gap-1.5 px-2 h-6 rounded-md active:bg-muted"
-              >
-                <Avatar
-                  color={primaryMember()!.avatar_color}
-                  glyph={primaryMember()!.avatar_glyph}
-                  size={15}
-                />
-                <Text class="text-xs font-medium text-foreground">
-                  {(activeRoom()?.members.length ?? 0) > 1
-                    ? `${tr().steward} · ${primaryMember()!.alias}`
-                    : primaryMember()!.alias}
-                </Text>
-                <Text class="text-xs font-medium text-primary">
-                  {tr().thinkingShort(primaryMember()!.effort ?? "")}
-                </Text>
-              </View>
-            ) : null}
           </View>
         </View>
-      </View>
+      )}
 
       {/* Right Room Settings Drawer */}
-      {drawerOpen() ? (
+      {activeView() === "chat" && drawerOpen() && activeRoom() ? (
         <Drawer
           room={activeRoom}
           subthreads={activeSubthreads}
@@ -935,18 +1194,32 @@ export function App() {
         />
       ) : null}
 
-      {/* Centered Grouped 2-column Bot Picker Dialog */}
+      {/* Create / Edit Reusable Agent Modal */}
+      <AgentFormDialog
+        open={agentFormOpen}
+        editing={editingAgent}
+        catalog={catalog}
+        onClose={() => agentFormOpen.set(false)}
+        onRefreshCatalog={() => void handleRefreshCatalog()}
+        onSubmit={(data, id) => void handleSaveAgent(data, id)}
+        onDelete={(id) => void handleDeleteAgent(id)}
+      />
+
+      {/* Centered 2-column Picker over USER-CREATED Agents */}
       <PickerDialog
         open={pickerOpen}
         mode={pickerMode}
-        catalog={catalog}
-        existingModels={existingModels}
+        agents={agents}
+        existingAgentIds={existingAgentIds}
         onClose={() => pickerOpen.set(false)}
-        onRefresh={() => void handleRefreshCatalog()}
+        onCreateAgent={() => {
+          editingAgent.set(null);
+          agentFormOpen.set(true);
+        }}
         onConfirm={(title, picked) => void handleConfirmPicker(title, picked)}
       />
 
-      {/* Centered Member Profile / Soul / Thinking Effort / Model Switcher Modal */}
+      {/* Centered Member Profile Modal */}
       <MemberModal
         member={editingMember}
         canMakeSteward={() => (activeRoom()?.members.length ?? 0) > 1 && !activeRoom()?.parent_id}
@@ -955,7 +1228,7 @@ export function App() {
         onSave={(mid, patch) => void handleSaveMemberPatch(mid, patch)}
       />
 
-      {/* Centered Local CLI & OpenAI-Compatible Settings Dialog */}
+      {/* Centered Model Providers & Local CLI Settings Modal */}
       <SettingsDialog
         open={settingsOpen}
         clis={clis}
