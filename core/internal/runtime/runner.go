@@ -52,6 +52,7 @@ type MultiRunner struct {
 	Config    *config.Store
 	DemoDelay time.Duration
 	agyACP    *acpClient
+	codexApp  *codexAppClient
 }
 
 func NewMultiRunner(cfg *config.Store) *MultiRunner {
@@ -59,6 +60,7 @@ func NewMultiRunner(cfg *config.Store) *MultiRunner {
 		Config:    cfg,
 		DemoDelay: 20 * time.Millisecond,
 		agyACP:    newACPClient("agy", "acp"),
+		codexApp:  newCodexAppClient(),
 	}
 }
 
@@ -226,96 +228,13 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	return finishMetrics(start, max(realTokens, tokens)), nil
 }
 
-// runCodex streams real NDJSON events from `codex exec --json --skip-git-repo-check --ephemeral`.
+// runCodex streams real token-by-token deltas via a persistent warm `codex app-server`
+// process, completing the exact millisecond `turn/completed` arrives (zero MCP teardown hang).
 func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
-	bin := discover.FindBinary("codex")
-	if bin == "" {
-		return Result{}, errors.New("未找到本地 codex CLI，请先安装或切换其他引擎")
+	if r.codexApp == nil {
+		r.codexApp = newCodexAppClient()
 	}
-	start := time.Now()
-	emit(Chunk{Stage: "正在连接 Codex…"})
-
-	args := []string{"exec", "--json", "--skip-git-repo-check", "--ephemeral"}
-	if m := strings.TrimSpace(req.Member.Model); m != "" {
-		args = append(args, "-m", m)
-	}
-	if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
-		args = append(args, "--effort", eff)
-	}
-	if req.Room.WorkDir != "" {
-		args = append(args, "-C", req.Room.WorkDir)
-	}
-	args = append(args, buildPrompt(req))
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	attachTomoEnv(cmd, req)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return Result{}, err
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 128*1024), 4*1024*1024)
-	tokens := 0
-	realTokens := 0
-	emittedText := false
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var ev struct {
-			Type  string `json:"type"`
-			Delta string `json:"delta"`
-			Item  *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"item"`
-			Usage *struct {
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		switch ev.Type {
-		case "turn.started":
-			emit(Chunk{Stage: "Codex 思考中…"})
-		case "item.delta":
-			if ev.Delta != "" {
-				emittedText = true
-				tokens += max(1, len([]rune(ev.Delta))/2)
-				emit(Chunk{Stage: "回复中…", TextDelta: ev.Delta, CompletionTokens: tokens})
-			}
-		case "item.completed":
-			if ev.Item != nil {
-				switch ev.Item.Type {
-				case "reasoning":
-					if ev.Item.Text != "" {
-						emit(Chunk{Stage: "思考中…", ThinkingDelta: ev.Item.Text + "\n"})
-					}
-				case "agent_message":
-					if !emittedText && ev.Item.Text != "" {
-						tokens += max(1, len([]rune(ev.Item.Text))/2)
-						emit(Chunk{Stage: "回复中…", TextDelta: ev.Item.Text, CompletionTokens: tokens})
-					}
-				}
-			}
-		case "turn.completed":
-			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
-				realTokens = ev.Usage.OutputTokens
-			}
-		}
-	}
-	if err := cmd.Wait(); err != nil {
-		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
-	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return r.codexApp.RunTurn(ctx, req, emit)
 }
 
 // runClaude streams real NDJSON events from `claude -p --verbose --output-format stream-json --include-partial-messages`.
