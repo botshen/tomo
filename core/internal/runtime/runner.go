@@ -154,7 +154,11 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 
 	args := []string{"--mode", "json", "--no-session", "-p"}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
-		args = append(args, "--model", m)
+		if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
+			args = append(args, "--model", m+":"+eff)
+		} else {
+			args = append(args, "--model", m)
+		}
 	}
 	args = append(args, buildPrompt(req))
 
@@ -232,6 +236,9 @@ func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk
 	args := []string{"exec", "--json", "--skip-git-repo-check", "--ephemeral"}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		args = append(args, "-m", m)
+	}
+	if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", eff))
 	}
 	if req.Room.WorkDir != "" {
 		args = append(args, "-C", req.Room.WorkDir)
@@ -403,6 +410,9 @@ func (r *MultiRunner) runAgy(ctx context.Context, req Request, emit func(Chunk))
 	args := []string{"-p", "--output-format", "stream-json"}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		args = append(args, "--model", m)
+	}
+	if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
+		args = append(args, "--effort", eff)
 	}
 	args = append(args, buildPrompt(req))
 

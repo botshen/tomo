@@ -6,13 +6,13 @@ import "time"
 type EngineKind string
 
 const (
-	EngineDemo        EngineKind = "demo"
 	EngineCodex       EngineKind = "codex"
-	EngineClaude      EngineKind = "claude"
-	EnginePi          EngineKind = "pi"
 	EngineAntigravity EngineKind = "agy"
+	EnginePi          EngineKind = "pi"
+	EngineClaude      EngineKind = "claude"
 	EngineOpenAI      EngineKind = "openai"
 	EngineOllama      EngineKind = "ollama"
+	EngineDemo        EngineKind = "demo" // kept only for unit tests
 )
 
 // RoomKind distinguishes top-level chats from child sub-threads spawned under a parent room.
@@ -39,19 +39,21 @@ type LocalConfig struct {
 	OpenAIEndpoints []OpenAIEndpoint `json:"openai_endpoints,omitempty"`
 }
 
-// CatalogItem describes an invitable bot/model grouped by engine.
+// CatalogItem describes an invitable real bot/model discovered on the host.
 type CatalogItem struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Alias       string     `json:"alias"`
-	Engine      EngineKind `json:"engine"`
-	EngineLabel string     `json:"engine_label"`
-	EndpointID  string     `json:"endpoint_id,omitempty"`
-	Model       string     `json:"model"`
-	Subtitle    string     `json:"subtitle"`
-	AvatarColor string     `json:"avatar_color"`
-	AvatarGlyph string     `json:"avatar_glyph"`
-	Available   bool       `json:"available"`
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Alias         string     `json:"alias"`
+	Engine        EngineKind `json:"engine"`
+	EngineLabel   string     `json:"engine_label"`
+	EndpointID    string     `json:"endpoint_id,omitempty"`
+	Model         string     `json:"model"`
+	Subtitle      string     `json:"subtitle"`
+	Efforts       []string   `json:"efforts,omitempty"`
+	DefaultEffort string     `json:"default_effort,omitempty"`
+	AvatarColor   string     `json:"avatar_color"`
+	AvatarGlyph   string     `json:"avatar_glyph"`
+	Available     bool       `json:"available"`
 }
 
 // Member represents a bot participant inside a Tomo session.
@@ -61,6 +63,7 @@ type Member struct {
 	Engine      EngineKind `json:"engine"`
 	EndpointID  string     `json:"endpoint_id,omitempty"`
 	Model       string     `json:"model"`
+	Effort      string     `json:"effort,omitempty"` // "" | "low" | "medium" | "high" | "xhigh"
 	Soul        string     `json:"soul,omitempty"`
 	AvatarColor string     `json:"avatar_color"`
 	AvatarGlyph string     `json:"avatar_glyph"`
@@ -70,7 +73,7 @@ type Member struct {
 // Room is Tomo's unified session primitive:
 // - Direct chat: ParentID == "" and 1 member
 // - Group chat:  ParentID == "" and Steward + members
-// - Sub-thread:  ParentID != "" (an independent direct session owned by one Agent, spawned from a parent room)
+// - Sub-thread:  ParentID != "" (independent direct session owned by one Agent)
 type Room struct {
 	ID            string    `json:"id"`
 	Kind          RoomKind  `json:"kind"`
@@ -79,7 +82,7 @@ type Room struct {
 	Title         string    `json:"title"`
 	Members       []Member  `json:"members"`
 	StewardID     string    `json:"steward_id,omitempty"`
-	HandoffBudget int       `json:"handoff_budget"` // 0 = unlimited, -1 = manual @ only, >0 = N turns
+	HandoffBudget int       `json:"handoff_budget"`
 	WorkDir       string    `json:"work_dir,omitempty"`
 	Status        string    `json:"status"` // "idle" | "working" | "done" | "error"
 	LastPreview   string    `json:"last_preview,omitempty"`

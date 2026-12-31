@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"tomo.dev/core/internal/config"
+	"tomo.dev/core/internal/discover"
+	"tomo.dev/core/internal/model"
 	"tomo.dev/core/internal/room"
 	"tomo.dev/core/internal/runtime"
 	"tomo.dev/core/internal/server"
@@ -31,6 +33,27 @@ func main() {
 	cfgStore := config.NewStore(dataDir)
 	runner := runtime.NewMultiRunner(cfgStore)
 	svc := room.NewService(dataDir, runner)
+
+	// Warm catalog discovery and seed an initial real-model chat if workspace is empty.
+	go func() {
+		cat := discover.Catalog(cfgStore.Get())
+		if len(svc.ListRooms("")) == 0 && len(cat) > 0 {
+			first := cat[0]
+			svc.CreateRoom("新对话", []model.Member{
+				{
+					Alias:       first.Alias,
+					Engine:      first.Engine,
+					EndpointID:  first.EndpointID,
+					Model:       first.Model,
+					Effort:      first.DefaultEffort,
+					AvatarColor: first.AvatarColor,
+					AvatarGlyph: first.AvatarGlyph,
+					IsSteward:   true,
+				},
+			}, "")
+		}
+	}()
+
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           server.New(svc, cfgStore),

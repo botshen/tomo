@@ -1,4 +1,4 @@
-export type EngineKind = "demo" | "codex" | "claude" | "pi" | "agy" | "openai" | "ollama";
+export type EngineKind = "codex" | "agy" | "pi" | "claude" | "openai" | "ollama" | "demo";
 export type RoomKind = "group" | "direct" | "subthread";
 
 export interface CLIStatus {
@@ -31,6 +31,8 @@ export interface CatalogItem {
   endpoint_id?: string;
   model: string;
   subtitle: string;
+  efforts?: string[];
+  default_effort?: string;
   avatar_color: string;
   avatar_glyph: string;
   available: boolean;
@@ -42,10 +44,23 @@ export interface Member {
   engine: EngineKind;
   endpoint_id?: string;
   model: string;
+  effort?: string;
   soul?: string;
   avatar_color: string;
   avatar_glyph: string;
   is_steward: boolean;
+}
+
+export interface MemberPatch {
+  alias?: string;
+  soul?: string;
+  effort?: string;
+  avatar_color?: string;
+  avatar_glyph?: string;
+  engine?: EngineKind;
+  endpoint_id?: string;
+  model?: string;
+  is_steward?: boolean;
 }
 
 export interface Room {

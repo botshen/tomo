@@ -1,18 +1,42 @@
-import type { CatalogItem, CLIStatus, LocalConfig, Member, Message, Room } from "./types";
+import type {
+  CatalogItem,
+  CLIStatus,
+  LocalConfig,
+  Member,
+  MemberPatch,
+  Message,
+  Room,
+} from "./types";
 
 const BASE_URL = "http://127.0.0.1:4789";
 
 export const FALLBACK_CATALOG: CatalogItem[] = [
   {
-    id: "codex:default",
-    name: "Codex (默认)",
+    id: "codex:gpt-5.4",
+    name: "Codex",
     alias: "codex",
     engine: "codex",
-    engine_label: "Codex CLI",
-    model: "",
-    subtitle: "Local Codex CLI",
+    engine_label: "Codex 订阅",
+    model: "gpt-5.4",
+    subtitle: "Codex 订阅",
+    efforts: ["low", "medium", "high"],
+    default_effort: "medium",
     avatar_color: "#10B981",
-    avatar_glyph: "⬡",
+    avatar_glyph: "◉",
+    available: true,
+  },
+  {
+    id: "agy:gemini-4-neon",
+    name: "Gemini Neon",
+    alias: "gemini-4-neon",
+    engine: "agy",
+    engine_label: "Antigravity (agy)",
+    model: "gemini-4-neon",
+    subtitle: "Antigravity (agy)",
+    efforts: ["low", "medium", "high", "xhigh"],
+    default_effort: "high",
+    avatar_color: "#F97316",
+    avatar_glyph: "✦",
     available: true,
   },
   {
@@ -22,45 +46,11 @@ export const FALLBACK_CATALOG: CatalogItem[] = [
     engine: "claude",
     engine_label: "Claude Code",
     model: "sonnet",
-    subtitle: "Local Claude CLI",
+    subtitle: "Claude Code CLI",
+    efforts: ["low", "medium", "high"],
+    default_effort: "medium",
     avatar_color: "#D97706",
     avatar_glyph: "✳",
-    available: true,
-  },
-  {
-    id: "pi:default",
-    name: "Pi Agent",
-    alias: "pi",
-    engine: "pi",
-    engine_label: "Pi CLI",
-    model: "",
-    subtitle: "Local Pi CLI",
-    avatar_color: "#8B5CF6",
-    avatar_glyph: "π",
-    available: true,
-  },
-  {
-    id: "demo:tomo-lead",
-    name: "Tomo Lead (演示)",
-    alias: "tomo-lead",
-    engine: "demo",
-    engine_label: "内置演示",
-    model: "tomo-demo-fast",
-    subtitle: "免配置模拟流式",
-    avatar_color: "#22C55E",
-    avatar_glyph: "◉",
-    available: true,
-  },
-  {
-    id: "demo:tomo-spark",
-    name: "Tomo Spark (演示)",
-    alias: "tomo-spark",
-    engine: "demo",
-    engine_label: "内置演示",
-    model: "tomo-demo-creative",
-    subtitle: "免配置并发协作者",
-    avatar_color: "#3B82F6",
-    avatar_glyph: "✦",
     available: true,
   },
 ];
@@ -68,49 +58,38 @@ export const FALLBACK_CATALOG: CatalogItem[] = [
 export function fallbackStarterRoom(): { room: Room; messages: Message[] } {
   const now = new Date().toISOString();
   const room: Room = {
-    id: "room_local_welcome",
+    id: "room_local_starter",
     kind: "group",
-    title: "欢迎小队",
-    steward_id: "mem_lead",
+    title: "新对话",
+    steward_id: "mem_1",
     handoff_budget: 0,
     status: "idle",
-    last_preview: "点下方 @所有人 或「⚡ 唤起子区」开启独立单聊！",
+    last_preview: "",
     updated_at: now,
     members: [
       {
-        id: "mem_lead",
-        alias: "tomo-lead",
-        engine: "demo",
-        model: "tomo-demo-fast",
-        soul: "友好简洁的群总管，擅长拆解任务并唤起子区交给成员执行。",
-        avatar_color: "#22C55E",
+        id: "mem_1",
+        alias: "codex",
+        engine: "codex",
+        model: "gpt-5.4",
+        effort: "medium",
+        avatar_color: "#10B981",
         avatar_glyph: "◉",
         is_steward: true,
       },
       {
-        id: "mem_spark",
-        alias: "tomo-spark",
-        engine: "demo",
-        model: "tomo-demo-creative",
-        soul: "富有创意的系统架构师，善于提出清爽的替代方案。",
-        avatar_color: "#3B82F6",
+        id: "mem_2",
+        alias: "gemini-4-neon",
+        engine: "agy",
+        model: "gemini-4-neon",
+        effort: "high",
+        avatar_color: "#F97316",
         avatar_glyph: "✦",
         is_steward: false,
       },
     ],
   };
-  const messages: Message[] = [
-    {
-      id: "msg_welcome",
-      room_id: room.id,
-      author_kind: "system",
-      author_name: "Tomo",
-      content: "欢迎使用 Tomo！点击「+ 新建群聊」拉入本机真实模型，或点「⚡ 唤起子区」为任意成员开启独立单聊子区。",
-      status: "done",
-      created_at: now,
-    },
-  ];
-  return { room, messages };
+  return { room, messages: [] };
 }
 
 async function reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -138,6 +117,13 @@ export async function fetchHealth(): Promise<boolean> {
 
 export async function fetchCatalog(): Promise<CatalogItem[]> {
   const data = await reqJSON<{ items: CatalogItem[] }>("/api/catalog");
+  return data.items ?? [];
+}
+
+export async function refreshCatalog(): Promise<CatalogItem[]> {
+  const data = await reqJSON<{ items: CatalogItem[] }>("/api/catalog/refresh", {
+    method: "POST",
+  });
   return data.items ?? [];
 }
 
@@ -193,7 +179,7 @@ export async function spawnSubthread(
 export async function updateMember(
   roomId: string,
   memberId: string,
-  patch: { alias?: string; soul?: string; is_steward?: boolean },
+  patch: MemberPatch,
 ): Promise<Room> {
   const data = await reqJSON<{ room: Room }>(`/api/rooms/${roomId}/members/${memberId}`, {
     method: "PATCH",

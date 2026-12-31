@@ -1,31 +1,30 @@
 import { expect, open, test } from "nsh/test";
 
-test("renders Chinese UI, spawns a child sub-thread card, navigates in & back, and creates a group", async () => {
+test("renders real-model UI, spawns sub-thread, opens member profile modal, and creates group", async () => {
   const app = await open("./App.tsx");
   expect(app.texts()).toContain("Tomo");
-  expect(app.texts()).toContain("欢迎小队");
+  expect(app.texts()).toContain("新对话");
 
-  // 1. Spawn a child sub-thread for tomo-spark directly from the main group
+  // 1. Spawn a child sub-thread from the group
   await app.press("⚡ 唤起子区");
-  expect(app.texts()).toContain("tomo-spark 子区");
+  expect(app.texts()).toContain("gemini-4-neon 子区");
   expect(app.texts()).toContain("进入单聊 ›");
 
-  // 2. Click the sub-thread card in the main chat to enter tomo-spark's independent direct chat
-  await app.press("tomo-spark 子区 >> nth=1");
+  // 2. Enter sub-thread and return to parent
+  await app.press("gemini-4-neon 子区 >> nth=1");
   expect(app.texts()).toContain("← 返回主群");
-
-  // 3. Navigate back to parent group
   await app.press("← 返回主群");
-  expect(app.texts()).toContain("欢迎小队");
 
-  // 4. Open grouped picker and create a new group
+  // 3. Open grouped picker (no fake demo bots!) and create a new group
   await app.press("发起 AI 群聊");
-  await app.press("Codex (默认)");
-  await app.press("Claude Sonnet");
+  expect(app.texts()).toContain("Codex 订阅");
+  expect(app.texts()).toContain("Antigravity (agy)");
+  await app.press("Codex");
+  await app.press("Gemini Neon");
   await app.press("创建群聊");
-  expect(app.texts()).toContain("Codex (默认)、Claude Sonnet");
+  expect(app.texts()).toContain("Codex、Gemini Neon");
 
-  // 5. Switch to English
+  // 4. Switch language to English
   await app.press("Switch Language");
-  expect(app.texts()).toContain("+ New Group");
+  expect(app.texts()).toContain("+ New");
 });

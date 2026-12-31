@@ -83,9 +83,21 @@ func (s *Server) routes() {
 			}
 			next = s.cfg.Get()
 		}
+		discover.InvalidateCache()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"config": next,
 			"items":  discover.Catalog(next),
+		})
+	})
+
+	s.mux.HandleFunc("POST /api/catalog/refresh", func(w http.ResponseWriter, r *http.Request) {
+		discover.InvalidateCache()
+		var cur model.LocalConfig
+		if s.cfg != nil {
+			cur = s.cfg.Get()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items": discover.Catalog(cur),
 		})
 	})
 
@@ -165,15 +177,31 @@ func (s *Server) routes() {
 		id := r.PathValue("id")
 		mid := r.PathValue("mid")
 		var body struct {
-			Alias     *string `json:"alias"`
-			Soul      *string `json:"soul"`
-			IsSteward *bool   `json:"is_steward"`
+			Alias       *string           `json:"alias"`
+			Soul        *string           `json:"soul"`
+			Effort      *string           `json:"effort"`
+			AvatarColor *string           `json:"avatar_color"`
+			AvatarGlyph *string           `json:"avatar_glyph"`
+			Engine      *model.EngineKind `json:"engine"`
+			EndpointID  *string           `json:"endpoint_id"`
+			Model       *string           `json:"model"`
+			IsSteward   *bool             `json:"is_steward"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		rm, err := s.rooms.UpdateMember(id, mid, body.Alias, body.Soul, body.IsSteward)
+		rm, err := s.rooms.UpdateMember(id, mid, room.MemberPatch{
+			Alias:       body.Alias,
+			Soul:        body.Soul,
+			Effort:      body.Effort,
+			AvatarColor: body.AvatarColor,
+			AvatarGlyph: body.AvatarGlyph,
+			Engine:      body.Engine,
+			EndpointID:  body.EndpointID,
+			Model:       body.Model,
+			IsSteward:   body.IsSteward,
+		})
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return

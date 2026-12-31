@@ -11,6 +11,7 @@ import {
   fetchMessages,
   fetchRooms,
   inviteMembers,
+  refreshCatalog,
   saveConfig,
   sendMessage,
   spawnSubthread,
@@ -18,10 +19,19 @@ import {
 } from "./src/api";
 import { Avatar } from "./src/components/Avatar";
 import { Drawer } from "./src/components/Drawer";
+import { MemberModal } from "./src/components/MemberModal";
 import { PickerDialog } from "./src/components/PickerDialog";
 import { SettingsDialog } from "./src/components/SettingsDialog";
 import { locale, tr } from "./src/i18n";
-import type { CatalogItem, CLIStatus, LocalConfig, Member, Message, Room } from "./src/types";
+import type {
+  CatalogItem,
+  CLIStatus,
+  LocalConfig,
+  Member,
+  MemberPatch,
+  Message,
+  Room,
+} from "./src/types";
 
 function formatMeta(m: Message): string {
   const parts: string[] = [];
@@ -34,7 +44,11 @@ function formatMeta(m: Message): string {
     parts.push(m.tps >= 100 ? `${Math.round(m.tps)} tok/s` : `${m.tps.toFixed(1)} tok/s`);
   }
   if (m.completion_tokens && m.completion_tokens > 0) {
-    parts.push(`${m.completion_tokens} tok`);
+    parts.push(
+      m.completion_tokens >= 1000
+        ? `${(m.completion_tokens / 1000).toFixed(1)}k tokens`
+        : `${m.completion_tokens} tokens`,
+    );
   }
   return parts.join(" · ");
 }
@@ -82,10 +96,16 @@ export function App() {
   const pickerOpen = signal(false);
   const pickerMode = signal<"create" | "invite">("create");
   const settingsOpen = signal(false);
+  const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
 
   const topRooms = computed(() => rooms().filter((r) => !r.parent_id));
   const activeRoom = computed(() => rooms().find((r) => r.id === activeRoomId()) ?? rooms()[0]);
+  const primaryMember = computed(() => {
+    const rm = activeRoom();
+    if (!rm || rm.members.length === 0) return undefined;
+    return rm.members.find((m) => m.is_steward) ?? rm.members[0];
+  });
   const parentRoom = computed(() => {
     const pid = activeRoom()?.parent_id;
     return pid ? rooms().find((r) => r.id === pid) : undefined;
@@ -144,7 +164,7 @@ export function App() {
           fetchConfig(),
         ]);
         if (!alive) return;
-        if (cat.length > 0) catalog.set(cat);
+        catalog.set(cat);
         if (cfgRes.clis) clis.set(cfgRes.clis);
         if (cfgRes.config) {
           localConfig.set(cfgRes.config);
@@ -170,7 +190,7 @@ export function App() {
     };
   });
 
-  // Live poll while any room/sub-thread is running or streaming so cross-agent spawns appear live!
+  // Live poll while any room/sub-thread is working or streaming
   effect(() => {
     if (!connected()) return;
     const anyWorking =
@@ -213,7 +233,17 @@ export function App() {
     if (connected()) {
       const res = await saveConfig(next);
       localConfig.set(res.config);
-      if (res.items.length > 0) catalog.set(res.items);
+      catalog.set(res.items);
+    }
+  };
+
+  const handleRefreshCatalog = async () => {
+    if (!connected()) return;
+    try {
+      const items = await refreshCatalog();
+      catalog.set(items);
+    } catch {
+      // ignore
     }
   };
 
@@ -223,6 +253,7 @@ export function App() {
       engine: c.engine,
       endpoint_id: c.endpoint_id,
       model: c.model,
+      effort: c.default_effort ?? "",
       avatar_color: c.avatar_color,
       avatar_glyph: c.avatar_glyph,
       is_steward: idx === 0 && pickerMode() === "create",
@@ -276,6 +307,46 @@ export function App() {
         prev.map((r) => (r.id === rm.id ? { ...r, members: [...r.members, ...added] } : r)),
       );
     }
+  };
+
+  const handleSaveMemberPatch = async (memberId: string, patch: MemberPatch) => {
+    const rm = activeRoom();
+    if (!rm) return;
+    if (connected()) {
+      try {
+        const updated = await updateMember(rm.id, memberId, patch);
+        rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    rooms.update((prev) =>
+      prev.map((r) => {
+        if (r.id !== rm.id) return r;
+        const nextSteward = patch.is_steward ? memberId : r.steward_id;
+        return {
+          ...r,
+          steward_id: nextSteward,
+          members: r.members.map((m) =>
+            m.id === memberId
+              ? {
+                  ...m,
+                  alias: patch.alias ?? m.alias,
+                  soul: patch.soul ?? m.soul,
+                  effort: patch.effort ?? m.effort,
+                  avatar_color: patch.avatar_color ?? m.avatar_color,
+                  avatar_glyph: patch.avatar_glyph ?? m.avatar_glyph,
+                  engine: patch.engine ?? m.engine,
+                  endpoint_id: patch.endpoint_id ?? m.endpoint_id,
+                  model: patch.model ?? m.model,
+                  is_steward: m.id === nextSteward,
+                }
+              : { ...m, is_steward: m.id === nextSteward },
+          ),
+        };
+      }),
+    );
   };
 
   // Spawn an independent child direct chat (sub-thread) for a member under the current room
@@ -364,52 +435,6 @@ export function App() {
     }));
   };
 
-  const handleSetSteward = async (memberId: string) => {
-    const rm = activeRoom();
-    if (!rm) return;
-    if (connected()) {
-      try {
-        const updated = await updateMember(rm.id, memberId, { is_steward: true });
-        rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        return;
-      } catch {
-        // fall through
-      }
-    }
-    rooms.update((prev) =>
-      prev.map((r) =>
-        r.id === rm.id
-          ? {
-              ...r,
-              steward_id: memberId,
-              members: r.members.map((m) => ({ ...m, is_steward: m.id === memberId })),
-            }
-          : r,
-      ),
-    );
-  };
-
-  const handleSaveSoul = async (memberId: string, soul: string) => {
-    const rm = activeRoom();
-    if (!rm) return;
-    if (connected()) {
-      try {
-        const updated = await updateMember(rm.id, memberId, { soul });
-        rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        return;
-      } catch {
-        // fall through
-      }
-    }
-    rooms.update((prev) =>
-      prev.map((r) =>
-        r.id === rm.id
-          ? { ...r, members: r.members.map((m) => (m.id === memberId ? { ...m, soul } : m)) }
-          : r,
-      ),
-    );
-  };
-
   const handleSend = async () => {
     const rm = activeRoom();
     const content = draft().trim();
@@ -426,7 +451,7 @@ export function App() {
         setTimeout(() => void refreshRoomsAndActive(), 120);
         return;
       } catch {
-        // fall through to offline echo
+        // fall through
       }
     }
 
@@ -440,35 +465,16 @@ export function App() {
       status: "done",
       created_at: now,
     };
-    const lead = rm.members.find((m) => m.is_steward) ?? rm.members[0];
-    const botMsg: Message = {
-      id: `msg_b_${Date.now()}`,
-      room_id: rm.id,
-      author_kind: "bot",
-      member_id: lead?.id,
-      author_name: lead?.alias ?? "tomo",
-      avatar_color: lead?.avatar_color ?? "#22C55E",
-      avatar_glyph: lead?.avatar_glyph ?? "◉",
-      is_steward: lead?.is_steward,
-      engine: lead?.engine ?? "demo",
-      model: lead?.model ?? "offline-demo",
-      content: `收到「${content}」。启动 \`./scripts/dev.sh\` 即可连接本机真实 CLI 与 OpenAI 接口实时流式对话。`,
-      status: "done",
-      elapsed_ms: 420,
-      completion_tokens: 24,
-      tps: 57.1,
-      created_at: now,
-    };
     messagesByRoom.update((prev) => ({
       ...prev,
-      [rm.id]: [...(prev[rm.id] ?? []), userMsg, botMsg],
+      [rm.id]: [...(prev[rm.id] ?? []), userMsg],
     }));
   };
 
   return (
     <View class="flex-1 flex-row bg-background">
       {/* Left Sidebar: Unified Room + Child Sub-thread Tree */}
-      <View class="w-[272px] h-full border-r border-border bg-muted/40 flex-col pt-11">
+      <View class="w-[264px] h-full border-r border-border/80 bg-muted/35 flex-col pt-11">
         <View class="shrink-0 px-4 pb-3 flex-row items-center justify-between">
           <View class="flex-row items-center gap-2">
             <Image src={tomoIcon} class="w-7 h-7 rounded-lg" />
@@ -484,9 +490,9 @@ export function App() {
               pickerMode.set("create");
               pickerOpen.set(true);
             }}
-            class="px-2.5 h-7 rounded-lg bg-accent border border-primary/25 items-center justify-center active:bg-primary/15"
+            class="px-2.5 h-7 rounded-lg bg-background border border-border/80 items-center justify-center active:bg-muted"
           >
-            <Text class="text-xs font-semibold text-primary">{tr().newGroup}</Text>
+            <Text class="text-xs font-medium text-foreground">{tr().newGroup}</Text>
           </View>
         </View>
 
@@ -502,7 +508,7 @@ export function App() {
                   onPress={() => selectRoom(rm.id)}
                   class={`flex-row items-center gap-2.5 px-2.5 py-2.5 rounded-xl border ${
                     selected
-                      ? "bg-accent border-primary/25"
+                      ? "bg-[#E9EEF6] border-border/80"
                       : "border-transparent active:bg-muted/80"
                   }`}
                 >
@@ -520,9 +526,9 @@ export function App() {
                         {rm.status === "working" ? (
                           <View class="w-2 h-2 rounded-full bg-primary" />
                         ) : null}
-                        <View class="px-1.5 py-0.5 rounded bg-background/80 border border-border/60">
+                        <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
                           <Text class="text-xs text-muted-foreground">
-                            {rm.members.length > 1 ? `${rm.members.length}` : "AI"}
+                            {rm.members.length > 1 ? `群·${rm.members.length}` : "AI"}
                           </Text>
                         </View>
                       </View>
@@ -533,9 +539,9 @@ export function App() {
                   </View>
                 </View>
 
-                {/* Indented child sub-threads (independent single-agent direct sessions) */}
+                {/* Indented child sub-threads */}
                 {children.length > 0 ? (
-                  <View class="pl-5 ml-3 border-l border-border/80 gap-0.5 py-0.5">
+                  <View class="pl-4 ml-3.5 border-l border-border/80 gap-0.5 py-0.5">
                     {children.map((sub) => {
                       const subSel = sub.id === activeRoom()?.id;
                       const owner = sub.members[0];
@@ -597,7 +603,7 @@ export function App() {
 
       {/* Center Chat Stage */}
       <View class="flex-1 h-full flex-col bg-background">
-        {/* Clean centered floating pill header (+ Back to Group when in a sub-thread) */}
+        {/* Clean centered floating pill header */}
         <View class="shrink-0 h-14 px-5 pt-2 flex-row items-center justify-between">
           <View class="min-w-[100px] flex-row items-center">
             {parentRoom() ? (
@@ -612,7 +618,7 @@ export function App() {
             ) : null}
           </View>
 
-          <View class="flex-row items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-muted/70 border border-border/70">
+          <View class="flex-row items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-muted/65 border border-border/65">
             <View class="flex-row items-center gap-1">
               {(activeRoom()?.members ?? []).slice(0, 3).map((m) => (
                 <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={22} />
@@ -632,7 +638,9 @@ export function App() {
               <Text class="text-xs text-muted-foreground line-clamp-1">
                 {parentRoom()
                   ? `${parentRoom()!.title} · ${(activeRoom()?.members ?? []).map((m) => m.alias).join("、")}`
-                  : (activeRoom()?.members ?? []).map((m) => m.alias).join("、")}
+                  : activeRoom()?.members.length === 1
+                    ? activeRoom()!.members[0].model || activeRoom()!.members[0].alias
+                    : (activeRoom()?.members ?? []).map((m) => m.alias).join("、")}
               </Text>
             </View>
           </View>
@@ -655,14 +663,14 @@ export function App() {
             if (msg.author_kind === "system") {
               return (
                 <View class="items-center py-1">
-                  <View class="px-3.5 py-1.5 rounded-full bg-muted/75 border border-border/60">
+                  <View class="px-3.5 py-1.5 rounded-full bg-muted/70 border border-border/55">
                     <Text class="text-xs text-muted-foreground">{msg.content}</Text>
                   </View>
                 </View>
               );
             }
 
-            // Interactive Sub-Thread Card embedded inside the main group!
+            // Interactive Sub-Thread Card embedded inside the main group
             if (msg.author_kind === "subthread" && msg.subthread_id) {
               const targetSubId = msg.subthread_id;
               return (
@@ -710,11 +718,12 @@ export function App() {
               );
             }
 
+            // Calm, native IM-style soft-blue user bubble with dark readable text
             if (msg.author_kind === "user") {
               return (
                 <View class="flex-row justify-end">
-                  <View class="max-w-[72%] px-3.5 py-2.5 rounded-2xl bg-primary">
-                    <Text class="text-sm text-primary-foreground">{msg.content}</Text>
+                  <View class="max-w-[72%] px-3.5 py-2.5 rounded-2xl bg-[#E8F0FE] border border-[#D4E3FC]">
+                    <Text class="text-sm text-foreground">{msg.content}</Text>
                   </View>
                 </View>
               );
@@ -732,7 +741,7 @@ export function App() {
                 <View class="max-w-[76%] gap-1">
                   <View class="flex-row items-center gap-1.5">
                     <Text class="text-xs font-medium text-muted-foreground">{msg.author_name}</Text>
-                    {msg.is_steward ? (
+                    {msg.is_steward && (activeRoom()?.members.length ?? 0) > 1 ? (
                       <View class="px-1.5 py-0.5 rounded bg-emerald-500/15">
                         <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
                       </View>
@@ -743,7 +752,7 @@ export function App() {
                     )}
                   </View>
 
-                  <View class="px-3.5 py-2.5 rounded-2xl bg-muted/65 border border-border/70 gap-1.5">
+                  <View class="px-3.5 py-2.5 rounded-2xl bg-[#F4F5F7] border border-[#E7E9EE] gap-1.5">
                     {isWaiting ? (
                       <Text class="text-sm text-muted-foreground">
                         ◌ {msg.stage || tr().waitingDefault}
@@ -760,7 +769,7 @@ export function App() {
                               [msg.id]: !prev[msg.id],
                             }))
                           }
-                          class="self-start px-2 py-0.5 rounded-md bg-background/80 border border-border/50"
+                          class="self-start px-2 py-0.5 rounded-md bg-background/85 border border-border/50"
                         >
                           <Text class="text-xs text-muted-foreground">
                             {tr().thinking} {showThinking ? "▾" : "▸"}
@@ -794,8 +803,8 @@ export function App() {
           })}
         </Scroll>
 
-        {/* Bottom recipient chips + Spawn Sub-thread quick action + flat pill composer */}
-        <View class="shrink-0 px-6 pb-4 pt-1 gap-2">
+        {/* Bottom recipient chips + flat pill composer + quiet micro-toolbar */}
+        <View class="shrink-0 px-6 pb-3.5 pt-1 gap-2">
           {(activeRoom()?.members.length ?? 0) > 1 ? (
             <View class="flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-1.5">
@@ -848,7 +857,7 @@ export function App() {
             </View>
           ) : null}
 
-          <View class="flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full bg-background border border-border">
+          <View class="flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full bg-background border border-border shadow-sm">
             <View class="flex-1">
               <Input
                 value={draft()}
@@ -876,10 +885,41 @@ export function App() {
               </Text>
             </View>
           </View>
+
+          {/* Quiet bottom micro-toolbar (Workspace + 1-click Model & Thinking Effort picker) */}
+          <View class="flex-row items-center justify-between px-1">
+            <View class="flex-row items-center gap-3">
+              <Text class="text-xs text-muted-foreground">
+                📂 {activeRoom()?.work_dir || tr().blankWorkspace}
+              </Text>
+            </View>
+            {primaryMember() ? (
+              <View
+                role="button"
+                accessibilityLabel={tr().engineModelLabel}
+                onPress={() => editingMember.set(primaryMember()!)}
+                class="flex-row items-center gap-1.5 px-2 h-6 rounded-md active:bg-muted"
+              >
+                <Avatar
+                  color={primaryMember()!.avatar_color}
+                  glyph={primaryMember()!.avatar_glyph}
+                  size={15}
+                />
+                <Text class="text-xs font-medium text-foreground">
+                  {(activeRoom()?.members.length ?? 0) > 1
+                    ? `${tr().steward} · ${primaryMember()!.alias}`
+                    : primaryMember()!.alias}
+                </Text>
+                <Text class="text-xs font-medium text-primary">
+                  {tr().thinkingShort(primaryMember()!.effort ?? "")}
+                </Text>
+              </View>
+            ) : null}
+          </View>
         </View>
       </View>
 
-      {/* Right Room Info Drawer */}
+      {/* Right Room Settings Drawer */}
       {drawerOpen() ? (
         <Drawer
           room={activeRoom}
@@ -889,10 +929,9 @@ export function App() {
             pickerMode.set("invite");
             pickerOpen.set(true);
           }}
+          onEditMember={(m) => editingMember.set(m)}
           onOpenSubthread={(id) => selectRoom(id)}
           onSpawnSubthread={(m) => void handleSpawnSubthread(m)}
-          onSetSteward={(mid) => void handleSetSteward(mid)}
-          onSaveSoul={(mid, soul) => void handleSaveSoul(mid, soul)}
         />
       ) : null}
 
@@ -903,7 +942,17 @@ export function App() {
         catalog={catalog}
         existingModels={existingModels}
         onClose={() => pickerOpen.set(false)}
+        onRefresh={() => void handleRefreshCatalog()}
         onConfirm={(title, picked) => void handleConfirmPicker(title, picked)}
+      />
+
+      {/* Centered Member Profile / Soul / Thinking Effort / Model Switcher Modal */}
+      <MemberModal
+        member={editingMember}
+        canMakeSteward={() => (activeRoom()?.members.length ?? 0) > 1 && !activeRoom()?.parent_id}
+        catalog={catalog}
+        onClose={() => editingMember.set(null)}
+        onSave={(mid, patch) => void handleSaveMemberPatch(mid, patch)}
       />
 
       {/* Centered Local CLI & OpenAI-Compatible Settings Dialog */}

@@ -10,6 +10,7 @@ interface PickerDialogProps {
   catalog: () => CatalogItem[];
   existingModels: () => string[];
   onClose: () => void;
+  onRefresh?: () => void;
   onConfirm: (title: string, picked: CatalogItem[]) => void;
 }
 
@@ -100,9 +101,20 @@ export function PickerDialog(props: PickerDialogProps) {
       <View class="w-[660px] max-w-full h-[590px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
         {/* Header */}
         <View class="shrink-0 flex-row items-center justify-between px-5 pt-4 pb-3 border-b border-border/70">
-          <Text class="text-base font-semibold text-foreground">
-            {props.mode() === "create" ? tr().newGroupTitle : tr().inviteTitle}
-          </Text>
+          <View class="flex-row items-center gap-2.5">
+            <Text class="text-base font-semibold text-foreground">
+              {props.mode() === "create" ? tr().newGroupTitle : tr().inviteTitle}
+            </Text>
+            {props.onRefresh ? (
+              <View
+                role="button"
+                onPress={props.onRefresh}
+                class="px-2 h-6 rounded-md bg-muted/70 border border-border/70 items-center justify-center active:bg-muted"
+              >
+                <Text class="text-xs text-muted-foreground">↻ {tr().refresh}</Text>
+              </View>
+            ) : null}
+          </View>
           <View
             role="button"
             accessibilityLabel={tr().cancel}

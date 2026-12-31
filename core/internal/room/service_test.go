@@ -58,7 +58,7 @@ func TestStewardDefaultRoutingAndSoul(t *testing.T) {
 	}, "")
 
 	soul := "Always answer like a calm staff engineer."
-	rm, err := svc.UpdateMember(rm.ID, rm.Members[0].ID, nil, &soul, nil)
+	rm, err := svc.UpdateMember(rm.ID, rm.Members[0].ID, MemberPatch{Soul: &soul})
 	if err != nil {
 		t.Fatalf("UpdateMember failed: %v", err)
 	}

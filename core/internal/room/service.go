@@ -29,6 +29,19 @@ type persistedState struct {
 	Messages map[string][]model.Message `json:"messages"`
 }
 
+// MemberPatch selectively updates a member's profile, soul, thinking effort, avatar, or model.
+type MemberPatch struct {
+	Alias       *string
+	Soul        *string
+	Effort      *string
+	AvatarColor *string
+	AvatarGlyph *string
+	Engine      *model.EngineKind
+	EndpointID  *string
+	Model       *string
+	IsSteward   *bool
+}
+
 // SpawnSubthreadRequest configures a new child direct session under a parent room.
 type SpawnSubthreadRequest struct {
 	MemberID   string
@@ -67,10 +80,6 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		stateDir: stateDir,
 	}
 	s.loadLocked()
-	if len(s.rooms) == 0 {
-		s.seedStarterRoomLocked()
-		s.saveLocked()
-	}
 	return s
 }
 
@@ -475,8 +484,8 @@ func (s *Service) AddMembers(roomID string, incoming []model.Member) (model.Room
 	return cloneRoom(rm), nil
 }
 
-// UpdateMember updates a member's alias, soul, or steward flag.
-func (s *Service) UpdateMember(roomID, memberID string, alias, soul *string, isSteward *bool) (model.Room, error) {
+// UpdateMember updates a member's alias, soul, effort, avatar, engine/model, or steward flag.
+func (s *Service) UpdateMember(roomID, memberID string, patch MemberPatch) (model.Room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rm, ok := s.rooms[roomID]
@@ -487,13 +496,31 @@ func (s *Service) UpdateMember(roomID, memberID string, alias, soul *string, isS
 	for i := range rm.Members {
 		if rm.Members[i].ID == memberID {
 			found = true
-			if alias != nil && strings.TrimSpace(*alias) != "" {
-				rm.Members[i].Alias = sanitizeAlias(*alias)
+			if patch.Alias != nil && strings.TrimSpace(*patch.Alias) != "" {
+				rm.Members[i].Alias = sanitizeAlias(*patch.Alias)
 			}
-			if soul != nil {
-				rm.Members[i].Soul = strings.TrimSpace(*soul)
+			if patch.Soul != nil {
+				rm.Members[i].Soul = strings.TrimSpace(*patch.Soul)
 			}
-			if isSteward != nil && *isSteward {
+			if patch.Effort != nil {
+				rm.Members[i].Effort = strings.TrimSpace(*patch.Effort)
+			}
+			if patch.AvatarColor != nil && strings.TrimSpace(*patch.AvatarColor) != "" {
+				rm.Members[i].AvatarColor = strings.TrimSpace(*patch.AvatarColor)
+			}
+			if patch.AvatarGlyph != nil && strings.TrimSpace(*patch.AvatarGlyph) != "" {
+				rm.Members[i].AvatarGlyph = strings.TrimSpace(*patch.AvatarGlyph)
+			}
+			if patch.Engine != nil && *patch.Engine != "" {
+				rm.Members[i].Engine = *patch.Engine
+			}
+			if patch.EndpointID != nil {
+				rm.Members[i].EndpointID = strings.TrimSpace(*patch.EndpointID)
+			}
+			if patch.Model != nil {
+				rm.Members[i].Model = strings.TrimSpace(*patch.Model)
+			}
+			if patch.IsSteward != nil && *patch.IsSteward {
 				rm.StewardID = memberID
 			}
 		}
