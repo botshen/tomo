@@ -289,6 +289,45 @@ async function openGroup(
   });
 }
 
+test("background terminal updates leave the chat alone until manually opened", async () => {
+  const terminal = {id: "job", title: "后台检查", room_id: "root", owner_run: "agent", cols: 80, rows: 24, ended: true, exit_code: 0};
+  const data = (event: unknown) => "data: " + JSON.stringify(event) + "\n\n";
+  const notify = data({type: "terminal_changed", room_id: "root", terminal_id: terminal.id});
+  const app = await open("./App.tsx", {
+    platform: "macos", width: 1180, height: 780, clock: {time: Date.parse(messages[0].created_at)},
+    network: {
+      "GET */api/health": { body: { ok: true } },
+      "GET */api/config": { body: { config: { locale: "zh" } } },
+      "GET */api/agents": { body: { agents: team.map(m => ({...m, name: m.alias})) } },
+      "GET */api/catalog": { body: { items: [] } },
+      "GET */api/terminals*": { body: { terminals: [terminal], allowed: true } },
+      "POST */api/terminals/watch": { body: { frames: [{id: "job", from: 0, next: 0, data: "", ended: true, exit_code: 0}] } },
+      "GET */api/events*": {
+        body: data({type: "snapshot", room_id: "root", rooms: [room("root")], messages}),
+        headers: {"content-type": "text/event-stream"}, open: true,
+        parts: [{delay: 1800, body: notify + notify}, {delay: 3000, body: notify}],
+      },
+    },
+  });
+  const clock = app.clock!;
+  const field = "发消息给 root…";
+  await clock.runFor(400);
+  await app.waitFor(field);
+  await app.type(field, "保留草稿");
+  await clock.runFor(2100);
+  expect(app.windowIds()).toEqual(["main"]);
+  expect(app.shows("收起终端")).toBe(false);
+  expect(app.value(field)).toBe("保留草稿");
+  await app.press("会话操作");
+  await app.press("终端");
+  await app.waitFor("后台检查");
+  await app.press("收起终端");
+  await clock.runFor(3500);
+  expect(app.windowIds()).toEqual(["main"]);
+  expect(app.shows("收起终端")).toBe(false);
+  expect(app.value(field)).toBe("保留草稿");
+}, 15000);
+
 test("tool windows preserve the active chat and draft, while explicit navigation takes focus", async () => {
   const rooms = [room("root"), room("design", "root"), room("review", "root")];
   const terminal = {id: "job", title: "job", room_id: "root", cols: 80, rows: 24, ended: true, exit_code: 0};

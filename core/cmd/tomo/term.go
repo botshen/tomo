@@ -67,7 +67,11 @@ func cmdTerm(base string, args []string) error {
 	}
 	fs := flag.NewFlagSet("term", flag.ContinueOnError)
 	room := fs.String("room", os.Getenv("TOMO_SESSION_ID"), "room ID")
-	view := fs.String("view", "side", "side, window or hidden")
+	defaultView := "hidden"
+	if action == "open" {
+		defaultView = "side"
+	}
+	view := fs.String("view", defaultView, "side, window or hidden")
 	title := fs.String("title", "", "terminal name")
 	wait := fs.Bool("wait", false, "return once an exec job exits")
 	timeout := fs.Int("timeout", 600, "wait up to this many seconds")
@@ -110,7 +114,7 @@ func cmdTerm(base string, args []string) error {
 			if *profile || *wait || *room != os.Getenv("TOMO_SESSION_ID") {
 				return errors.New("terminal settings are controlled by Tomo")
 			}
-			return printAgentTool(base, "tomo_terminal", map[string]string{"action": action, "id": id, "text": text, "title": *title, "view": *view})
+			return printAgentTool(base, "tomo_terminal", map[string]string{"action": action, "id": id, "text": text, "title": *title})
 		default:
 			return errors.New("unsupported in an AI assignment")
 		}

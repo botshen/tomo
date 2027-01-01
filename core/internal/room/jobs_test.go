@@ -32,6 +32,63 @@ func startJob(t *testing.T, lead invocation, title, text string) string {
 	return rec.ID
 }
 
+func TestAgentTerminalsNotifyWithoutOpeningViews(t *testing.T) {
+	for _, test := range []struct {
+		action, view string
+		approve      bool
+	}{{"start", "window", false}, {"exec", "", false}, {"exec", "side", false}, {"exec", "window", true}} {
+		t.Run(test.action+"-"+test.view, func(t *testing.T) {
+			s, rm, calls := setupTeam(t)
+			defer s.Terminals().Shutdown(context.Background())
+			if err := s.SetTerminalPolicy(rm.ID, true, test.approve); err != nil {
+				t.Fatal(err)
+			}
+			lead := sendLead(t, s, rm, calls)
+			events, cancel := s.SubscribeView(rm.ID)
+			defer cancel()
+			args := map[string]string{"action": test.action, "view": test.view}
+			if test.action == "exec" {
+				args["text"] = "printf background"
+			}
+			raw, _ := json.Marshal(args)
+			if _, err := lead.Team.Invoke("tomo_terminal", raw); err != nil {
+				t.Fatal(err)
+			}
+			if test.approve {
+				if err := s.ResolveApproval(s.Approvals()[0].ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			term := s.Terminals().List(rm.ID)[0]
+			if _, err := lead.Team.Invoke("tomo_terminal", []byte(`{"action":"open","view":"window","id":"`+term.ID+`"}`)); err == nil {
+				t.Fatal("legacy open could still take over the screen")
+			}
+			lead.answer("submitted")
+			if term.Job {
+				next := calls.next(t)
+				if !strings.Contains(next.Prompt, term.ID) {
+					t.Fatal("lost exit status")
+				}
+				next.answer("done")
+			}
+			awaitRun(t, s, lead.Team.RunID, false)
+			seen := false
+			for len(events) > 0 {
+				event := <-events
+				if event.Type == "terminal_changed" && event.TerminalID == term.ID {
+					seen = true
+					if event.View != "" {
+						t.Fatal("unexpected presentation", event.View)
+					}
+				}
+			}
+			if !seen {
+				t.Fatal("missing background terminal notification")
+			}
+		})
+	}
+}
+
 func TestTerminalSlotsRenewAfterEachBatch(t *testing.T) {
 	s, rm, calls := setupTeam(t)
 	defer s.Terminals().Shutdown(context.Background())

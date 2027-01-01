@@ -149,10 +149,9 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 	if err := decodeArgs(raw, &args); err != nil {
 		return "", err
 	}
-	if args.View == "" {
-		args.View = "side"
-	}
-	if args.View != "side" && args.View != "window" {
+	// Older tool schemas supplied a view even for background jobs. Only a
+	// human action can request a window or a change of the selected tab.
+	if args.View != "" && args.View != "hidden" && args.View != "side" && args.View != "window" {
 		return "", ErrInvalid
 	}
 	if e.terminalAsk {
@@ -191,23 +190,23 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 			return "", errActiveTerminals
 		}
 		if e.terminalAsk && args.Action == "exec" {
-			return s.requestCommandLocked(e, args.Title, command, args.View)
+			return s.requestCommandLocked(e, args.Title, command)
 		}
 		p, err := m.Start(terminal.Options{RoomID: r.RoomID, OwnerRun: r.ID, Directory: s.rooms[r.RoomID].WorkDir, Title: args.Title, Command: command, API: runtime.LocalAPI()})
 		if err != nil {
 			return "", err
 		}
-		s.terminalEventLocked(r.RoomID, p.ID, args.View)
+		s.terminalEventLocked(r.RoomID, p.ID, "")
 		if p.Job {
 			r.Jobs = append(r.Jobs, model.TerminalJob{ID: p.ID, Title: p.Title, Status: "running"})
 			e.rememberCommand(command)
 			milestone(r, "job_started", "")
 			s.refreshLocked(e, "")
-			data, _ := json.Marshal(map[string]string{"id": p.ID, "title": p.Title, "view": args.View, "next": "Start other independent jobs now, then end your turn. Tomo will resume you with exit codes. Use capture only after resumption if needed."})
+			data, _ := json.Marshal(map[string]string{"id": p.ID, "title": p.Title, "view": "hidden", "next": "Start other independent jobs now, then end your turn. Tomo will resume you with exit codes. Use capture only after resumption if needed."})
 			s.saveLocked()
 			return string(data), nil
 		}
-		reply = map[string]any{"id": p.ID, "title": p.Title, "view": args.View}
+		reply = map[string]any{"id": p.ID, "title": p.Title, "view": "hidden"}
 	case "list":
 		out := []any{}
 		for _, p := range m.List(r.RoomID) {
@@ -224,7 +223,7 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 		reply = map[string]string{"accepted": args.Action, "id": p.ID}
 		switch args.Action {
 		case "open":
-			s.terminalEventLocked(r.RoomID, p.ID, args.View)
+			return "", errors.New("terminal display is user-controlled; use capture to inspect output")
 		case "send", "run", "interrupt":
 			data := args.Text
 			if args.Action == "run" {

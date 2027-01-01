@@ -328,6 +328,12 @@ export function TerminalPanel(props: {
       .list(room)
       .then((res) => {
         if (!alive) return;
+        // Keep the terminal the user is reading when another job arrives.
+        // An empty recent list otherwise follows the last-created session.
+        const current = chosen();
+        if (current && !recent().length && res.terminals.some(t => t.id === current.id)) {
+          deck.choose(room, current.id);
+        }
         sessions.set(res.terminals);
         allowed.set(res.allowed);
         asking.set(!!res.ask);

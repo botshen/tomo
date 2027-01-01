@@ -44,7 +44,7 @@ func (s *Service) Approvals() []Approval {
 	return list
 }
 
-func (s *Service) requestCommandLocked(e *execution, title, command, view string) (string, error) {
+func (s *Service) requestCommandLocked(e *execution, title, command string) (string, error) {
 	// Do not display control sequences or bidirectional overrides as if they
 	// were a normal command. The text shown is exactly the text that executes.
 	invalid := func(r rune) bool { return unicode.Is(unicode.Cf, r) || unicode.IsControl(r) && r != '\t' && r != '\n' }
@@ -59,7 +59,7 @@ func (s *Service) requestCommandLocked(e *execution, title, command, view string
 	if dir == "" {
 		dir, _ = os.UserHomeDir()
 	}
-	a := Approval{ID: newID("approval"), RoomID: r.RoomID, RunID: r.ID, Alias: r.Alias, Title: title, Command: command, Directory: dir, View: view, CreatedAt: time.Now()}
+	a := Approval{ID: newID("approval"), RoomID: r.RoomID, RunID: r.ID, Alias: r.Alias, Title: title, Command: command, Directory: dir, View: "hidden", CreatedAt: time.Now()}
 	s.approvals[a.ID] = a
 	r.ApprovalCount++
 	r.Jobs = append(r.Jobs, model.TerminalJob{ID: a.ID, Title: title, Status: "waiting_approval", ExitCode: -1})
@@ -107,7 +107,7 @@ func (s *Service) ResolveApproval(id string, allow bool) error {
 			}
 			j.ID = p.ID
 			j.Status = "running"
-			s.terminalEventLocked(a.RoomID, p.ID, a.View)
+			s.terminalEventLocked(a.RoomID, p.ID, "")
 		} else {
 			j.Status = "declined"
 		}
