@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +28,7 @@ var (
 )
 
 type persistedState struct {
+	StorageVersion      int                          `json:"storage_version,omitempty"`
 	DangerMode          *bool                        `json:"danger_mode,omitempty"`
 	Observer            observer.Store               `json:"observer,omitempty"`
 	ConversationVersion int                          `json:"conversation_version,omitempty"`
@@ -37,7 +37,7 @@ type persistedState struct {
 	Rooms               []model.Room                 `json:"rooms"`
 	Runs                map[string]*model.Run        `json:"runs,omitempty"`
 	References          map[string][]model.Reference `json:"references,omitempty"`
-	Messages            map[string][]model.Message   `json:"messages"`
+	Messages            map[string][]model.Message   `json:"messages,omitempty"`
 }
 
 // MemberPatch selectively updates a member's profile, soul, thinking effort, avatar, or model.
@@ -94,6 +94,7 @@ type Service struct {
 	runner          runtime.Runner
 	idleLimit       time.Duration
 	stateDir        string
+	store           stateStore
 	storageIssue    string // "" (ok), "pending" (save failed) or "unreadable" (protect original file)
 	runs            map[string]*model.Run
 	live            map[string]*execution
@@ -1019,18 +1020,21 @@ func (s *Service) loadLocked() {
 	if s.stateDir == "" {
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(s.stateDir, "state.json"))
+	if s.store == nil {
+		s.store = newShardedFileStore(s.stateDir)
+	}
+	loaded, migrated, err := s.store.Load()
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	var ps persistedState
-	if err != nil || json.Unmarshal(raw, &ps) != nil || ps.Rooms == nil && ps.Messages == nil {
+	if err != nil || loaded == nil {
 		// Leave unreadable history untouched until the owner repairs it.
 		s.dangerMode = false
 		s.storageIssue = "unreadable"
 		return
 	}
-	recovered := false
+	ps := *loaded
+	recovered := migrated
 	for _, r := range ps.Rooms {
 		r.CopyGrant = ""
 		if r.Kind == "" {

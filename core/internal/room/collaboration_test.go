@@ -416,13 +416,7 @@ func TestRestartAndManualResumeOfPendingBatch(t *testing.T) {
 	}
 	// Take a consistent copy of the daemon's durable state while one task is running.
 	dir := t.TempDir()
-	data, err := os.ReadFile(filepath.Join(s.stateDir, "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(dir, "state.json"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	copyStateSnapshot(t, s.stateDir, dir)
 	_, _ = s.Stop(lead.Team.RunID)
 	awaitRun(t, s, lead.Team.RunID, false)
 	restored := NewService(dir, calls)
@@ -640,9 +634,7 @@ func TestRecoveryPreservesQuestionsDependenciesAndReturnsOnce(t *testing.T) {
 		t.Fatal("unsafe snapshot", err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	copyStateSnapshot(t, s.stateDir, dir)
 	_, _ = s.Stop(batch.Run.ID)
 	awaitRun(t, s, batch.Run.ID, false)
 	restored := NewService(dir, calls)
