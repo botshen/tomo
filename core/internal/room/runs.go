@@ -371,7 +371,8 @@ func (s *Service) scheduleTurnLocked(e *execution, prompt, inputID string, resum
 	// Snapshot the inputs before adding this turn's placeholder. Parallel
 	// placeholders are never a valid high-water mark for a warm conversation.
 	req := runtime.Request{Room: cloneRoom(s.rooms[r.RoomID]), Member: m, History: slices.Clone(s.messages[r.RoomID]),
-		Prompt: prompt, Continuation: resume, InputID: inputID, Included: included, References: slices.Clone(s.references[r.RoomID])}
+		Prompt: prompt, Continuation: resume, InputID: inputID, Included: included, References: slices.Clone(s.references[r.RoomID]),
+		PolicyRules: LoadRepoPolicy(s.rooms[r.RoomID].WorkDir).PromptRules()}
 	if prev := s.runs[r.FollowsID]; prev != nil && prev.RoomID == r.RoomID && prev.MemberID == m.ID && prev.Status == model.RunDone && prev.ProjectDir == r.ProjectDir {
 		req.Following = []string{prev.InputID, prev.MessageID}
 	}

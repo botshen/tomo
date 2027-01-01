@@ -105,6 +105,22 @@ func (s *Server) collaborationRoutes() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"references": refs})
 	})
+	s.mux.HandleFunc("GET /api/rooms/{id}/workflows", func(w http.ResponseWriter, r *http.Request) {
+		items, err := s.rooms.RoomWorkflows(r.PathValue("id"))
+		if err != nil {
+			collaborationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workflows": items})
+	})
+	s.mux.HandleFunc("GET /api/rooms/{id}/policy", func(w http.ResponseWriter, r *http.Request) {
+		policy, err := s.rooms.RoomPolicy(r.PathValue("id"))
+		if err != nil {
+			collaborationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
+	})
 	s.mux.HandleFunc("PATCH /api/rooms/{id}/team", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Mode string `json:"mode"`

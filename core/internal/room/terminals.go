@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"tomo.dev/core/internal/model"
@@ -189,8 +190,23 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 		if count >= terminalParallelism {
 			return "", errActiveTerminals
 		}
-		if e.terminalAsk && args.Action == "exec" {
-			return s.requestCommandLocked(e, args.Title, command)
+		if args.Action == "exec" {
+			policy := LoadRepoPolicy(s.rooms[r.RoomID].WorkDir)
+			decision, matched := policy.EvaluateCommand(command)
+			if decision == "deny" {
+				return "", fmt.Errorf("%w: blocked by .tomo/policy.json (%s)", ErrDenied, matched)
+			}
+			if e.terminalAsk || decision == "ask" {
+				title := args.Title
+				if decision == "ask" && !e.terminalAsk && matched != "" {
+					if title == "" {
+						title = "策略门禁确认 · " + matched
+					} else {
+						title = title + " [策略门禁: " + matched + "]"
+					}
+				}
+				return s.requestCommandLocked(e, title, command)
+			}
 		}
 		p, err := m.Start(terminal.Options{RoomID: r.RoomID, OwnerRun: r.ID, Directory: s.rooms[r.RoomID].WorkDir, Title: args.Title, Command: command, API: runtime.LocalAPI()})
 		if err != nil {

@@ -285,6 +285,9 @@ func teamRules(req Request) string {
 	} else if req.Room.SharedTools {
 		b.WriteString("This project gives all teammates the same local tools. Follow the user's limits for this task. In read-only reviews, use read/search or read-only commands and do not change files. ")
 	}
+	if len(req.PolicyRules) > 0 {
+		b.WriteString("Repository policy (.tomo/policy.json): " + strings.Join(req.PolicyRules, "; ") + ". ")
+	}
 	return strings.TrimSpace(b.String())
 }
 

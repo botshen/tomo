@@ -40,6 +40,7 @@ type Request struct {
 	InputID          string
 	Included         []string // message IDs already embedded in this continuation
 	References       []model.Reference
+	PolicyRules      []string
 	Team             *Team
 	Steering         <-chan Steering
 	OnSteered        func(string)
