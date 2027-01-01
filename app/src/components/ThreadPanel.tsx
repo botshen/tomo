@@ -1,4 +1,5 @@
 import { ToolTrail } from "./ToolTrail";
+import { ThinkingBlock } from "./ThinkingBlock";
 import { computed, effect, List, signal, Text, token, View } from "nsh";
 import type { InputRef, ListRef } from "nsh";
 import { Input, TextView } from "nsh/base";
@@ -26,7 +27,7 @@ import { Avatar, ConversationAvatar } from "./Avatar";
 import { ContextShelf, ProgressNote, RunNotice, RunStopButton } from "./RunControls";
 import { CitationButton, SourceButton, type ChatActions } from "./ChatReference";
 import { DeliveryReceipt } from "./DeliveryReceipt";
-import { PendingPill } from "./PendingPill";
+import { LiveActivityBar, PendingPill } from "./PendingPill";
 import { maxFile, type AttachmentDrafts } from "../attachments";
 import { noteCommand, type Observer } from "../observer";
 import { ObserverNote } from "./ObserverNote";
@@ -76,6 +77,8 @@ export function ThreadPanel(props: {
   const target = () => route().target;
   const choose = (member: string) => props.routing.choose(id() ?? "", member);
   const issue = signal("");
+  const expandedThinking = signal<Record<string, boolean>>({});
+  const fullThinking = signal<Record<string, boolean>>({});
   const chosen = computed(() => addressedRun(room(), target(), props.draft()));
 
   const label = () => props.label?.() ?? room()?.title ?? "";
@@ -371,6 +374,29 @@ export function ThreadPanel(props: {
                     {shape.progress() ? (
                       <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} />
                     ) : null}
+                    {shape.thinking() ? (
+                      <ThinkingBlock
+                        thinking={() => msg().thinking ?? ""}
+                        live={() =>
+                          shape.status() === "streaming" &&
+                          (!shape.content() || /思考|thinking/i.test(msg().stage ?? ""))
+                        }
+                        expanded={() => !!expandedThinking()[msg().id]}
+                        full={() => !!fullThinking()[msg().id]}
+                        onToggle={() =>
+                          expandedThinking.update((prev) => ({
+                            ...prev,
+                            [msg().id]: !prev[msg().id],
+                          }))
+                        }
+                        onToggleFull={() =>
+                          fullThinking.update((prev) => ({
+                            ...prev,
+                            [msg().id]: !prev[msg().id],
+                          }))
+                        }
+                      />
+                    ) : null}
                     {shape.content() ? (
                       <TextView
                         markdown={msg().content}
@@ -381,8 +407,10 @@ export function ThreadPanel(props: {
                       <PendingPill
                         stage={() => msg().stage || tr().waitingDefault}
                         createdAt={() => msg().created_at}
+                        tokens={() => msg().completion_tokens}
                       />
                     ) : null}
+                    {shape.writing() ? <LiveActivityBar message={msg} /> : null}
                     {shape.status() === "cancelled" ? (
                       <Text class="text-xs text-muted-foreground">{msg().stage || word("cancelled")}</Text>
                     ) : null}

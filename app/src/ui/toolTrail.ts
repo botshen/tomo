@@ -178,3 +178,30 @@ export function describeLiveActivity(
   }
   return { kind: "connecting", label: formatStage(stage), since: msg.created_at };
 }
+
+/**
+ * Formats live token throughput during streaming (e.g. "1.2k tok · 38.4 tok/s")
+ * so users can immediately tell whether a model is actively generating or hung.
+ */
+export function formatLiveMetrics(tokens?: number, elapsedMs?: number): string {
+  if (!tokens || tokens <= 0) return "";
+  const count = tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k tok` : `${tokens} tok`;
+  if (!elapsedMs || elapsedMs < 1000) return count;
+  const tps = (tokens * 1000) / elapsedMs;
+  if (!Number.isFinite(tps) || tps < 0.1) return count;
+  return `${count} · ${tps.toFixed(1)} tok/s`;
+}
+
+/**
+ * Produces a concise single-line snippet of the latest reasoning text for the
+ * collapsed ThinkingBlock header row.
+ */
+export function thinkingHeaderSnippet(text: string, maxChars = 64): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const tail = clean.slice(-maxChars);
+  const ws = tail.search(/\s/);
+  const body = ws >= 0 && ws <= 18 && tail.length - ws > 20 ? tail.slice(ws + 1).trimStart() : tail;
+  return "…" + body;
+}

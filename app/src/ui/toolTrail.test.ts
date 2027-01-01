@@ -4,8 +4,10 @@ import {
   describeLiveActivity,
   formatByteSize,
   formatCharCount,
+  formatLiveMetrics,
   formatThinkingPreview,
   formatToolDuration,
+  thinkingHeaderSnippet,
 } from "./toolTrail";
 
 describe("toolTrail formatting helpers", () => {
@@ -75,5 +77,13 @@ describe("toolTrail formatting helpers", () => {
       false,
     );
     expect(writing).toEqual({ kind: "writing", label: "正在回复…", since: "2027-01-02T01:54:00Z" });
+  });
+
+  test("formatLiveMetrics and thinkingHeaderSnippet produce clean live telemetry", () => {
+    expect(formatLiveMetrics(0, 5000)).toBe("");
+    expect(formatLiveMetrics(420, 500)).toBe("420 tok");
+    expect(formatLiveMetrics(1200, 30_000)).toBe("1.2k tok · 40.0 tok/s");
+    expect(thinkingHeaderSnippet("Checking policy.go\n  line 42")).toBe("Checking policy.go line 42");
+    expect(thinkingHeaderSnippet("word ".repeat(30), 30).startsWith("…")).toBe(true);
   });
 });

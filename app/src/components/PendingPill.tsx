@@ -3,38 +3,52 @@ import { stageLabel } from "../activity";
 import { locale } from "../i18n";
 import type { Message } from "../types";
 import { motionInWindow, onElapsedSecond, pendingDot } from "../ui/motion";
-import { describeLiveActivity, formatToolDuration } from "../ui/toolTrail";
+import { describeLiveActivity, formatLiveMetrics, formatToolDuration } from "../ui/toolTrail";
 
 interface PendingPillProps {
   stage: () => string;
   createdAt: () => string;
+  tokens?: () => number | undefined;
 }
 
 export function PendingPill(props: PendingPillProps) {
   const motion = motionInWindow();
-  const sec = signal(0);
+  const now = signal(Date.now());
+  const sec = computed(() => {
+    const start = Date.parse(props.createdAt());
+    if (!Number.isFinite(start)) return 0;
+    return Math.max(0, Math.floor((now() - start) / 1000));
+  });
+  const metrics = computed(() => {
+    const start = Date.parse(props.createdAt());
+    const elapsedMs = Number.isFinite(start) ? Math.max(0, now() - start) : 0;
+    return formatLiveMetrics(props.tokens?.(), elapsedMs);
+  });
   const opacity = (index: number) => pendingDot(index, sec(), motion.active());
 
   effect(() => {
     if (!motion.visible()) return;
-    const start = Date.parse(props.createdAt());
-    if (!Number.isFinite(start)) {
-      sec.set(0);
-      return;
-    }
-    return onElapsedSecond(now => sec.set(Math.max(0, Math.floor((now - start) / 1000))));
+    return onElapsedSecond((ts) => now.set(ts));
+  });
+
+  const summary = computed(() => {
+    const parts = [stageLabel(props.stage())];
+    const s = sec();
+    if (s) parts.push(`${s}s`);
+    const m = metrics();
+    if (m) parts.push(m);
+    return parts.join(" · ");
   });
 
   return (
-    <View class="flex-row items-center gap-2 py-0.5">
-      <View class="flex-row items-center gap-1">
+    <View class="flex-row items-center gap-2 py-0.5 min-w-0">
+      <View class="shrink-0 flex-row items-center gap-1">
         <View style={{ opacity: opacity(0) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
         <View style={{ opacity: opacity(1) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
         <View style={{ opacity: opacity(2) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
       </View>
-      <Text class="text-xs text-muted-foreground">
-        {stageLabel(props.stage())}
-        {sec() ? ` · ${sec()}s` : ""}
+      <Text class="shrink text-xs text-muted-foreground line-clamp-1">
+        {summary()}
       </Text>
     </View>
   );
@@ -42,7 +56,8 @@ export function PendingPill(props: PendingPillProps) {
 
 /**
  * Shown below partially-streamed replies to reflect the true live activity
- * (active command/tool with its own timer, thinking pass, retry, or writing).
+ * (active command/tool with its own timer, thinking pass, retry, or writing)
+ * along with live token count and tok/s throughput.
  */
 export function LiveActivityBar(props: { message: () => Message }) {
   const motion = motionInWindow();
@@ -61,6 +76,13 @@ export function LiveActivityBar(props: { message: () => Message }) {
     if (!Number.isFinite(start)) return "";
     const ms = Math.max(0, now() - start);
     return ms >= 1000 ? formatToolDuration(ms) : "";
+  });
+
+  const metrics = computed(() => {
+    const m = props.message();
+    const start = Date.parse(m.created_at ?? "");
+    const elapsedMs = Number.isFinite(start) ? Math.max(0, now() - start) : 0;
+    return formatLiveMetrics(m.completion_tokens, elapsedMs);
   });
 
   const dotColor = () => {
@@ -87,6 +109,11 @@ export function LiveActivityBar(props: { message: () => Message }) {
       {elapsed() ? (
         <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/80">
           · {elapsed()}
+        </Text>
+      ) : null}
+      {metrics() ? (
+        <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/80">
+          · {metrics()}
         </Text>
       ) : null}
     </View>

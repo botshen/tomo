@@ -2,7 +2,7 @@ import { computed, Text, View } from "nsh";
 import { local, locale, tr } from "../i18n";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
-import { formatCharCount, formatThinkingPreview } from "../ui/toolTrail";
+import { formatCharCount, formatThinkingPreview, thinkingHeaderSnippet } from "../ui/toolTrail";
 
 export function ThinkingBlock(props: {
   thinking: () => string;
@@ -14,6 +14,7 @@ export function ThinkingBlock(props: {
 }) {
   const length = computed(() => props.thinking().trim().length);
   const excerpt = computed(() => formatThinkingPreview(props.thinking(), 480));
+  const snippet = computed(() => thinkingHeaderSnippet(props.thinking(), 58));
   const body = computed(() => (props.full() ? props.thinking().trim() : excerpt().preview));
 
   return (
@@ -24,16 +25,21 @@ export function ThinkingBlock(props: {
         accessibilityState={{ expanded: props.expanded() }}
         onPress={props.onToggle}
         style={continuousSurface(8)}
-        class="self-start flex-row items-center gap-1.5 px-1.5 py-1 hover:bg-muted/70 active:bg-accent"
+        class="self-start max-w-full flex-row items-center gap-1.5 px-1.5 py-1 hover:bg-muted/70 active:bg-accent"
       >
         <Icon name="lightbulb" size={13} tone="muted" />
-        <Text class="text-xs font-medium text-muted-foreground">{tr().thinking}</Text>
+        <Text class="shrink-0 text-xs font-medium text-muted-foreground">{tr().thinking}</Text>
         {length() > 0 ? (
-          <Text class="text-[11px] font-mono text-muted-foreground/75">
+          <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/75">
             {formatCharCount(length(), locale() === "en")}
           </Text>
         ) : null}
-        {props.live() ? <View class="w-1.5 h-1.5 rounded-full bg-amber-500/80" /> : null}
+        {props.live() ? <View class="shrink-0 w-1.5 h-1.5 rounded-full bg-amber-500/80" /> : null}
+        {!props.expanded() && snippet() ? (
+          <Text class="shrink min-w-0 text-[11px] text-muted-foreground/70 line-clamp-1">
+            · {snippet()}
+          </Text>
+        ) : null}
         <Icon name={props.expanded() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
       </View>
 

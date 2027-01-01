@@ -2004,6 +2004,7 @@ export function App() {
                             <PendingPill
                               stage={() => msg().stage || tr().waitingDefault}
                               createdAt={() => msg().created_at}
+                              tokens={() => msg().completion_tokens}
                             />
                           ) : null}
 
