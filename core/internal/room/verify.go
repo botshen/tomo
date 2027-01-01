@@ -290,13 +290,19 @@ func (s *Service) checkedRun(ctx context.Context, req runtime.Request, msg model
 			return runtime.Result{}, errors.New("无法建立源码复核基线。请选择可读取的 Git 项目根目录并检查项目大小。")
 		}
 	}
-	result, err := s.runner.Run(ctx, req, func(ch runtime.Chunk) { s.streamChunk(msg, ch) })
+	result, err := s.runner.Run(ctx, req, func(ch runtime.Chunk) { s.streamChunk(msg, req.Steering, ch) })
 	// Close this step to tool calls before checking the report on disk.
 	// A late provider callback must not alter an already captured verdict.
 	s.mu.Lock()
 	var refs []model.Evidence
 	if e := s.live[msg.RunID]; e != nil && e.run.MessageID == msg.ID {
 		e.sealed, e.grant = true, ""
+		if err == nil && e.run.Phase == "" && len(e.calls) == 0 && len(e.wave) == 0 && len(e.run.Jobs) == e.jobStart && e.run.Question == "" &&
+			e.transfer == nil && e.claim == "" && e.run.ApprovalCount == 0 {
+			if m := s.messageLocked(msg.RoomID, msg.ID); m != nil && strings.TrimSpace(m.Content) == "" {
+				err = errors.New(runtime.IssueText("empty"))
+			}
+		}
 		if e.report != nil {
 			refs = slices.Clone(e.report.Evidence)
 		}

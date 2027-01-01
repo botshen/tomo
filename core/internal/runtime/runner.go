@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tomo.dev/core/internal/attachment"
@@ -35,6 +36,7 @@ type Request struct {
 	Member           model.Member
 	History          []model.Message
 	Prompt           string
+	Continuation     *Continuation
 	InputID          string
 	Included         []string // message IDs already embedded in this continuation
 	References       []model.Reference
@@ -65,6 +67,7 @@ type Chunk struct {
 
 // Result summarizes the completed turn metrics.
 type Result struct {
+	Usage            *model.ModelUsage
 	ElapsedMS        int64
 	CompletionTokens int
 	TPS              float64
@@ -95,6 +98,28 @@ func NewMultiRunner(cfg *config.Store) *MultiRunner {
 }
 
 func (r *MultiRunner) Run(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
+	start := time.Now()
+	var first atomic.Int64
+	result, err := r.run(ctx, req, func(ch Chunk) {
+		if ch.TextDelta != "" || ch.ProgressDelta != "" || ch.Snapshot != nil && (ch.Snapshot.Answer != "" || ch.Snapshot.Progress != "") {
+			first.CompareAndSwap(0, time.Since(start).Nanoseconds()+1)
+		}
+		emit(ch)
+	})
+	if result.Usage != nil {
+		result.Usage.Conditions = usageConditions(req)
+	}
+	if ns := first.Load(); ns != 0 && result.Usage != nil {
+		ms := time.Duration(ns - 1).Milliseconds()
+		result.Usage.FirstTextMS = &ms
+	}
+	if err == nil || ctx.Err() != nil {
+		return result, err
+	}
+	return result, providerFailure(err)
+}
+
+func (r *MultiRunner) run(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	switch req.Member.Engine {
 	case model.EnginePi:
 		return r.runPi(ctx, req, emit)
@@ -109,7 +134,7 @@ func (r *MultiRunner) Run(ctx context.Context, req Request, emit func(Chunk)) (R
 		// environment, or provider session across custom agents or workspaces.
 		p, err := r.Config.FindACP(req.Member.EndpointID, req.Member.Model)
 		if err != nil {
-			return Result{}, err
+			return Result{}, SetupError(err)
 		}
 		c := newACPClient(p.Command, p.Args...)
 		c.registered = true
@@ -175,7 +200,7 @@ var piTeamExtension []byte
 func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	bin := discover.FindBinary("pi")
 	if bin == "" {
-		return Result{}, errors.New("未找到本地 pi CLI，请先安装或切换其他引擎")
+		return Result{}, SetupError(errors.New("未找到本地 pi CLI，请先安装或切换其他引擎"))
 	}
 	start := time.Now()
 	emit(Chunk{Stage: "正在连接 Pi…"})
@@ -184,12 +209,12 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	if req.Team != nil {
 		dir, err := os.MkdirTemp("", "tomo-pi-*")
 		if err != nil {
-			return Result{}, err
+			return Result{}, SetupError(err)
 		}
 		defer os.RemoveAll(dir)
 		file := filepath.Join(dir, "team.ts")
 		if err := os.WriteFile(file, piTeamExtension, 0600); err != nil {
-			return Result{}, err
+			return Result{}, SetupError(err)
 		}
 		args = append(args, "--extension", file)
 	}
@@ -214,8 +239,9 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 			args = append(args, "@"+a.Path)
 		}
 	}
+	args, prompt, meter := cliPrompt(req, args)
 	if !req.ObserverOnly {
-		args = append(args, buildPrompt(req))
+		args = append(args, prompt)
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -228,12 +254,12 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 
 	scanner := bufio.NewScanner(stdout)
@@ -247,16 +273,16 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		}
 		var ev struct {
 			Type                  string `json:"type"`
+			Aborted               bool
+			Result                json.RawMessage
 			ToolName              string `json:"toolName"`
 			AssistantMessageEvent *struct {
 				Type  string `json:"type"`
 				Delta string `json:"delta"`
 			} `json:"assistantMessageEvent"`
 			Message *struct {
-				Role  string `json:"role"`
-				Usage *struct {
-					Output int `json:"output"`
-				} `json:"usage"`
+				Role  string                                              `json:"role"`
+				Usage struct{ Input, Output, CacheRead, CacheWrite *int } `json:"usage"`
 			} `json:"message"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
@@ -264,6 +290,7 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		}
 		if ev.Type == "tool_execution_start" || ev.Type == "tool_execution_end" {
 			if ev.Type == "tool_execution_start" {
+				increment(&meter.tools)
 				emit(Chunk{Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.ToolName)})
 			} else {
 				emit(Chunk{Stage: "正在处理工具结果…"})
@@ -280,14 +307,20 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 					emit(Chunk{Stage: "回复中…", TextDelta: d, CompletionTokens: tokens})
 				}
 			}
-		} else if ev.Type == "message_end" && ev.Message != nil && ev.Message.Role == "assistant" && ev.Message.Usage != nil && ev.Message.Usage.Output > 0 {
-			realTokens = ev.Message.Usage.Output
+		} else if ev.Type == "message_end" && ev.Message != nil && ev.Message.Role == "assistant" {
+			u := ev.Message.Usage
+			meter.add(tokenCounts{u.Input, u.Output, u.CacheRead, u.CacheWrite}.totalInput())
+			if u.Output != nil && *u.Output > 0 {
+				realTokens = *u.Output
+			}
+		} else if ev.Type == "compaction_end" && !ev.Aborted && len(ev.Result) > 0 && string(ev.Result) != "null" {
+			increment(&meter.compactions)
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
+		return meter.finish(finishMetrics(start, max(realTokens, tokens))), cliErr(err, stderr.String())
 	}
-	return finishMetrics(start, max(realTokens, tokens)), scanner.Err()
+	return meter.finish(finishMetrics(start, max(realTokens, tokens))), scanner.Err()
 }
 
 // runCodex streams real token-by-token deltas via a persistent warm `codex app-server`
@@ -306,7 +339,7 @@ func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk
 func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	bin := discover.FindBinary("claude")
 	if bin == "" {
-		return Result{}, errors.New("未找到本地 claude CLI，请先安装或切换其他引擎")
+		return Result{}, SetupError(errors.New("未找到本地 claude CLI，请先安装或切换其他引擎"))
 	}
 	start := time.Now()
 	emit(Chunk{Stage: "正在连接 Claude Code…"})
@@ -330,16 +363,17 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		args = append(args, "--model", m)
 	}
+	args, prompt, meter := cliPrompt(req, args)
 	var input []byte
 	if len(req.Attachments) > 0 || req.ObserverOnly {
-		b, err := claudeMessage(req)
+		b, err := claudeInput(req, prompt)
 		if err != nil {
-			return Result{}, err
+			return Result{}, SetupError(err)
 		}
 		input = append(b, '\n')
 		args = append(args, "--input-format", "stream-json")
 	} else {
-		args = append(args, buildPrompt(req))
+		args = append(args, prompt)
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if len(input) > 0 {
@@ -351,12 +385,12 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 
 	scanner := bufio.NewScanner(stdout)
@@ -380,15 +414,23 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 					Thinking string `json:"thinking"`
 				} `json:"delta"`
 			} `json:"event"`
-			Result string `json:"result"`
-			Usage  *struct {
-				OutputTokens int `json:"output_tokens"`
+			Result  string `json:"result"`
+			Subtype string
+			Usage   *struct {
+				Input        *int `json:"input_tokens"`
+				Read         *int `json:"cache_read_input_tokens"`
+				Write        *int `json:"cache_creation_input_tokens"`
+				OutputTokens *int `json:"output_tokens"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
+		if ev.Type == "system" && ev.Subtype == "compact_boundary" {
+			increment(&meter.compactions)
+		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Type == "content_block_start" && ev.Event.Block.Type == "tool_use" {
+			increment(&meter.tools)
 			emit(Chunk{Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.Event.Block.Name)})
 		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Delta != nil {
@@ -405,15 +447,18 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 				tokens += max(1, len([]rune(ev.Result))/2)
 				emit(Chunk{TextDelta: ev.Result, CompletionTokens: tokens})
 			}
-			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
-				realTokens = ev.Usage.OutputTokens
+			if u := ev.Usage; u != nil {
+				meter.counts = tokenCounts{u.Input, u.OutputTokens, u.Read, u.Write}.totalInput()
+				if u.OutputTokens != nil && *u.OutputTokens > 0 {
+					realTokens = *u.OutputTokens
+				}
 			}
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
+		return meter.finish(finishMetrics(start, max(realTokens, tokens))), cliErr(err, stderr.String())
 	}
-	return finishMetrics(start, max(realTokens, tokens)), scanner.Err()
+	return meter.finish(finishMetrics(start, max(realTokens, tokens))), scanner.Err()
 }
 
 // runAgy streams via the official Antigravity ACP v1 stdio JSON-RPC server (`agy acp`),
@@ -431,8 +476,25 @@ func (r *MultiRunner) runAgy(ctx context.Context, req Request, emit func(Chunk))
 	if analysisOnly(req) {
 		c = r.agyWorker
 	}
+	c.inUse++
 	r.initMu.Unlock()
-	return c.RunTurn(ctx, req, emit)
+	result, err := c.RunTurn(ctx, req, emit)
+	// Some clients load their catalogue just once at process startup.
+	// Retire an empty, failed connection without touching another room,
+	// including a concurrent session/new. Only the scheduler may retry.
+	f := Diagnose(err)
+	r.initMu.Lock()
+	c.inUse--
+	if c.inUse == 0 && f.BeforeWork && f.Issue == "catalog" {
+		c.sessionsMu.Lock()
+		idle := len(c.sessions) == 0
+		c.sessionsMu.Unlock()
+		if idle {
+			c.resetProcess()
+		}
+	}
+	r.initMu.Unlock()
+	return result, err
 }
 
 func (r *MultiRunner) openAIEndpoint(m model.Member) (string, string, bool) {
@@ -456,10 +518,15 @@ func (r *MultiRunner) openAIEndpoint(m model.Member) (string, string, bool) {
 func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	base, apiKey, resolved := r.openAIEndpoint(req.Member)
 	if req.ObserverOnly && (!resolved || req.observerProvider != observer.Fingerprint(base)) {
-		return Result{}, errors.New("observer endpoint unavailable")
+		return Result{}, SetupError(errors.New("observer endpoint unavailable"))
+	}
+	// A saved endpoint can be removed during the delay. A named member's
+	// prompt must never fall through to credentials from the environment.
+	if !resolved {
+		return Result{}, SetupError(errors.New("配置的模型不可用，请检查模型服务"))
 	}
 	if apiKey == "" {
-		return Result{}, errors.New("未配置 OpenAI 兼容 API Key（请在左下角「引擎与 API」中配置）")
+		return Result{}, SetupError(errors.New("未配置 OpenAI 兼容 API Key，请在全局设置中检查模型服务。"))
 	}
 
 	start := time.Now()

@@ -49,6 +49,9 @@ func TestSessionLinksRequireLocalInteractiveRequest(t *testing.T) {
 
 func TestOnlyInteractiveClientMayChangeProjectAccess(t *testing.T) {
 	svc := room.NewService(t.TempDir(), make(bridge, 2))
+	if err := svc.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	rm := svc.CreateRoom("A", []model.Member{{Alias: "A"}}, t.TempDir())
 	server := New(svc, nil, nil)
 	patch := func(body string, headers map[string]string, want int) {
@@ -82,5 +85,28 @@ func TestOnlyInteractiveClientMayChangeProjectAccess(t *testing.T) {
 	patch(strings.Replace(body, "true", "false", 1), local, http.StatusOK)
 	if r, _ := svc.GetRoom(rm.ID); r.SharedTools {
 		t.Fatal("revocation failed")
+	}
+}
+
+func TestDangerModeLocalOnly(t *testing.T) {
+	svc := room.NewService("", nil)
+	server := New(svc, nil, nil)
+	for _, tc := range []struct {
+		header bool
+		body   string
+		want   int
+	}{
+		{false, `{"enabled":false}`, 403}, {true, `{}`, 400}, {true, `{"enabled":false}`, 200},
+	} {
+		req := httptest.NewRequest(http.MethodPatch, "http://localhost/api/danger-mode", strings.NewReader(tc.body))
+		req.RemoteAddr = net.JoinHostPort(net.IPv6loopback.String(), "3000")
+		if tc.header {
+			req.Header.Set("X-Tomo-Local", "interactive")
+		}
+		res := httptest.NewRecorder()
+		server.ServeHTTP(res, req)
+		if res.Code != tc.want || svc.DangerMode() != (tc.want != 200) {
+			t.Fatalf("unexpected status %d or access", res.Code)
+		}
 	}
 }

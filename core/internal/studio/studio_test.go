@@ -276,3 +276,50 @@ func TestModelImportNeverCopiesHistoryOrReplacesData(t *testing.T) {
 		t.Fatal("allowed import into work")
 	}
 }
+
+func TestSelfRestartOnlySwitchesOriginalDevService(t *testing.T) {
+	p := isolated(t, instance.Dev)
+	t.Setenv("TOMO_API_URL", p.URL())
+	t.Setenv("TOMO_TERMINAL_ID", "test")
+	if !selfRestart(p) {
+		t.Fatal("dev terminal would wait on itself")
+	}
+	work, _ := instance.New(os.Getenv("HOME"), instance.Work)
+	t.Setenv("TOMO_API_URL", work.URL())
+	if selfRestart(p) || selfRestart(work) {
+		t.Fatal("ordinary or work restart became deferred")
+	}
+	exe, _ := os.Executable()
+	for _, name := range []string{"build-before", "build-after"} {
+		dir := filepath.Join(p.Runtime, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(exe, filepath.Join(dir, "tomod")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (releases{Current: "build-before"}).save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := launch(p, "build-before"); err != nil {
+		t.Fatal(err)
+	}
+	defer stop(p, 0)
+	before, err := p.Query(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := before
+	stale.PID++
+	if activateIdle(p, stale, "build-after") == nil {
+		t.Fatal("stale restart replaced a different process")
+	}
+	if err := activateIdle(p, before, "build-after"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := p.Query(false)
+	if err != nil || after.PID == before.PID || after.Release != "build-after" {
+		t.Fatal("expected new release", err)
+	}
+}

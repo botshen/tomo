@@ -1200,6 +1200,12 @@ test("feedback distinguishes live steering, restarted providers and failed histo
   expect(failureText("context deadline exceeded")).toBe("上次执行超时，未收到完整答复。");
   expect(failureText("当前权限未允许该操作，模型未返回其他结果").includes("只允许读取和搜索")).toBe(true);
   expect(failureText("permission unchanged")).toBe("permission unchanged");
+  expect(failureText("internal", "auth").includes("模型服务")).toBe(true);
+  expect(failureText("internal", "permission").includes("检查授权")).toBe(true);
+  expect(failureText("internal", "capacity").includes("限流")).toBe(true);
+  expect(failureText("internal", "timeout").includes("超时")).toBe(true);
+  expect(failureText("internal", "missing").includes("本地引擎")).toBe(true);
+  expect(failureText("internal", "empty").includes("没有返回")).toBe(true);
 });
 
 test("Codex sign-in details stay out of error previews without altering normal replies", async () => {
@@ -2479,4 +2485,27 @@ test("A first delegated message replaces the empty transcript without switching 
   await app.clock.runFor(1300);
   await app.waitFor("开始交叉复核");
   expect(app.shows("从一句话开始协作")).toBe(false);
+});
+
+test("a failed setup is not counted as a returned opinion and its raw provider error stays out of the card", async () => {
+  const a = room("a", "root"), b = room("b", "root");
+  const one: Message = {
+    ...messages[0], id: "a-card", run_id: "a-run", source_run_id: "lead-run", author_kind: "subthread",
+    author_name: "A", subthread_id: a.id, subthread_title: "第一份检查", subthread_status: "done",
+    task_recoveries: 1, content: "已核对成功",
+  };
+  const two: Message = {
+    ...one, id: "b-card", run_id: "b-run", subthread_id: b.id, subthread_title: "第二份检查", author_name: "B",
+    subthread_status: "error", task_issue: "catalog", content: "untrusted-provider-body",
+  };
+  const app = await openGroup(room("root"), 1180, [a, b], [...messages, one, two]);
+  await app.waitFor("第二份检查");
+  expect(app.shows("收到结果 1/2")).toBe(true);
+  expect(app.shows("已恢复")).toBe(true);
+  expect(app.shows("列表不可用")).toBe(true);
+  expect(app.shows("untrusted-provider-body")).toBe(false);
+  expect(stageLabel("稍后重连 · transport")).toBe("连接中断 · 等待重连");
+  expect(verdictLabel(undefined, "error", 1, false, "model")).toBe("模型不可用");
+  expect(failureText("ACP 切换模型 (demo) 失败: ACP error -32602: Unknown model ID: demo")).toBe("服务未识别所选模型，请检查成员的模型设置。");
+  expect(failureText("API 401", "auth").includes("Codex")).toBe(false);
 });

@@ -62,7 +62,7 @@ func (s *Service) prepareCopy(ctx context.Context, req *runtime.Request, msg mod
 		if !ok || parent.CopyGrant != rm.CopyBase {
 			return ErrDenied
 		}
-		s.streamChunk(msg, runtime.Chunk{Stage: "正在准备独立 Git 副本…"})
+		s.streamChunk(msg, req.Steering, runtime.Chunk{Stage: "正在准备独立 Git 副本…"})
 		dir, err := drafts.Create(ctx, s.stateDir, rm.ID, parent.WorkDir, rm.CopyBase)
 		if err != nil {
 			return err

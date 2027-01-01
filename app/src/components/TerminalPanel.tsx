@@ -572,12 +572,12 @@ export function TerminalPanel(props: {
               {word(props.room()?.project_access ? "projectTerm" : "shareTerm")} ·{" "}
               {word(asking() ? "askTerm" : allowed() ? "enabled" : "humanOnly")}
             </Text>
-            {confirmAccess() ? (
+            {!props.room()?.danger_mode && confirmAccess() ? (
               <View role="button" onPress={() => confirmAccess.set(false)} class="px-2 py-1">
                 <Text class="text-xs text-muted-foreground">{word("cancel")}</Text>
               </View>
             ) : null}
-            {confirmAccess() && !allowed() ? (
+            {!props.room()?.danger_mode && confirmAccess() && !allowed() ? (
               <View
                 role="button"
                 accessibilityLabel={word("askTerm")}
@@ -587,7 +587,7 @@ export function TerminalPanel(props: {
                 <Text class="text-xs font-medium text-primary-foreground">{word("askTerm")}</Text>
               </View>
             ) : null}
-            {(props.room()?.project_access ? props.room()?.shared_tools : !props.room()?.delegated) &&
+            {!props.room()?.danger_mode && (props.room()?.project_access ? props.room()?.shared_tools : !props.room()?.delegated) &&
             props.room()?.team_mode !== "off" ? (
               <View
                 role="button"

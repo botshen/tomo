@@ -6,46 +6,171 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"tomo.dev/core/internal/model"
+	"tomo.dev/core/internal/runtime"
 )
 
-// Only a failed, read-only model step may be replayed without a human or
-// caller. Never reissue tools or jobs, or treat a refusal as a transient error.
-func (s *Service) recoverStepLocked(e *execution, reason string) bool {
-	r := e.run
-	r.Issue = diagnosis(reason)
-	milestone(r, "failed_step", r.Issue)
-	if !r.AnalysisOnly || r.ExternalAction || e.interacted || r.Recoveries > 0 || r.RetryOf != "" || e.ctx.Err() != nil || e.interrupt || e.stopping ||
-		len(r.Jobs)+len(r.Children) > 0 || r.AwaitingPeer != "" || r.Question != "" || r.Unanswered != "" || r.Phase != "" || e.claim != "" || e.transfer != nil {
+// Scope automatic retries to the provider connection, not a model name.
+// Different models on one endpoint should not all reconnect at once.
+type providerKey struct {
+	engine   model.EngineKind
+	endpoint string
+}
+
+func provider(m model.Member) providerKey {
+	if m.Engine == model.EngineDemo {
+		return providerKey{m.Engine, m.Alias}
+	}
+	return providerKey{m.Engine, m.EndpointID}
+}
+
+// A follow-up from the caller must not become an immediate extra attempt
+// against the same failed service. A new human turn has its own budget.
+func unavailableTarget(r *model.Run, old, target model.Member) bool {
+	if provider(old) != provider(target) {
 		return false
 	}
-	if !slices.Contains([]string{"transport", "timeout", "empty", "missing", "capacity"}, r.Issue) {
+	switch r.Issue {
+	case "capacity", "catalog", "auth", "permission", "missing", "transport", "timeout", "empty":
+		return true
+	case "model":
+		return old.Model == target.Model
+	case "provider":
+		return old.Engine == model.EngineACP || old.Engine == model.EngineAntigravity
+	default:
+		return false
+	}
+}
+
+func retryPolicy(engine model.EngineKind, f runtime.Failure, attempts int) time.Duration {
+	if f.AfterTools || attempts >= 2 || f.RetryAfter > 30*time.Second {
+		return 0
+	}
+	switch f.Issue {
+	case "transport", "timeout", "catalog", "empty":
+	default:
+		return 0
+	}
+	if engine == model.EngineAntigravity || engine == model.EngineACP {
+		// A session negotiation is relatively expensive. One fresh session
+		// at most, and never repeat a possibly accepted ACP prompt.
+		if attempts > 0 || !f.BeforeWork {
+			return 0
+		}
+		return max(6*time.Second, f.RetryAfter)
+	}
+	if attempts > 0 && !f.BeforeWork {
+		return 0
+	}
+	return max(time.Second<<attempts, f.RetryAfter)
+}
+
+func replayable(e *execution) bool {
+	r := e.run
+	return !r.ExternalAction && !e.interacted && r.RetryOf == "" && e.ctx.Err() == nil && !e.interrupt && !e.stopping &&
+		len(e.wave) == 0 && len(r.Jobs) == e.jobStart && r.ApprovalCount == 0 && r.AwaitingPeer == "" && r.Question == "" &&
+		r.Unanswered == "" && e.claim == "" && e.transfer == nil && e.report == nil
+}
+
+// Only the failing turn is retried. The caller owns its same message, frozen
+// request, deadline and cancellation. No slot is held during the delay.
+func (s *Service) retryDelay(key model.Message, err error) time.Duration {
+	f := runtime.Diagnose(err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.live[key.RunID]
+	if e == nil || e.run.MessageID != key.ID || !e.sealed || !replayable(e) {
+		return 0
+	}
+	r := e.run
+	root := s.runs[r.RootID]
+	m := s.messageLocked(key.RoomID, key.ID)
+	if m == nil || root.Used >= root.Budget || m.Content != "" || m.Progress != "" || len(e.calls) != 0 ||
+		!f.BeforeWork && (!r.AnalysisOnly || r.Phase != "" || len(r.Jobs)+len(r.Children) != 0) {
+		return 0
+	}
+	if r.Fallback != "" && (!f.BeforeWork || r.Recoveries > 0) {
+		return 0
+	}
+	wait := retryPolicy(e.member.Engine, f, r.Recoveries)
+	if wait == 0 {
+		return 0
+	}
+	if s.retrySlots == nil {
+		s.retrySlots = make(map[providerKey]time.Time)
+	}
+	now, p := time.Now(), provider(e.member)
+	wait = max(wait, s.retrySlots[p].Sub(now))
+	if wait > 30*time.Second {
+		return 0
+	}
+	for k, until := range s.retrySlots {
+		if !until.After(now) {
+			delete(s.retrySlots, k)
+		}
+	}
+	spacing := time.Second
+	if p.engine == model.EngineACP || p.engine == model.EngineAntigravity {
+		spacing = 6 * time.Second
+	}
+	s.retrySlots[p] = now.Add(wait + spacing)
+	root.Used++
+	r.Recoveries++
+	milestone(r, "failed_step", f.Issue)
+	if f.BeforeWork {
+		// The frozen prompt already contains these updates. Keep them queued
+		// until we start the next attempt without appending them a second time.
+		for _, note := range e.admitted {
+			s.markDeliveryLocked(r.ID, note, "queued")
+		}
+	}
+	e.stream.reset()
+	r.Status = model.RunQueued
+	e.backoff = true
+	m.Stage = fmt.Sprintf("稍后重连 · %s", f.Issue)
+	m.Thinking = ""
+	m.Status = model.StatusWaiting
+	s.emitMessageLocked(*m)
+	trackStatus(e)
+	milestone(r, "retry", f.Issue)
+	s.refreshLocked(e, "正在等待重连")
+	s.saveLocked()
+	return wait
+}
+
+// Only a previously invited, explicitly designated fallback may take over a
+// fresh read-only task. Do not silently switch models or bypass a refusal.
+func (s *Service) recoverStepLocked(e *execution, f runtime.Failure) bool {
+	r := e.run
+	r.Issue = f.Issue
+	milestone(r, "failed_step", r.Issue)
+	if r.Fallback == "" || !r.AnalysisOnly || !replayable(e) || r.Transfers != 0 || f.AfterTools ||
+		len(r.Jobs)+len(r.Children) > 0 || r.Phase != "" || r.Recoveries > 1 {
+		return false
+	}
+	if !slices.Contains([]string{"transport", "timeout", "catalog", "model", "empty", "missing", "capacity"}, r.Issue) {
 		return false
 	}
 	root := s.runs[r.RootID]
 	if root.Used >= root.Budget {
 		return false
 	}
-	if r.Fallback != "" {
-		m, err := s.transferMemberLocked(e, r.Fallback)
-		if err != nil || s.memberBusyLocked(r.RoomID, m.ID) {
-			return false
-		}
-		e.transfer = &transfer{to: m, message: "前一位成员暂时无法完成。只读接手，核对已有工作并补齐缺失的结果。"}
-	} else if r.Issue == "missing" || r.Issue == "capacity" {
+	m, err := s.transferMemberLocked(e, r.Fallback)
+	if err != nil || s.memberBusyLocked(r.RoomID, m.ID) {
 		return false
 	}
+	if unavailableTarget(r, e.member, m) {
+		return false
+	}
+	e.transfer = &transfer{to: m, message: "前一位成员未能完成。只读接手，核对已有工作并补齐缺失的结果。"}
 	root.Used++
 	r.Recoveries++
 	milestone(r, "retry", r.Issue)
 	r.Issue = ""
-	if e.transfer != nil {
-		s.switchMemberLocked(e)
-	} else {
-		s.continueLocked(e, "上次只读分析暂时中断。保留已有进度，只补未完成项。"+s.recoveryContextLocked(r))
-	}
+	s.switchMemberLocked(e)
 	return true
 }
 
@@ -155,6 +280,9 @@ func (s *Service) retryLocked(e *execution, raw json.RawMessage) (any, error) {
 	if !group && from.ParentID != caller.ID && !s.ownBatchLocked(caller, s.runs[from.ParentID]) {
 		return nil, ErrDenied
 	}
+	if from.RootID == caller.RootID && (from.RetryOf != "" || from.Transfers > 0 && from.Recoveries > 0 || from.ExternalAction || len(from.Jobs) != 0) {
+		return nil, fmt.Errorf("%w: report the unresolved item, do not repeat prior work", ErrDenied)
+	}
 	if from.ReplacedBy != "" {
 		return nil, fmt.Errorf("%w: already retried as %s", ErrFinished, from.ReplacedBy)
 	}
@@ -191,14 +319,21 @@ func (s *Service) retryLocked(e *execution, raw json.RawMessage) (any, error) {
 	if !group {
 		original = s.runs[from.ParentID]
 	}
-	if original != nil && original.ID != caller.ID {
+	if original != nil {
 		var kept []string
 		for _, id := range original.Children {
 			if done := s.runs[id]; done != nil && done.Status == model.RunDone {
 				kept = append(kept, id)
 			}
 		}
-		plan.Continue += "\n原目标：" + truncateRunes(original.Goal, 900) + "\n沿用的成功结果：" + truncateRunes(s.resultsLocked(kept), 2400)
+		if original.ID != caller.ID {
+			plan.Continue += "\n原目标：" + truncateRunes(original.Goal, 900)
+		}
+		// A cold or stateless caller has no prior join prompt. Include the
+		// successful siblings explicitly, without invoking their models.
+		if len(kept) > 0 {
+			plan.Continue += "\n沿用的成功结果：" + truncateRunes(s.resultsLocked(kept), 2400)
+		}
 	}
 	for _, old := range targets {
 		prev := s.rooms[old.RoomID]
@@ -259,7 +394,7 @@ func (s *Service) failedHintLocked(ids []string) string {
 	var hints []string
 	for _, id := range ids {
 		r := s.runs[id]
-		if !failed(r) || r.ReplacedBy != "" || s.retryBarrierLocked(s.rooms[r.CallerRoomID], r) != "" {
+		if !failed(r) || r.ReplacedBy != "" || r.RetryOf != "" || r.Transfers > 0 && r.Recoveries > 0 || r.ExternalAction || len(r.Jobs)+len(r.Children) > 0 || s.retryBarrierLocked(s.rooms[r.CallerRoomID], r) != "" {
 			continue
 		}
 		hints = append(hints, fmt.Sprintf("%s (%s)", r.ID, cmp.Or(r.Issue, "unknown")))
@@ -267,5 +402,5 @@ func (s *Service) failedHintLocked(ids []string) string {
 	if len(hints) == 0 {
 		return ""
 	}
-	return "\n未完成项：" + strings.Join(hints, ", ") + "。仅在确有帮助时用 tomo_retry 恢复可安全补查的只读分工。不要绕过拒绝、重跑命令或重做成功项，明确说明未验证的部分。"
+	return "\n未完成项：" + strings.Join(hints, ", ") + "。可用 tomo_retry(run_id, member) 将安全的只读缺口交给已获授权的可用成员一次。不要重试已失效的模型或受限服务，不得绕过拒绝、重跑命令或重做成功项。"
 }

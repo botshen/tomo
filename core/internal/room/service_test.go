@@ -247,6 +247,9 @@ func TestSlowViewReconnectsWithLatestSnapshot(t *testing.T) {
 
 func TestCodexScopeIsRoomAndDirectorySpecific(t *testing.T) {
 	s := NewService(t.TempDir(), nil)
+	if err := s.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	rm := s.CreateRoom("team", []model.Member{{Alias: "C", Engine: model.EngineCodex}}, dir)
 	if _, err := s.SetCodexSandbox(t.Context(), rm.ID, "workspace-write", t.TempDir()); !errors.Is(err, ErrInvalid) {

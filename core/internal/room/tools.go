@@ -28,7 +28,7 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 	var token [24]byte
 	_, _ = rand.Read(token[:])
 	e.grant = hex.EncodeToString(token[:])
-	runID, stepID := r.ID, r.MessageID
+	runID, stepID, attempt := r.ID, r.MessageID, e.steering
 	team := &runtime.Team{
 		RunID: r.ID, ParentID: r.ParentID, CallerRoomID: r.CallerRoomID, RootID: r.RootID, Grant: e.grant, Remaining: root.Budget - root.Used,
 		CanDraft:    rm.CopyGrant != "" && !rm.Delegated && !r.AnalysisOnly && r.ParentID == "",
@@ -39,7 +39,7 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 		BindSession: func(grant string) bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if len(grant) != 48 || s.live[runID] != e || e.run.MessageID != stepID || e.sealed || e.cancel == nil || e.member.Engine != model.EngineAntigravity {
+			if len(grant) != 48 || e.steering != attempt || s.live[runID] != e || e.run.MessageID != stepID || e.sealed || e.cancel == nil || e.member.Engine != model.EngineAntigravity {
 				return false
 			}
 			e.grant = grant
@@ -48,11 +48,23 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 		Call: func(name string, raw json.RawMessage) (string, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if e.steering != attempt {
+				return "", ErrFinished
+			}
 			return s.invokeLocked(runID, stepID, name, raw)
 		},
 	}
-	for _, m := range s.scopedTeamLocked(rm, e) {
-		team.Members = append(team.Members, fmt.Sprintf("%s (%s, %s)", m.Alias, m.ID, m.Engine))
+	members := s.scopedTeamLocked(rm, e)
+	counts := map[string]int{}
+	for _, m := range members {
+		counts[strings.ToLower(m.Alias)]++
+	}
+	for _, m := range members {
+		label := m.Alias
+		if counts[strings.ToLower(m.Alias)] > 1 {
+			label += " (" + m.ID + ")"
+		}
+		team.Members = append(team.Members, label)
 	}
 	team.Phase = r.Phase
 	if e.check != nil {
@@ -65,21 +77,6 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 		}
 	}
 	slices.Sort(team.Peers)
-	if team.CanDelegate {
-		for _, c := range s.sessionsLocked(e) {
-			if c.Busy {
-				continue
-			}
-			names := []string{}
-			for _, m := range c.Members {
-				names = append(names, m.Alias)
-			}
-			team.Existing = append(team.Existing, fmt.Sprintf("%q (%s; %s)", c.Title, c.ID, strings.Join(names, ", ")))
-			if len(team.Existing) >= 12 {
-				break
-			}
-		}
-	}
 	return team
 }
 

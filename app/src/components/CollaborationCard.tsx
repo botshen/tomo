@@ -131,8 +131,9 @@ export function cardTitle(msg: Message) {
 
 export function cardPreview(msg: Message) {
   if (!msg.run_id && (!msg.content || msg.content.startsWith("子区已就绪"))) return word("newBranch");
-  if (restored(msg)) return "";
-  const text = plainPreview(msg.subthread_status === "error" ? failureText(msg.content) : msg.content);
+  if (restored(msg) || msg.task_no_answer || msg.subthread_status === "cancelled" && msg.content === "已停止") return "";
+  if (msg.subthread_status === "working" && msg.task_activity === "retry") return "";
+  const text = plainPreview(msg.subthread_status === "error" ? failureText(msg.content, msg.task_issue) : msg.content);
   if (text === cardTitle(msg) || text === "任务：" + cardTitle(msg)) return "";
   return text;
 }
@@ -154,6 +155,8 @@ export function CollaborationCard(props: {
   const caller = () => props.message().caller_alias;
   const done = computed(() => tasks().filter(finished).length);
   const issues = computed(() => tasks().filter(problem).length);
+  const returned = computed(() => tasks().filter((m) =>
+    (m.subthread_status === "done" && !m.task_no_answer) || m.replacement_status === "done").length);
   const clock = activityClock(() => tasks().some((task) => !!task.task_activity_at && !finished(task)));
   const settled = computed(() => tasks().every((m) =>
     m.subthread_status === "done" && (!m.task_verdict || m.task_verdict === "pass" || m.task_forwarded)));
@@ -192,7 +195,9 @@ export function CollaborationCard(props: {
                 </View>
               ) : null}
               <Text class="text-xs font-medium text-foreground">
-                {word("progress")} {done()}/{tasks().length}
+                {issues() || done() > returned()
+                  ? word("returnedCount") + " " + returned() + "/" + tasks().length
+                  : word("progress") + " " + done() + "/" + tasks().length}
               </Text>
               {issues() ? (
                 <Text class="text-xs font-medium text-destructive">
@@ -244,16 +249,19 @@ export function CollaborationCard(props: {
                 const m = item();
                 if (quiet()) return quietLabel(quiet());
                 if (m.prior_alias) return m.prior_alias + " → " + m.author_name;
-                if (m.task_recoveries && m.task_phase !== "review" && !m.task_retry_of) return eventLabel("retry") + " × " + m.task_recoveries;
+                if (m.task_recoveries && problem(m)) return eventLabel("retry") + " × " + m.task_recoveries;
                 return "";
               };
               const status = () => {
                 const m = item();
                 if (branch()) return word("openChat");
                 if (restored(m)) return eventLabel(m.replacement_status === "done" ? "recovered" : "recovering");
+                if (m.task_no_answer) return word("noOpinion");
                 if (m.task_retry_of && m.subthread_status === "done") return eventLabel("retryDone");
+                if (m.task_recoveries && !m.task_phase && m.subthread_status === "done") return eventLabel("reconnected");
                 if (needsAnswer()) return word("reply");
                 if (m.subthread_status === "working") {
+                  if (m.task_activity === "retry") return eventLabel("reconnecting");
                   if (m.task_activity === "queued" || m.task_activity === "stopping") return eventLabel(m.task_activity);
                   if (m.task_phase === "review") return eventLabel("inReview");
                   if (m.task_phase === "revision") return eventLabel("inRevision");
@@ -264,8 +272,8 @@ export function CollaborationCard(props: {
                 return verdictLabel(m.task_verdict, m.subthread_status, m.task_round, m.task_forwarded, cause);
               };
               const warm = () => needsAnswer() || !!quiet() || (item().task_verdict === "revise" && !item().task_forwarded);
-              const ordinary = () => !branch() && item().subthread_status === "done" && !item().task_verdict && !item().task_retry_of && !item().task_forwarded && !restored(item());
-              const success = () => item().task_verdict === "pass" || item().replacement_status === "done" || (!!item().task_retry_of && item().subthread_status === "done");
+              const ordinary = () => !branch() && !item().task_no_answer && item().subthread_status === "done" && !item().task_verdict && !item().task_retry_of && !item().task_recoveries && !item().task_forwarded && !restored(item());
+              const success = () => item().task_verdict === "pass" || item().replacement_status === "done" || ((!!item().task_retry_of || !!item().task_recoveries) && item().subthread_status === "done");
               return (
                 <View
                   role="button"

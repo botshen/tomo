@@ -19,6 +19,9 @@ const terms = {
   handoff_pending: ["交接中", "Transferring"],
   resume: ["继续上次任务", "Resumed"],
   retry: ["恢复任务", "Retry"],
+  reconnecting: ["等待重连", "Reconnecting"],
+  reconnected: ["已恢复", "Recovered"],
+  peer_reply: ["收到同伴答复", "Peer replied"],
   failed_step: ["执行中断", "Step failed"],
   sent: ["传话给", "Sent to"],
   received: ["收到消息", "Heard from"],
@@ -43,8 +46,11 @@ const terms = {
   outcome: ["任务结果", "Result"],
   failure: ["停止原因", "Stopped because"],
   auth: ["需要重新登录", "Sign-in required"],
-  permission: ["工具权限受限", "Tool access denied"],
+  permission: ["权限受限", "Permission denied"],
   missing: ["找不到本地引擎", "Engine unavailable"],
+  catalog: ["模型列表暂不可用", "Model list unavailable"],
+  model: ["所选模型不可用", "Selected model unavailable"],
+  provider: ["模型服务异常", "Provider error"],
   capacity: ["模型额度或速率受限", "Usage or rate limit"],
   timeout: ["等待输出超时", "Activity timed out"],
   limit: ["执行时间或上下文到达上限", "Time or context limit"],
@@ -71,6 +77,9 @@ export function eventLabel(kind: string) {
 }
 
 export function stageLabel(stage: string) {
+  const retry = stage.match(/^稍后重连 · (catalog|transport|timeout|empty)$/);
+  if (retry) return eventLabel(retry[1]) + " · " + eventLabel("reconnecting");
+  if (stage === "正在重新连接…") return locale() === "zh" ? stage : "Reconnecting…";
   const tool = stage.match(/\btomo_(handoff|retry|checkpoint|verify|ask_user|delegate|send|tasks)\b/)?.[1];
   switch (tool) {
     case "handoff": return eventLabel("handoff_pending");
@@ -94,6 +103,9 @@ export function issueLabel(issue?: string) {
     case "auth": return zh ? "需登录" : "Sign in";
     case "timeout": return zh ? "等待超时" : "Timed out";
     case "transport": return zh ? "连接中断" : "Disconnected";
+    case "catalog": return zh ? "列表不可用" : "No model list";
+    case "model": return zh ? "模型不可用" : "Model unavailable";
+    case "provider": return zh ? "服务异常" : "Service error";
     case "capacity": return zh ? "用量受限" : "Rate or quota";
     case "missing": return zh ? "缺少引擎" : "Missing engine";
     case "empty": return zh ? "无有效回复" : "No reply";

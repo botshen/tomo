@@ -18,6 +18,8 @@ async function client({ separateLocale = false, refreshDelay = 0 } = {}) {
   const app = await open("./Dev.tsx", {
     width: 1180, height: 780, platform: "macos",
     network: {
+      "GET */api/danger-mode": { body: { enabled: true } },
+      "PATCH */api/danger-mode": req => ({ body: JSON.parse(req.body!) }),
       "GET */api/health": { body: { ok: true, profile: "dev" } },
       "GET */api/config": { body: { config: {locale: "zh", openai_endpoints: [provider]}, clis: [], locale_update: separateLocale } },
       "PUT */api/config/locale": {body: {locale: "en"}, delay: 900},
@@ -161,3 +163,14 @@ test("settings center keeps the saved provider when earlier runtime discovery fi
   await app.press("label:Orbit");
   expect(app.enabled("id:save-profile")).toBe(true);
 }, 15000);
+
+test("danger mode can be toggled globally without a project", async () => {
+  const app = await client();
+  await app.press("全局设置");
+  await app.waitFor("关闭危险模式");
+  await app.press("关闭危险模式");
+  await app.waitFor("开启危险模式");
+  await app.press("开启危险模式");
+  await app.waitFor("关闭危险模式");
+  expect(app.requests().filter(r => r.method === "PATCH").map(r => JSON.parse(r.body!).enabled)).toEqual([false, true]);
+});

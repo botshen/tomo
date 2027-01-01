@@ -2,6 +2,7 @@ package room
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"tomo.dev/core/internal/model"
+	"tomo.dev/core/internal/runtime"
 )
 
 const maxEvents = 64
@@ -65,30 +67,7 @@ func trackStatus(e *execution) {
 }
 
 func diagnosis(reason string) string {
-	text := strings.ToLower(reason)
-	includes := func(patterns ...string) bool {
-		return slices.ContainsFunc(patterns, func(p string) bool { return strings.Contains(text, p) })
-	}
-	switch {
-	case includes("权限", "未授权", "拒绝", "permission", "denied", "forbidden", "not allowed", "403", "read-only", "sandbox"):
-		return "permission"
-	case includes("未登录", "登录已", "401", "authenticat", "unauthorized", "invalid api key"):
-		return "auth"
-	case includes("额度", "quota", "rate limit", "429", "usage limit"):
-		return "capacity"
-	case includes("30 分钟上限", "context length", "context window", "上下文长度"):
-		return "limit"
-	case includes("没有新输出", "超时", "deadline exceeded", "timeout", "timed out"):
-		return "timeout"
-	case includes("connection reset", "broken pipe", "unexpected eof", "temporarily unavailable", "connection refused", "service unavailable", "连接断开", "断开连接", "502", "503", "504"):
-		return "transport"
-	case includes("未找到本地", "executable file not found", "not installed"):
-		return "missing"
-	case includes("没有返回可用", "empty response"):
-		return "empty"
-	default:
-		return "unknown"
-	}
+	return runtime.Diagnose(errors.New(reason)).Issue
 }
 
 func saveProgress(e *execution, raw json.RawMessage) (any, error) {

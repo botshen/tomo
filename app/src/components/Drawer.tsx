@@ -4,7 +4,7 @@ import { ConversationPicker } from "./ConversationPicker";
 import { setConversationLink, pickDirectory } from "../api";
 import { roomPreview, word } from "../collabText";
 import { isBusy, roomLabel } from "../collaboration";
-import { tr } from "../i18n";
+import { local, tr } from "../i18n";
 import type { BotMood } from "../botAppearance";
 import { ProjectAccess } from "./ProjectAccess";
 import { CodexAccess } from "./CodexAccess";
@@ -170,7 +170,9 @@ export function Drawer(props: DrawerProps) {
           </View>
         </View>
 
-        {props.room()?.work_dir && !props.room()?.copy_base ? (
+        {props.room()?.danger_mode ? (
+          <Text class="text-xs text-destructive">{local("危险模式已开启 · 在全局设置中管理", "Danger mode is on · Manage in global settings")}</Text>
+        ) : props.room()?.work_dir && !props.room()?.copy_base ? (
           <ProjectAccess room={props.room} rooms={props.rooms} onUpdate={props.onUpdate} />
         ) : null}
 
@@ -270,7 +272,7 @@ export function Drawer(props: DrawerProps) {
           {teamError() ? <Text class="text-xs text-destructive">{teamError()}</Text> : null}
         </View>
 
-        {!rm.delegated && members().some(m => m.engine === "codex") ? <CodexAccess room={props.room} onUpdate={props.onUpdate} /> : null}
+        {!props.room()?.danger_mode && !rm.delegated && members().some(m => m.engine === "codex") ? <CodexAccess room={props.room} onUpdate={props.onUpdate} /> : null}
         {!rm.delegated && mode() !== "off" ? <CopyAccess room={props.room} onUpdate={props.onUpdate} /> : null}
         {/* Creation and collaboration links do not change a conversation's position. */}
         {props.relatedRooms().length > 0 ? (

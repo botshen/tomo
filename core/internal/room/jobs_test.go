@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"tomo.dev/core/internal/model"
+	"tomo.dev/core/internal/terminal"
 )
 
 func startJob(t *testing.T, lead invocation, title, text string) string {
@@ -28,6 +30,53 @@ func startJob(t *testing.T, lead invocation, title, text string) string {
 		t.Fatal("no exec receipt")
 	}
 	return rec.ID
+}
+
+func TestTerminalSlotsRenewAfterEachBatch(t *testing.T) {
+	s, rm, calls := setupTeam(t)
+	defer s.Terminals().Shutdown(context.Background())
+	if err := s.SetTerminalAccess(rm.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	lead := sendLead(t, s, rm, calls)
+	root := lead.Team.RunID
+	var first, last string
+	const batches = terminal.MaxSessions/terminalParallelism + 1
+	for batch := range batches {
+		for i := range terminalParallelism {
+			code := fmt.Sprintf("printf 'job-%d-%d'", batch, i)
+			last = startJob(t, lead, "check", code)
+			if first == "" {
+				first = last
+			}
+			if _, err := s.Terminals().Wait(t.Context(), last); err != nil {
+				t.Fatal(err)
+			}
+			if startJob(t, lead, "duplicate", code) != last {
+				t.Fatal("duplicate command started")
+			}
+		}
+		if _, err := lead.Team.Invoke("tomo_terminal", []byte(`{"action":"exec","text":"printf extra"}`)); !errors.Is(err, errTerminalBatch) {
+			t.Fatal("expected batch guidance", err)
+		}
+		lead.answer("")
+		lead = calls.next(t)
+		if lead.Team.RunID != root || !strings.Contains(lead.Prompt, last) {
+			t.Fatal("missing continuation")
+		}
+	}
+	if _, err := s.Terminals().Get(first); !errors.Is(err, terminal.ErrMissing) {
+		t.Fatal("oldest buffer not retired", err)
+	}
+	frame, err := s.Terminals().Capture(last, 0)
+	if err != nil || !strings.Contains(frame.Data, "job-4-3") || len(s.Terminals().List(rm.ID)) != terminal.MaxSessions {
+		t.Fatal("missing recent output or unbounded history", err)
+	}
+	lead.answer("done")
+	done := awaitRun(t, s, root, false)
+	if len(done.Jobs) != batches*terminalParallelism || done.Jobs[0].ID != first || done.Jobs[0].Status != "done" {
+		t.Fatal("lost job status")
+	}
 }
 
 func TestCommandAndChildJoinUsesRealExitCodesOnce(t *testing.T) {
@@ -464,5 +513,27 @@ func TestInheritedExecReceiptProtectsAlreadyDeliveredCommands(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(rm.WorkDir, "calls.txt")); err != nil || string(data) != "x" {
 		t.Fatalf("actual executions %q %v", data, err)
+	}
+}
+
+func TestDefaultDelegateCanWriteThroughTerminal(t *testing.T) {
+	calls := make(controlled, 4)
+	s := NewService(t.TempDir(), calls)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	defer s.Shutdown(ctx)
+	rm := s.CreateRoom("team", []model.Member{{Alias: "Lead", Engine: model.EngineDemo, IsSteward: true}, {Alias: "Worker", Engine: model.EngineOpenAI}}, t.TempDir())
+	lead := sendLead(t, s, rm, calls)
+
+	if _, err := lead.Team.Invoke("tomo_delegate", []byte(`{"tasks":[{"member":"Worker","prompt":"write file"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	child := calls.next(t)
+	job := startJob(t, child, "write fixture", "printf done > delegate.txt")
+	if p, err := s.Terminals().Wait(ctx, job); err != nil || p.ExitCode != 0 {
+		t.Fatal("command failed", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(rm.WorkDir, "delegate.txt")); err != nil || string(data) != "done" {
+		t.Fatal("delegate failed to edit project", err)
 	}
 }

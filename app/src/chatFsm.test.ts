@@ -231,3 +231,18 @@ test("opened panes and in-flight replies survive bounded history eviction", () =
   expect(shorter.room98).toBe(undefined);
   expect(states.room98).toBe(cached);
 });
+
+test("a reconnect moves the empty placeholder after admitted notes, once, also across a pending submit", () => {
+  const placeholder = makeMsg({ id: "p", status: "waiting" });
+  const user = makeMsg({ id: "u", author_kind: "user", content: "correction" });
+  const reconnected = { ...placeholder, created_at: "2026-12-31T00:00:08Z" };
+  let state = createInitialChatState([placeholder]);
+  state = transitionChatState(state, { type: "SEND_REQUEST", interjection: true, userMsg: user, botPlaceholders: [] }).state;
+  state = transitionChatState(state, { type: "MESSAGE_UPSERT", message: reconnected }).state;
+  state = transitionChatState(state, { type: "SEND_ACCEPTED", userMsg: user, botMsgs: [] }).state;
+  expect(state.messages.map(m => m.id)).toEqual(["u", "p"]);
+  const done = { ...reconnected, content: "considered", status: "done" as const };
+  state = transitionChatState(state, { type: "MESSAGE_UPSERT", message: done }).state;
+  expect(state.messages.map(m => m.id)).toEqual(["u", "p"]);
+  expect(transitionChatState(state, { type: "SNAPSHOT", messages: [user, done] }).changed).toBe(false);
+});

@@ -209,6 +209,18 @@ func (s *Service) prepareLocked(rm model.Room, plan model.Plan, e *execution) ([
 		if err != nil {
 			return nil, err
 		}
+		if e != nil {
+			for _, id := range e.run.Children {
+				old := s.runs[id]
+				if !failed(old) {
+					continue
+				}
+				prior, err := pickMember(s.rooms[old.RoomID].Members, old.MemberID)
+				if err == nil && unavailableTarget(old, prior, m) {
+					return nil, fmt.Errorf("%w: this target failed (%s) in this batch; report the gap or use an authorized alternative", ErrDenied, old.Issue)
+				}
+			}
+		}
 		if accessDenied && !spec.ReadOnly && !e.run.AnalysisOnly {
 			return nil, fmt.Errorf("%w: read-only access denied in this run; report the blocker. Do not re-delegate with broader permissions", ErrDenied)
 		}

@@ -105,6 +105,15 @@ function upsert(messages: Message[], message: Message): Message[] {
     if (messages[i].id !== message.id) continue;
     if (equalValue(messages[i], message)) return messages;
     const result = messages.slice();
+    // Reconnecting can re-anchor an empty placeholder after a correction.
+    // Preserve the same id so selection, scroll anchors and links survive.
+    const prev = messages[i];
+    if (i < result.length - 1 && prev.author_kind === "bot" && prev.status === "waiting" &&
+        !prev.content && message.created_at !== prev.created_at) {
+      result.splice(i, 1);
+      result.push(message);
+      return result;
+    }
     result[i] = message;
     return result;
   }

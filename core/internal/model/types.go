@@ -118,9 +118,10 @@ type Room struct {
 	ContextCutoff  string       `json:"context_cutoff,omitempty"`
 	Delegated      bool         `json:"delegated,omitempty"`
 	ProjectAccess  bool         `json:"project_access,omitempty"` // local user approved this directory
-	SharedTools    bool         `json:"shared_tools,omitempty"`   // effective policy, derived by the service
-	CopyGrant      string       `json:"copy_grant,omitempty"`     // session-only permission on the caller
-	CopyBase       string       `json:"copy_base,omitempty"`      // immutable revision of an isolated coding room
+	DangerMode     bool         `json:"danger_mode,omitempty"`
+	SharedTools    bool         `json:"shared_tools,omitempty"` // effective policy, derived by the service
+	CopyGrant      string       `json:"copy_grant,omitempty"`   // session-only permission on the caller
+	CopyBase       string       `json:"copy_base,omitempty"`    // immutable revision of an isolated coding room
 	CopyReady      bool         `json:"copy_ready,omitempty"`
 	TeamMode       string       `json:"team_mode,omitempty"`
 	LastPreview    string       `json:"last_preview,omitempty"`
@@ -177,6 +178,7 @@ type Message struct {
 	Status           MessageStatus     `json:"status"`
 	Error            string            `json:"error,omitempty"`
 	ElapsedMS        int64             `json:"elapsed_ms,omitempty"`
+	Usage            *ModelUsage       `json:"usage,omitempty"`
 	CompletionTokens int               `json:"completion_tokens,omitempty"`
 	TPS              float64           `json:"tps,omitempty"`
 	RunID            string            `json:"run_id,omitempty"`
@@ -200,6 +202,7 @@ type Message struct {
 	TaskForwarded    bool              `json:"task_forwarded,omitempty"`
 	TaskVerdict      string            `json:"task_verdict,omitempty"`
 	TaskIssue        string            `json:"task_issue,omitempty"`
+	TaskNoAnswer     bool              `json:"task_no_answer,omitempty"`
 	TaskResolution   string            `json:"task_resolution,omitempty"`
 	PriorAlias       string            `json:"prior_alias,omitempty"`
 	TaskRetryOf      string            `json:"task_retry_of,omitempty"`

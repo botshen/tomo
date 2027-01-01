@@ -58,6 +58,9 @@ func setupTeam(t *testing.T) (*Service, model.Room, controlled) {
 	t.Helper()
 	calls := make(controlled, 50)
 	s := NewService(t.TempDir(), calls)
+	if err := s.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	rm := s.CreateRoom("Team", []model.Member{
 		{Alias: "Lead", Engine: model.EngineDemo, IsSteward: true},
 		{Alias: "A", Engine: model.EngineDemo},
@@ -879,7 +882,8 @@ func TestReuseMatchesCallerIDAndLimitsAuthority(t *testing.T) {
 		_, err := lead.Team.Invoke("tomo_delegate", data)
 		return err
 	}
-	if slices.ContainsFunc(lead.Team.Existing, func(x string) bool { return strings.Contains(x, private.ID) }) {
+	sessions, err := lead.Team.Invoke("tomo_tasks", []byte(`{"action":"sessions"}`))
+	if err != nil || !strings.Contains(sessions, child.Room.ID) || strings.Contains(sessions, private.ID) {
 		t.Fatal("private thread leaked")
 	}
 	if err := reuse(private.ID); !errors.Is(err, ErrDenied) {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 type acpClient struct {
 	observerDir string
 	startMu     sync.Mutex
+	inUse       int // shared runner turns, including initialization, guarded by MultiRunner.initMu
 	restricted  bool
 	registered  bool
 	binary      string
@@ -57,19 +59,22 @@ type acpRPCResult struct {
 }
 
 type acpSessionState struct {
-	mcpName       string
-	withTerminal  bool
-	grant         string
-	sessionID     string
-	cwd           string
-	appliedModel  string
-	modelConfigID string
-	appliedEffort string
-	appliedMode   string
-	lastMsgID     string
+	snapshot              promptSnapshot
+	lastUsed              int
+	mcpName               string
+	withTerminal          bool
+	grant                 string
+	sessionID             string
+	cwd                   string
+	model, legacy, effort acpSelector
+	appliedMode           string
+	supportsAuto          bool
+	lastMsgID             string
 }
 
 type acpTurnState struct {
+	meter        usageMeter
+	toolIDs      map[string]bool
 	team         *Team
 	denial       string
 	mu           sync.Mutex
@@ -112,13 +117,13 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 	}
 
 	if err := c.ensureStarted(ctx); err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 
 	dir := strings.TrimSpace(req.Room.WorkDir)
 	dir, err := filepath.Abs(dir)
 	if err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 	sessionKey := req.Room.ID + ":" + req.Member.ID
 
@@ -150,89 +155,85 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 		if err != nil {
 			if isACPAuthErr(err) {
 				if c.registered {
-					return Result{}, errors.New("请先在本地登录这个 ACP 智能体后重试")
+					return Result{}, SetupError(errors.New("请先在本地登录这个 ACP 智能体后重试"))
 				}
-				return Result{}, errors.New("Antigravity 尚未登录，请在终端运行 `agy login` 后重试")
+				return Result{}, SetupError(errors.New("Antigravity 尚未登录，请在终端运行 `agy login` 后重试"))
 			}
-			return Result{}, fmt.Errorf("ACP 创建会话失败: %w", err)
+			return Result{}, SetupError(fmt.Errorf("ACP 创建会话失败: %w", err))
 		}
-		var resp struct {
-			SessionID string `json:"sessionId"`
-			Modes     *struct {
-				CurrentModeID string `json:"currentModeId"`
-			} `json:"modes"`
-			ConfigOptions []struct {
-				ID           string `json:"id"`
-				Category     string `json:"category"`
-				CurrentValue any    `json:"currentValue"`
-			} `json:"configOptions"`
-		}
+		var resp acpSessionInfo
 		if err := json.Unmarshal(raw, &resp); err != nil || resp.SessionID == "" {
-			return Result{}, errors.New("ACP 未返回有效的 sessionId")
+			return Result{}, SetupError(errors.New("ACP 未返回有效的 sessionId"))
 		}
 		sess = &acpSessionState{
 			sessionID: resp.SessionID, grant: grant, mcpName: mcpName, withTerminal: withTerminal,
 			cwd: dir,
 		}
-		if resp.Modes != nil {
-			sess.appliedMode = strings.TrimSpace(resp.Modes.CurrentModeID)
-		}
-		for _, opt := range resp.ConfigOptions {
-			current, _ := opt.CurrentValue.(string)
-			if opt.ID == "model" || opt.Category == "model" {
-				sess.modelConfigID = opt.ID
-				sess.appliedModel = strings.TrimSpace(current)
-			}
-			if opt.ID == "thought_level" || opt.Category == "thought_level" {
-				sess.appliedEffort = normalizeACPEffort(current)
-			}
-		}
+		sess.readOptions(resp)
+	}
+
+	// Don't cache an incomplete session or tear down other rooms on this
+	// process. The next bounded attempt must negotiate a new session.
+	forget := func() {
 		c.sessionsMu.Lock()
-		c.sessions[sessionKey] = sess
+		if c.sessions[sessionKey] == sess {
+			delete(c.sessions, sessionKey)
+		}
 		c.sessionsMu.Unlock()
+	}
+	selector, target, err := sess.modelTarget(req.Member.Model, req.Member.Effort, c.registered)
+	if err != nil {
+		forget()
+		return Result{}, SetupError(err)
 	}
 
 	// Apply mode, model, and thinking level via official ACP config RPCs.
-	if !c.restricted && !c.registered && sess.appliedMode != "auto" {
+	if !c.restricted && !c.registered && sess.supportsAuto && sess.appliedMode != "auto" {
 		if _, err := c.call(ctx, "session/set_mode", map[string]any{
 			"sessionId": sess.sessionID,
 			"modeId":    "auto",
 		}); err == nil {
 			sess.appliedMode = "auto"
+		} else if Diagnose(err).Issue != "unknown" {
+			forget()
+			return Result{}, SetupError(err)
 		}
 	}
 
-	wantModel := strings.TrimSpace(req.Member.Model)
-	if c.registered && wantModel == "default" {
-		wantModel = ""
-	}
-	if wantModel != "" && sess.appliedModel != wantModel {
+	if selector != nil && selector.current != target {
 		var switchErr error
-		if c.registered && sess.modelConfigID == "" {
-			// Older agents advertise session/set_model instead of a config option.
-			_, switchErr = c.call(ctx, "session/set_model", map[string]any{"sessionId": sess.sessionID, "modelId": wantModel})
+		if selector.id == "" {
+			_, switchErr = c.call(ctx, "session/set_model", map[string]any{"sessionId": sess.sessionID, "modelId": target})
 		} else {
-			id := sess.modelConfigID
-			if id == "" {
-				id = "model"
-			}
-			_, switchErr = c.call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.sessionID, "configId": id, "value": wantModel})
+			_, switchErr = c.call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.sessionID, "configId": selector.id, "value": target})
 		}
 		if switchErr != nil {
-			return Result{}, fmt.Errorf("ACP 切换模型 (%s) 失败: %w", wantModel, switchErr)
+			forget()
+			return Result{}, SetupError(fmt.Errorf("ACP 切换模型失败: %w", switchErr))
 		}
-		sess.appliedModel = wantModel
+		// The two RPCs address one live selection. Switching via either
+		// invalidates the cached value of the other and any old effort.
+		sess.model.current, sess.legacy.current, sess.effort.current = "", "", ""
+		selector.current = target
+		sess.snapshot = promptSnapshot{}
 	}
 	wantEffort := normalizeACPEffort(req.Member.Effort)
-	if !c.registered && wantEffort != "" && sess.appliedEffort != wantEffort {
-		// Some ACP models do not expose every effort level; ignore unsupported-value errors gracefully.
+	level := &sess.effort
+	if !c.registered && selector != &sess.legacy && level.id != "" && wantEffort != "" && normalizeACPEffort(level.current) != wantEffort &&
+		(level.values == nil || slices.Contains(level.values, wantEffort)) {
 		if _, err := c.call(ctx, "session/set_config_option", map[string]any{
-			"sessionId": sess.sessionID,
-			"configId":  "thought_level",
-			"value":     wantEffort,
+			"sessionId": sess.sessionID, "configId": level.id, "value": wantEffort,
 		}); err == nil {
-			sess.appliedEffort = wantEffort
+			level.current = wantEffort
+		} else if issue := Diagnose(err).Issue; issue != "unknown" {
+			forget()
+			return Result{}, SetupError(err)
 		}
+	}
+	if isNewSession {
+		c.sessionsMu.Lock()
+		c.sessions[sessionKey] = sess
+		c.sessionsMu.Unlock()
 	}
 
 	if req.Team != nil {
@@ -250,7 +251,8 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 		c.turnsMu.Unlock()
 	}()
 
-	promptText := buildACPPrompt(req, isNewSession, sess.lastMsgID)
+	parts := splitPrompt(req, sess.lastMsgID)
+	promptText := parts.delta(sess.snapshot).render(req)
 	emit(Chunk{Stage: "思考中…"})
 
 	promptDone := make(chan error, 1)
@@ -262,8 +264,14 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 		if err == nil {
 			var end struct {
 				StopReason string `json:"stopReason"`
+				Usage      *acpUsage
 			}
-			if json.Unmarshal(raw, &end) == nil && end.StopReason != "" && end.StopReason != "end_turn" {
+			if json.Unmarshal(raw, &end) == nil && end.Usage != nil {
+				turn.mu.Lock()
+				turn.meter.counts = end.Usage.tokens()
+				turn.mu.Unlock()
+			}
+			if end.StopReason != "" && end.StopReason != "end_turn" {
 				if end.StopReason == "cancelled" {
 					err = context.Canceled
 				} else {
@@ -283,6 +291,12 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 	}
 
 	turn.mu.Lock()
+	meter := turn.meter
+	meter.bytes = len(promptText)
+	used := turn.reportedUsed
+	if len(turn.toolIDs) > 0 {
+		meter.tools = counter(len(turn.toolIDs))
+	}
 	tokens := max(turn.estTokens, 0)
 	genStart := turn.firstTokenAt
 	if ctx.Err() == nil && (turnErr == nil || errors.Is(turnErr, context.Canceled)) && genStart.IsZero() && turn.denial != "" {
@@ -290,13 +304,18 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 	}
 	turn.mu.Unlock()
 	if turnErr == nil {
+		sess.snapshot = parts.snapshot()
 		sess.lastMsgID = deliveredCursor(req, sess.lastMsgID)
-	} else {
-		c.sessionsMu.Lock()
-		if c.sessions[sessionKey] == sess {
-			delete(c.sessions, sessionKey)
+		// A shrinking window can mean truncation. Refresh the short identity
+		// block next turn, but do not claim a verified compaction event.
+		if used > 0 {
+			if used < sess.lastUsed {
+				sess.snapshot = promptSnapshot{}
+			}
+			sess.lastUsed = used
 		}
-		c.sessionsMu.Unlock()
+	} else {
+		forget()
 	}
 
 	if genStart.IsZero() {
@@ -304,6 +323,10 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 	}
 	res := finishMetrics(genStart, tokens)
 	res.ElapsedMS = max(time.Since(start).Milliseconds(), 1)
+	res.Usage = meter.usage()
+	if used > 0 {
+		res.Usage.ContextUsed = counter(used)
+	}
 	return res, turnErr
 }
 
@@ -385,6 +408,7 @@ func (c *acpClient) ensureStarted(ctx context.Context) error {
 			"version": "0.6.0",
 		},
 		"clientCapabilities": map[string]any{
+			"session": map[string]any{"tokenUsage": map[string]any{}},
 			"fs": map[string]any{
 				"readTextFile":  false,
 				"writeTextFile": false,
@@ -607,6 +631,8 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 	}
 
 	var upd struct {
+		Usage         *acpUsage
+		ToolCallID    string          `json:"toolCallId"`
 		SessionUpdate string          `json:"sessionUpdate"`
 		Kind          string          `json:"kind"`
 		Content       json.RawMessage `json:"content"`
@@ -635,6 +661,14 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			turn.emit(Chunk{Stage: "回复中…", TextDelta: txt, CompletionTokens: tok})
 		}
 	case "tool_call", "tool_call_update":
+		if upd.ToolCallID != "" {
+			turn.mu.Lock()
+			if turn.toolIDs == nil {
+				turn.toolIDs = map[string]bool{}
+			}
+			turn.toolIDs[upd.ToolCallID] = true
+			turn.mu.Unlock()
+		}
 		if upd.Status == "" || upd.Status == "pending" || upd.Status == "in_progress" || upd.Status == "running" {
 			title := strings.TrimSpace(upd.Title)
 			stage := "正在调用工具…"
@@ -642,6 +676,12 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 				stage = "正在执行 " + truncate(title, 36) + "…"
 			}
 			turn.emit(Chunk{Stage: stage, ExternalAction: upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)})
+		}
+	case "token_usage":
+		if upd.Usage != nil {
+			turn.mu.Lock()
+			turn.meter.add(upd.Usage.tokens())
+			turn.mu.Unlock()
 		}
 	case "usage_update":
 		if upd.Used > 0 {

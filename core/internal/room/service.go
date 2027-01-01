@@ -29,6 +29,7 @@ var (
 )
 
 type persistedState struct {
+	DangerMode          *bool                        `json:"danger_mode,omitempty"`
 	Observer            observer.Store               `json:"observer,omitempty"`
 	ConversationVersion int                          `json:"conversation_version,omitempty"`
 	ProjectAccess       map[string]terminalPolicy    `json:"project_access,omitempty"`
@@ -77,6 +78,7 @@ type Service struct {
 	checks          map[string]*observation
 	observerNotices map[string]string
 	checkSlots      chan struct{}
+	dangerMode      bool
 	projectAccess   map[string]terminalPolicy
 	terminalAsk     map[string]bool
 	approvals       map[string]Approval
@@ -96,6 +98,7 @@ type Service struct {
 	references      map[string][]model.Reference
 	roomErrors      map[string]bool
 	slots           chan struct{}
+	retrySlots      map[providerKey]time.Time
 	changed         chan struct{}
 	roster          func() []model.Member
 }
@@ -106,7 +109,8 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		runner = runtime.NewMultiRunner(nil)
 	}
 	s := &Service{
-		checks: make(map[string]*observation), checkSlots: make(chan struct{}, 1),
+		dangerMode: true,
+		checks:     make(map[string]*observation), checkSlots: make(chan struct{}, 1),
 		observerNotices: make(map[string]string),
 		projectAccess:   map[string]terminalPolicy{},
 		terminalAsk:     map[string]bool{}, approvals: map[string]Approval{},
@@ -749,6 +753,7 @@ func (s *Service) syncParentSubthreadCardLocked(child model.Room, status, previe
 			card.TaskActivity, card.TaskActivityAt = r.Activity, r.ActivityAt
 			card.TaskPhase, card.TaskRound, card.TaskVerdict = r.Phase, r.Round, r.Verdict
 			card.TaskIssue = r.Issue
+			card.TaskNoAnswer = r.Status == model.RunDone && strings.TrimSpace(r.Result) == ""
 			card.PriorAlias, card.TaskRecoveries = r.PriorAlias, r.Recoveries
 			card.TaskForwarded = r.NextPhaseID != ""
 			if owner := s.live[r.ID]; owner != nil && card.MemberID != owner.member.ID {
@@ -1014,6 +1019,7 @@ func (s *Service) loadLocked() {
 	var ps persistedState
 	if err != nil || json.Unmarshal(raw, &ps) != nil || ps.Rooms == nil && ps.Messages == nil {
 		// Leave unreadable history untouched until the owner repairs it.
+		s.dangerMode = false
 		s.storageIssue = "unreadable"
 		return
 	}
@@ -1050,6 +1056,9 @@ func (s *Service) loadLocked() {
 			r.Status = "idle"
 		}
 		s.rooms[r.ID] = r
+	}
+	if ps.DangerMode != nil {
+		s.dangerMode = *ps.DangerMode
 	}
 	for dir, policy := range ps.ProjectAccess {
 		if filepath.IsAbs(dir) && (policy == terminalFull || policy == terminalAsk || policy == terminalOff) {

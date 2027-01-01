@@ -26,6 +26,7 @@ type CLIStatus struct {
 }
 
 var (
+	probeMu      sync.Mutex
 	cacheMu      sync.Mutex
 	cachedAt     time.Time
 	cachedCodex  []model.CatalogItem
@@ -152,9 +153,19 @@ func Catalog(cfg model.LocalConfig) []model.CatalogItem {
 	return items
 }
 
-func probeDynamicCLIs() (codex, agy, pi, ollama []model.CatalogItem) {
+// Warm-up, settings and multiple windows can request the same discovery.
+// Serialize refreshes and also cache an empty result: an outage must not
+// start a new set of CLI processes on every read. A manual refresh during
+// a probe joins it without waiting on cacheMu for network or process I/O.
+func probeDynamicCLIs() ([]model.CatalogItem, []model.CatalogItem, []model.CatalogItem, []model.CatalogItem) {
+	return cachedProbe(discoverModels)
+}
+
+func cachedProbe(probe func() ([]model.CatalogItem, []model.CatalogItem, []model.CatalogItem, []model.CatalogItem)) (codex, agy, pi, ollama []model.CatalogItem) {
+	probeMu.Lock()
+	defer probeMu.Unlock()
 	cacheMu.Lock()
-	if time.Since(cachedAt) < 60*time.Second && (len(cachedCodex) > 0 || len(cachedAgy) > 0 || len(cachedPi) > 0 || len(cachedOllama) > 0) {
+	if time.Since(cachedAt) < time.Minute {
 		c1 := append([]model.CatalogItem(nil), cachedCodex...)
 		c2 := append([]model.CatalogItem(nil), cachedAgy...)
 		c3 := append([]model.CatalogItem(nil), cachedPi...)
@@ -164,6 +175,19 @@ func probeDynamicCLIs() (codex, agy, pi, ollama []model.CatalogItem) {
 	}
 	cacheMu.Unlock()
 
+	codex, agy, pi, ollama = probe()
+
+	cacheMu.Lock()
+	cachedAt = time.Now()
+	cachedCodex = append([]model.CatalogItem(nil), codex...)
+	cachedAgy = append([]model.CatalogItem(nil), agy...)
+	cachedPi = append([]model.CatalogItem(nil), pi...)
+	cachedOllama = append([]model.CatalogItem(nil), ollama...)
+	cacheMu.Unlock()
+	return codex, agy, pi, ollama
+}
+
+func discoverModels() (codex, agy, pi, ollama []model.CatalogItem) {
 	var wg sync.WaitGroup
 	if bin := FindBinary("codex"); bin != "" {
 		wg.Add(1)
@@ -192,15 +216,7 @@ func probeDynamicCLIs() (codex, agy, pi, ollama []model.CatalogItem) {
 		ollama = listOllamaModels()
 	}()
 	wg.Wait()
-
-	cacheMu.Lock()
-	cachedAt = time.Now()
-	cachedCodex = append([]model.CatalogItem(nil), codex...)
-	cachedAgy = append([]model.CatalogItem(nil), agy...)
-	cachedPi = append([]model.CatalogItem(nil), pi...)
-	cachedOllama = append([]model.CatalogItem(nil), ollama...)
-	cacheMu.Unlock()
-	return codex, agy, pi, ollama
+	return
 }
 
 // listCodexModels speaks standard JSON-RPC to `codex app-server` (`initialize` -> `model/list`)

@@ -87,6 +87,7 @@ type instance struct {
 type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*instance
+	finished []string // ended agent jobs in completion order
 	allowed  map[string]bool
 	changed  chan struct{}
 	closed   bool
@@ -183,7 +184,9 @@ func (m *Manager) Start(o Options) (Session, error) {
 	if o.OwnerRun != "" && !m.allowed[o.RoomID] {
 		return Session{}, ErrDenied
 	}
-	if len(m.sessions) >= MaxSessions {
+	// Finished agent jobs are a bounded output history. Never discard
+	// interactive terminals or a user's own sessions to make room.
+	if len(m.sessions)-len(m.finished) >= MaxSessions {
 		return Session{}, ErrLimit
 	}
 	var key [12]byte
@@ -272,6 +275,15 @@ func (m *Manager) run(p *instance) {
 	p.Ended = true
 	p.Stopped = p.stopping
 	p.ExitCode = code
+	if p.Job && p.OwnerRun != "" {
+		// Keep the most recent completions, even if a long-running job
+		// happened to start before every other job in the history.
+		m.finished = append(m.finished, p.ID)
+		if len(m.finished) > MaxSessions {
+			delete(m.sessions, m.finished[0])
+			m.finished = m.finished[1:]
+		}
+	}
 	close(p.done)
 	m.signalLocked()
 	notify := m.onExit
@@ -338,7 +350,7 @@ func (m *Manager) Capture(id string, since int64) (Frame, error) {
 // A window may display multiple terminals. Multiplex their deltas on one
 // request, without allocating long-lived subscriptions for hidden panes.
 func (m *Manager) Watch(ctx context.Context, cursors map[string]int64) ([]Frame, error) {
-	if len(cursors) == 0 || len(cursors) > MaxSessions {
+	if len(cursors) == 0 || len(cursors) > 2*MaxSessions {
 		return nil, ErrInvalid
 	}
 	for {
@@ -439,6 +451,9 @@ func (m *Manager) Close(ctx context.Context, id string, forget bool) error {
 	if forget {
 		m.mu.Lock()
 		delete(m.sessions, id)
+		if i := slices.Index(m.finished, id); i >= 0 {
+			m.finished = slices.Delete(m.finished, i, i+1)
+		}
 		m.signalLocked()
 		m.mu.Unlock()
 	}

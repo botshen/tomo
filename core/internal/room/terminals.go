@@ -3,6 +3,7 @@ package room
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"tomo.dev/core/internal/model"
@@ -27,6 +28,9 @@ func (s *Service) SetTerminalPolicy(id string, enable, ask bool) error {
 	rm, ok := s.rooms[id]
 	if !ok {
 		return ErrRoomNotFound
+	}
+	if rm.DangerMode {
+		return ErrDenied
 	}
 	if enable && ((rm.Delegated || rm.ProjectAccess) && !rm.SharedTools || rm.CopyBase != "" || rm.TeamMode == "off") {
 		return ErrDenied
@@ -128,6 +132,11 @@ func (e *execution) pendingCommand(command string) (string, bool) {
 	return string(data), true
 }
 
+const terminalParallelism = 4
+
+var errTerminalBatch = errors.New("four terminal commands already submitted in this batch; end this turn and submit remaining commands after Tomo resumes you")
+var errActiveTerminals = errors.New("four terminals active for this task; wait for jobs to finish or stop an unused interactive shell")
+
 func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string, error) {
 	r := e.run
 	var args struct {
@@ -165,19 +174,21 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 			if existing, ok := e.pendingCommand(args.Text); ok {
 				return existing, nil
 			}
-			if len(r.Jobs) >= 4 {
-				return "", ErrLimit
+			// Even fast exits belong to this batch until the caller receives
+			// the results. Delivered jobs remain available for audit and capture.
+			if len(r.Jobs)-e.jobStart >= terminalParallelism {
+				return "", errTerminalBatch
 			}
 			command = args.Text
 		}
-		count := 0
+		count := r.ApprovalCount
 		for _, term := range m.List(r.RoomID) {
-			if owned(term) {
+			if owned(term) && !term.Ended {
 				count++
 			}
 		}
-		if count >= 4 {
-			return "", ErrLimit
+		if count >= terminalParallelism {
+			return "", errActiveTerminals
 		}
 		if e.terminalAsk && args.Action == "exec" {
 			return s.requestCommandLocked(e, args.Title, command, args.View)

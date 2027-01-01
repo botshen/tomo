@@ -55,6 +55,7 @@ func (s *Service) saveLocked() {
 
 func (s *Service) writeSnapshotLocked() error {
 	ps := persistedState{
+		DangerMode:          &s.dangerMode,
 		Observer:            s.observations,
 		ConversationVersion: 1,
 		ProjectAccess:       s.projectAccess,
@@ -64,6 +65,7 @@ func (s *Service) writeSnapshotLocked() error {
 	}
 	for _, r := range s.rooms {
 		r.CopyGrant = ""
+		r.DangerMode = false
 		r.ProjectAccess, r.SharedTools = false, false
 		ps.Rooms = append(ps.Rooms, r)
 	}

@@ -109,6 +109,7 @@ export interface Room {
   context_cutoff?: string;
   delegated?: boolean;
   project_access?: boolean;
+  danger_mode?: boolean;
   shared_tools?: boolean;
   last_preview?: string;
   updated_at: string;
@@ -157,6 +158,22 @@ export interface Message {
   error?: string;
   elapsed_ms?: number;
   completion_tokens?: number;
+  usage?: {
+    conditions?: {
+      access: "danger" | "shared" | "project" | "readonly" | "copy";
+      terminal: "off" | "ask" | "on";
+      tools: string[];
+    };
+    prompt_bytes?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    context_used?: number;
+    first_text_ms?: number;
+    tool_calls?: number;
+    compactions?: number;
+  };
   tps?: number;
   task_activity?: string;
   task_activity_at?: string;
@@ -165,6 +182,7 @@ export interface Message {
   task_forwarded?: boolean;
   task_verdict?: Verdict;
   task_issue?: string;
+  task_no_answer?: boolean;
   task_resolution?: Resolution | "unresolved";
   task_recoveries?: number;
   task_retry_of?: string;

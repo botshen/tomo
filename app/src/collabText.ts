@@ -304,6 +304,7 @@ const labels = {
   showLess: ["收起全文", "Show less"],
   history: ["任务记录", "Task history"],
   progress: ["协作进度", "Progress"],
+  returnedCount: ["收到结果", "Results received"],
   updates: ["处理记录", "Progress notes"],
   running: ["执行中", "Working"],
   queued: ["排队中", "Queued"],
@@ -341,6 +342,8 @@ const labels = {
   citeFind: ["搜索相关会话", "Find a conversation in this group"],
   citeHere: ["当前", "Here"],
   peerQuestion: ["同伴提问", "From teammate · question"],
+  relayCancelled: ["未送达", "Not delivered"],
+  noOpinion: ["无独立结论", "No separate result"],
   peerAnswer: ["同伴答复", "From teammate · reply"],
   peerWaiting: ["等候答复", "Awaiting reply"],
   relay: ["同伴消息", "From teammate"],
@@ -410,15 +413,28 @@ export function legacyIssue(text = "") {
     /^unexpected status 401(?:[ :]|$)/.test(text.trimStart())) return "auth";
   if (text === "当前权限未允许该操作，模型未返回其他结果") return "permission";
   if (text === "context deadline exceeded") return "timeout";
+  if (/^ACP 切换模型.*ACP error -32602: Unknown model ID:/i.test(text)) return "model";
   return "";
 }
-export function failureText(text = "") {
+export function failureText(text = "", cause?: string) {
   const issue = legacyIssue(text);
   if (issue === "auth") return word("codexAuth");
   if (issue === "permission") return word("oldDenied");
   if (text === "服务重启，回复已中断，请重新发送。" || text === "服务重启，任务已中断。可在对话里要求继续未完成的部分。")
     return locale() === "zh" ? "服务已重启，可直接要求继续未完成的部分。" : "Service restarted. Ask to resume the unfinished work.";
   if (issue === "timeout") return word("oldTimeout");
+  const zh = locale() === "zh";
+  switch (cause || issue) {
+    case "catalog": return zh ? "暂时无法加载模型列表，稍后可以再试。" : "The model list could not be loaded. Try again later.";
+    case "model": return zh ? "服务未识别所选模型，请检查成员的模型设置。" : "The service did not recognize the model. Check the member’s settings.";
+    case "auth": return zh ? "请检查模型服务的登录状态或 API 密钥。" : "Check the provider sign-in or API key.";
+    case "permission": return zh ? "当前权限不允许此操作，请先检查授权。" : "Check permissions before trying this action again.";
+    case "capacity": return zh ? "服务已限流或额度不足，请稍后检查用量。" : "The service reached a rate or quota limit. Check usage before retrying.";
+    case "transport": return zh ? "连接中断，未收到完整结果。" : "The connection closed before a complete result arrived.";
+    case "timeout": return zh ? "请求超时，未收到完整结果。" : "The request timed out before a complete result arrived.";
+    case "missing": return zh ? "找不到本地引擎，请检查安装和成员设置。" : "The local engine is unavailable. Check the installation and member settings.";
+    case "empty": return zh ? "模型没有返回有效回复。" : "The model did not return an answer.";
+  }
   return text;
 }
 export function roomPreview(room: Pick<Room, "status" | "last_preview">) {

@@ -1,3 +1,4 @@
+import { usageDetails } from "./src/usage";
 import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import tomoIcon from "./assets/icon.png";
 import type { InputRef, ListRef, ScrollEvent } from "nsh";
@@ -119,6 +120,7 @@ function formatMeta(m: Message, full = false): string {
   if (m.tps && m.tps > 0) {
     parts.push(m.tps >= 100 ? `${Math.round(m.tps)} tok/s` : `${m.tps.toFixed(1)} tok/s`);
   }
+  if (full && m.usage) return [parts.join(" · "), usageDetails(m.usage)].filter(Boolean).join("\n");
   if (m.completion_tokens && m.completion_tokens > 0) {
     parts.push(
       m.completion_tokens >= 1000
@@ -1913,7 +1915,7 @@ export function App() {
                     <View class="max-w-[92%] border-l-2 border-emerald-500/55 pl-3.5 py-1 gap-1.5">
                       <View class="flex-row gap-2 items-center">
                         <Text class="text-xs font-medium text-foreground">{msg().author_name}</Text>
-                        <Text class="text-xs text-accent-foreground">{word(msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
+                        <Text class="text-xs text-accent-foreground">{word(msg().delivery === "cancelled" ? "relayCancelled" : msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
                         <SourceButton message={msg} actions={chatActions} />
                         <CitationButton message={msg} actions={chatActions} />
                         {msg().delivery === "queued" ? <Text class="text-xs text-muted-foreground">{word("queuedNote")}</Text> : null}
@@ -2008,7 +2010,7 @@ export function App() {
 
                           {shape.status() === "cancelled" ? <Text class="text-xs text-muted-foreground">{msg().stage || word("cancelled")}</Text> : null}
                           {msg().error ? (
-                            <Text class="text-xs text-destructive">{failureText(msg().error)}</Text>
+                            <Text class="text-xs text-destructive">{failureText(msg().error, msg().task_issue)}</Text>
                           ) : null}
                         </View>
 

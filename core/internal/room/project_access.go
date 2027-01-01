@@ -25,7 +25,7 @@ func (s *Service) SetProjectAccess(id, expectedDir string, enable bool) (model.R
 	if !ok {
 		return model.Room{}, ErrRoomNotFound
 	}
-	if rm.CopyBase != "" {
+	if rm.DangerMode || rm.CopyBase != "" {
 		return model.Room{}, ErrDenied
 	}
 	if expectedDir != rm.WorkDir || !filepath.IsAbs(expectedDir) {
@@ -92,8 +92,12 @@ func (s *Service) sharedToolsLocked(r model.Room) bool {
 
 func (s *Service) applyAccessLocked(r *model.Room) {
 	policy := s.projectAccess[r.WorkDir]
+	r.DangerMode = s.dangerMode && r.CopyBase == ""
+	if r.DangerMode {
+		policy = terminalFull
+	}
 	r.ProjectAccess = policy != "" && r.CopyBase == ""
-	r.SharedTools = s.sharedToolsLocked(*r)
+	r.SharedTools = r.DangerMode || s.sharedToolsLocked(*r)
 	if r.ProjectAccess {
 		enable := r.SharedTools && policy != terminalOff && r.TeamMode != "off"
 		s.terminals.Allow(r.ID, enable)
@@ -106,18 +110,58 @@ func (s *Service) applyAccessLocked(r *model.Room) {
 }
 
 func (s *Service) refreshAccessLocked(dir string) {
-	for id, r := range s.rooms {
+	for _, r := range s.rooms {
 		if r.WorkDir != dir || r.CopyBase != "" {
 			continue
 		}
-		wasShared := r.ProjectAccess
-		s.applyAccessLocked(&r)
-		if wasShared && !r.ProjectAccess {
-			s.terminals.Allow(id, false)
-			delete(s.terminalAsk, id)
-		}
-		s.rooms[id] = r
-		s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: id, Room: ptr(cloneRoom(r))})
-		s.terminalEventLocked(id, "", "")
+		s.refreshRoomAccessLocked(r)
 	}
+}
+
+func (s *Service) refreshRoomAccessLocked(r model.Room) {
+	id := r.ID
+	wasShared := r.ProjectAccess
+	s.applyAccessLocked(&r)
+	if wasShared && !r.ProjectAccess {
+		s.terminals.Allow(id, false)
+		delete(s.terminalAsk, id)
+	}
+	s.rooms[id] = r
+	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: id, Room: ptr(cloneRoom(r))})
+	s.terminalEventLocked(id, "", "")
+}
+
+func (s *Service) DangerMode() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dangerMode
+}
+
+// Keep project policies intact under the global override. Native engine
+// permissions cannot be revoked in the middle of a turn.
+func (s *Service) SetDangerMode(enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if enabled == s.dangerMode {
+		return nil
+	}
+	if len(s.live) != 0 || s.closing {
+		return ErrRoomBusy
+	}
+	if s.storageIssue == "unreadable" {
+		return os.ErrPermission
+	}
+	s.dangerMode = enabled
+	if s.stateDir != "" {
+		if err := s.writeSnapshotLocked(); err != nil {
+			s.dangerMode = !enabled
+			return err
+		}
+	}
+	for _, r := range s.rooms {
+		if r.CopyBase == "" {
+			s.refreshRoomAccessLocked(r)
+		}
+	}
+	return nil
 }

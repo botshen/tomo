@@ -23,15 +23,16 @@ import (
 // subprocess so Codex replies stream token-by-token and finish the instant
 // `turn/completed` arrives (zero cold start, zero MCP-teardown hang).
 type codexAppClient struct {
-	observerDir string
-	startMu     sync.Mutex
-	command     func() (*exec.Cmd, error)
-	procMu      sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	stderr      *bytes.Buffer
-	started     bool
-	nextID      atomic.Int64
+	observerDir   string
+	startMu       sync.Mutex
+	command       func() (*exec.Cmd, error)
+	procMu        sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stderr        *bytes.Buffer
+	started       bool
+	nextID        atomic.Int64
+	nativeContext atomic.Bool
 
 	writeMu sync.Mutex
 
@@ -46,6 +47,10 @@ type codexAppClient struct {
 }
 
 type codexThreadState struct {
+	rules         string
+	snapshot      promptSnapshot
+	hadQuotes     bool
+	total         tokenCounts
 	collaboration bool
 	terminal      bool
 	threadID      string
@@ -60,6 +65,9 @@ type codexMessage struct {
 }
 
 type codexTurnState struct {
+	total        tokenCounts
+	meter        usageMeter
+	seenItems    map[string]bool
 	messages     []*codexMessage
 	team         *Team
 	restricted   bool
@@ -131,10 +139,10 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 
 	dir, sandbox, err := codexWorkspace(req)
 	if err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 	if err := c.ensureStarted(ctx); err != nil {
-		return Result{}, err
+		return Result{}, SetupError(err)
 	}
 
 	key := req.Room.ID + ":" + req.Member.ID
@@ -143,9 +151,10 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	th := c.threads[key]
 	c.threadsMu.Unlock()
 
+	rules := teamRules(req)
 	isNew := false
 	withTerminal := req.Team != nil && req.Team.CanTerminal
-	if th == nil || th.terminal != withTerminal || th.threadID == "" || th.cwd != dir || th.sandbox != sandbox || th.collaboration != (req.Team != nil) {
+	if th == nil || th.rules != rules || th.terminal != withTerminal || th.threadID == "" || th.cwd != dir || th.sandbox != sandbox || th.collaboration != (req.Team != nil) {
 		isNew = true
 		params := map[string]any{
 			"cwd":            dir,
@@ -169,13 +178,14 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 				tools = append(tools, map[string]any{"type": "function", "name": spec.Name, "description": spec.Description, "inputSchema": spec.Schema})
 			}
 			params["dynamicTools"] = tools
+			params["developerInstructions"] = rules
 		}
 		if m := strings.TrimSpace(req.Member.Model); m != "" {
 			params["model"] = m
 		}
 		raw, err := c.call(ctx, "thread/start", params)
 		if err != nil {
-			return Result{}, fmt.Errorf("Codex 创建会话失败: %w", err)
+			return Result{}, SetupError(fmt.Errorf("Codex 创建会话失败: %w", err))
 		}
 		var resp struct {
 			Thread struct {
@@ -183,9 +193,9 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 			} `json:"thread"`
 		}
 		if err := json.Unmarshal(raw, &resp); err != nil || resp.Thread.ID == "" {
-			return Result{}, errors.New("Codex 未返回有效的 thread ID")
+			return Result{}, SetupError(errors.New("Codex 未返回有效的 thread ID"))
 		}
-		th = &codexThreadState{
+		th = &codexThreadState{rules: rules, total: tokenCounts{Input: counter(0), Output: counter(0), Read: counter(0), Write: counter(0)},
 			threadID: resp.Thread.ID, collaboration: req.Team != nil, terminal: withTerminal,
 			cwd: dir, sandbox: sandbox,
 		}
@@ -202,7 +212,7 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	c.turnsMu.Lock()
 	if c.turns[th.threadID] != nil {
 		c.turnsMu.Unlock()
-		return Result{}, errors.New("Codex 会话正在执行")
+		return Result{}, SetupError(errors.New("Codex 会话正在执行"))
 	}
 	c.turns[th.threadID] = turn
 	c.turnsMu.Unlock()
@@ -214,11 +224,18 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 		c.turnsMu.Unlock()
 	}()
 
-	promptText := buildACPPrompt(req, isNew, th.lastMsgID)
+	parts := splitPrompt(req, th.lastMsgID)
+	promptText, extra, promptBytes := codexPrompt(req, parts, th, c.nativeContext.Load())
+	if isNew {
+		promptBytes += len(rules)
+	}
 	turnParams := map[string]any{
 		"threadId": th.threadID,
 		"input":    codexInputs(req, promptText),
 		"summary":  "auto",
+	}
+	if extra != nil {
+		turnParams["additionalContext"] = extra
 	}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		turnParams["model"] = m
@@ -270,6 +287,7 @@ loop:
 			cancel()
 			if steerErr == nil {
 				steeredCursor = note.ID
+				promptBytes += len(note.Text)
 				if req.OnSteered != nil {
 					req.OnSteered(note.ID)
 				}
@@ -298,6 +316,19 @@ loop:
 	}
 
 	turn.mu.Lock()
+	turn.meter.bytes = promptBytes
+	turn.meter.counts = turn.total.since(th.total)
+	usage := turn.meter.usage()
+	th.total = turn.total
+	if turnErr == nil && usage.Compactions == nil {
+		parts.rules = ""
+		th.snapshot = parts.snapshot()
+		th.hadQuotes = parts.quotes != ""
+	} else {
+		th.snapshot = promptSnapshot{}
+		th.hadQuotes = true
+		th.lastMsgID = ""
+	}
 	tokens := max(turn.realTokens, turn.estTokens)
 	genStart := turn.firstTokenAt
 	turn.mu.Unlock()
@@ -305,6 +336,7 @@ loop:
 		genStart = start
 	}
 	res := finishMetrics(genStart, tokens)
+	res.Usage = usage
 	res.ElapsedMS = max(time.Since(start).Milliseconds(), 1)
 	return res, turnErr
 }
@@ -366,7 +398,7 @@ func (c *codexAppClient) ensureStarted(ctx context.Context) error {
 
 	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	_, err = c.call(initCtx, "initialize", map[string]any{
+	initReply, err := c.call(initCtx, "initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "tomo",
 			"title":   "Tomo",
@@ -380,6 +412,7 @@ func (c *codexAppClient) ensureStarted(ctx context.Context) error {
 		c.resetProcess()
 		return fmt.Errorf("Codex app-server 握手失败: %w", err)
 	}
+	c.nativeContext.Store(supportsTurnContext(initReply))
 	_ = c.notify("initialized", map[string]any{})
 	return nil
 }
@@ -521,6 +554,25 @@ func codexErrorText(message string) string {
 	return message
 }
 
+// Under turn.mu. Dynamic calls can arrive via both request and item events.
+func (turn *codexTurnState) countItem(kind, id string) {
+	if id == "" || turn.seenItems[id] {
+		return
+	}
+	switch kind {
+	case "contextCompaction":
+		increment(&turn.meter.compactions)
+	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "collabAgentToolCall":
+		increment(&turn.meter.tools)
+	default:
+		return
+	}
+	if turn.seenItems == nil {
+		turn.seenItems = map[string]bool{}
+	}
+	turn.seenItems[id] = true
+}
+
 func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMessage) {
 	var head struct {
 		ThreadID, TurnID string
@@ -550,6 +602,13 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		}
 		if json.Unmarshal(paramsRaw, &p) != nil {
 			return
+		}
+		if method == "item/completed" {
+			if turn := c.getTurn(head.ThreadID); turn != nil {
+				turn.mu.Lock()
+				turn.countItem(p.Item.Type, p.Item.ID)
+				turn.mu.Unlock()
+			}
 		}
 		if method == "item/started" && (p.Item.Type == "commandExecution" || p.Item.Type == "fileChange" || p.Item.Type == "mcpToolCall") {
 			if turn := c.getTurn(head.ThreadID); turn != nil {
@@ -584,15 +643,19 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		var p struct {
 			ThreadID   string `json:"threadId"`
 			TokenUsage *struct {
-				Last *struct {
+				Total tokenCounts `json:"total"`
+				Last  *struct {
 					OutputTokens int `json:"outputTokens"`
 				} `json:"last"`
 			} `json:"tokenUsage"`
 		}
-		if json.Unmarshal(paramsRaw, &p) == nil && p.TokenUsage != nil && p.TokenUsage.Last != nil && p.TokenUsage.Last.OutputTokens > 0 {
+		if json.Unmarshal(paramsRaw, &p) == nil && p.TokenUsage != nil {
 			if turn := c.getTurn(p.ThreadID); turn != nil {
 				turn.mu.Lock()
-				turn.realTokens = p.TokenUsage.Last.OutputTokens
+				turn.total = p.TokenUsage.Total
+				if p.TokenUsage.Last != nil && p.TokenUsage.Last.OutputTokens > 0 {
+					turn.realTokens = p.TokenUsage.Last.OutputTokens
+				}
 				turn.mu.Unlock()
 			}
 		}
@@ -659,6 +722,9 @@ func (c *codexAppClient) handleServerRequest(rawID json.RawMessage, method strin
 			}
 			t.mu.Lock()
 			valid := t.turnID == p.TurnID && !t.completed
+			if valid {
+				t.countItem("dynamicToolCall", p.CallID)
+			}
 			t.mu.Unlock()
 			if valid {
 				text, err = t.team.Invoke(p.Tool, p.Arguments)

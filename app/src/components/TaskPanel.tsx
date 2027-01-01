@@ -44,7 +44,7 @@ export function TaskPanel(props: {
   const live = (run: RunRecord) => !["done", "error", "interrupted", "cancelled"].includes(run.status);
   const now = activityClock(() => tree().some(live));
   const details = (run: RunRecord) =>
-    (run.room_id !== props.room()?.id && run.question) || failureText(run.error) || run.result || "";
+    (run.room_id !== props.room()?.id && run.question) || failureText(run.error, run.issue) || run.result || "";
   const label = (r: RunRecord) => {
     // Heartbeats refresh the room summary without adding a history event.
     // Use them for the clock instead of refetching the tree on every pulse.

@@ -35,16 +35,24 @@ func (s *Service) readyLocked(ids []string) bool {
 
 func (s *Service) resultsLocked(ids []string) string {
 	var out strings.Builder
-	for _, id := range ids {
-		r := s.runs[id]
+	batch := s.participationLocked(ids)
+	writeParticipation(&out, batch)
+	for _, item := range batch {
+		r := s.runs[item.RunID]
 		if r == nil {
 			continue
 		}
 		if copyRoom := s.rooms[r.RoomID]; copyRoom.CopyReady {
 			fmt.Fprintf(&out, "\n[Independent Git copy in Tomo room %s. Changes await human review and have not been applied to the source.]\n", r.RoomID)
 		}
-		fmt.Fprintf(&out, "\n[%s · %s · %s · %s]\n%s\n", r.Alias, r.Title, r.ID, r.Status,
-			truncateRunes(cmp.Or(r.Error, r.Result, "无文本结果"), min(12000, 36000/max(1, len(ids)))))
+		fmt.Fprintf(&out, "\n[%s · %s · %s · %s]\n", r.Alias, r.Title, r.ID, r.Status)
+		if item.Returned {
+			out.WriteString(truncateRunes(r.Result, min(12000, 36000/max(1, len(ids)))) + "\n")
+		} else if failed(r) {
+			out.WriteString("未返回结果 · " + taskProblem(r) + "\n")
+		} else {
+			out.WriteString("未返回结果 · " + item.missingReason() + "\n")
+		}
 		if r.AnalysisOnly && (r.Issue == "permission" || r.Issue == "auth") {
 			out.WriteString("\n这项只读工作的授权未通过。请直接说明原因，不能去掉只读限制、换人绕过限制或重新派发相同工作。")
 		}
@@ -95,7 +103,7 @@ func (s *Service) advanceLocked(e *execution) {
 		s.refreshLocked(e, "等待协作结果")
 		return
 	}
-	var reasons []string
+	var reasons, relayIDs []string
 	if e.reviewPending || r.Step == 0 && len(r.Dependencies) > 0 {
 		e.reviewPending = false
 		text := "以下是相关任务已返回的资料，请结合这些资料完成自己的任务。"
@@ -105,7 +113,12 @@ func (s *Service) advanceLocked(e *execution) {
 		reasons = append(reasons, text+s.resultsLocked(r.Dependencies))
 		for _, id := range r.Dependencies {
 			peer := s.runs[id]
-			s.appendLocked(model.Message{ID: newID("msg"), RoomID: r.RoomID, AuthorKind: "relay", AuthorName: peer.Alias, SourceRoomID: peer.RoomID, SourceRunID: id, SourceMessageID: peer.MessageID, RunID: r.ID, Content: truncateRunes(cmp.Or(peer.Error, peer.Result), 4000), Status: model.StatusDone, CreatedAt: time.Now()})
+			if peer == nil || peer.Status != model.RunDone || strings.TrimSpace(peer.Result) == "" {
+				continue
+			}
+			relayID := newID("msg")
+			relayIDs = append(relayIDs, relayID)
+			s.appendLocked(model.Message{ID: relayID, RoomID: r.RoomID, AuthorKind: "relay", AuthorName: peer.Alias, SourceRoomID: peer.RoomID, SourceRunID: id, SourceMessageID: peer.MessageID, RunID: r.ID, Content: truncateRunes(peer.Result, 4000), Status: model.StatusDone, CreatedAt: time.Now()})
 		}
 	}
 	if len(e.wave) > 0 || len(r.Jobs) > e.jobStart {
@@ -123,7 +136,7 @@ func (s *Service) advanceLocked(e *execution) {
 		e.follow = ""
 	}
 	if len(e.notes) > 0 || len(reasons) > 0 {
-		s.continueLocked(e, strings.Join(reasons, "\n"))
+		s.continueLocked(e, strings.Join(reasons, "\n"), relayIDs...)
 		return
 	}
 	s.completeLocked(e, model.RunDone, e.pendingAnswer, "")
@@ -141,7 +154,9 @@ func (s *Service) continueLocked(e *execution, reason string, referenced ...stri
 	if r.ResumedFrom == "" && r.InputID != "" {
 		fmt.Fprintf(&prompt, "[source %s] ", r.InputID)
 	}
-	fmt.Fprintf(&prompt, "原任务：%s\n%s\n", r.Goal, reason)
+	fmt.Fprintf(&prompt, "原任务：%s\n", r.Goal)
+	offset := prompt.Len()
+	prompt.WriteString(reason + "\n")
 	progress := truncateRunes(e.pendingAnswer, 2000)
 	if r.Question != "" && !strings.Contains(progress, r.Question) {
 		fmt.Fprintf(&prompt, "你之前向用户询问：%s\n", r.Question)
@@ -164,7 +179,8 @@ func (s *Service) continueLocked(e *execution, reason string, referenced ...stri
 			fmt.Fprintf(&prompt, "- %s · %s · %s\n", job.ID, job.Status, job.Title)
 		}
 	}
-	s.scheduleLocked(e, prompt.String(), "", included...)
+	resume := &runtime.Continuation{Goal: r.Goal, Details: prompt.String()[offset:]}
+	s.scheduleTurnLocked(e, prompt.String(), "", resume, included...)
 }
 
 // A slot must belong to this step before we acknowledge the notes in its
@@ -184,8 +200,16 @@ func (s *Service) attachNotesLocked(e *execution, req *runtime.Request) {
 		if note.ID != "" && (note.AuthorKind == "user" || note.AuthorKind == "relay") {
 			fmt.Fprintf(&prompt, "[source %s] ", note.ID)
 		}
+		instruction := s.addPeerInstructionLocked(note)
 		fmt.Fprintf(&prompt, "[%s] %s\n", note.AuthorName, texts[i])
-		prompt.WriteString(s.addPeerInstructionLocked(note))
+		prompt.WriteString(instruction)
+		if req.Continuation != nil {
+			if note.AuthorKind == "user" {
+				req.Continuation.Updates = append(req.Continuation.Updates, texts[i])
+			} else {
+				req.Continuation.Details += fmt.Sprintf("[%s] %s\n%s", note.AuthorName, texts[i], instruction)
+			}
+		}
 		state := "delivered"
 		if note.AuthorKind == "user" && i < e.restartedNotes {
 			state = "restarted"
@@ -194,6 +218,7 @@ func (s *Service) attachNotesLocked(e *execution, req *runtime.Request) {
 		// Update this step's frozen copy only. Other messages arriving while
 		// waiting on a slot are not authorized as new delegation sources.
 		note.Delivery = state
+		e.admitted = append(e.admitted, note)
 		if len(note.Deliveries) > 0 {
 			// The receipt above updates the published message by copy. Our
 			// frozen broadcast still says "queued" for this recipient unless
@@ -303,8 +328,12 @@ func deliveryStatus(results map[string]string) string {
 
 func (s *Service) markDeliveryLocked(runID string, note model.Message, value string) {
 	if m := s.messageLocked(note.RoomID, note.ID); m != nil && m.Delivery != "" {
-		if r := s.runs[runID]; r != nil && note.AuthorKind == "user" && value != "cancelled" {
-			milestone(r, value, "")
+		if r := s.runs[runID]; r != nil && value != "cancelled" && value != "queued" {
+			if note.AuthorKind == "user" {
+				milestone(r, value, "")
+			} else if value == "steered" && note.AuthorKind == "relay" && note.InReplyTo != "" {
+				milestone(r, "peer_reply", note.AuthorName)
+			}
 		}
 		if len(m.Deliveries) > 0 {
 			// Previously published snapshots must stay immutable.
@@ -374,11 +403,11 @@ func (s *Service) interjectLocked(e *execution, note model.Message, immediate bo
 	return model.Message{}
 }
 
-func (s *Service) ackSteer(runID, stepID, id string) {
+func (s *Service) ackSteer(runID, stepID, id string, attempt <-chan runtime.Steering) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.live[runID]
-	if e == nil || e.run.MessageID != stepID || e.stopping {
+	if e == nil || e.steering != attempt || e.sealed || e.run.MessageID != stepID || e.stopping {
 		return
 	}
 	for i, note := range e.notes {

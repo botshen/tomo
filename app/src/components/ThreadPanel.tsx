@@ -346,7 +346,7 @@ export function ThreadPanel(props: {
                         <>
                           <Text class="text-xs text-muted-foreground">
                             {word(
-                              msg().caller_alias
+                              msg().delivery === "cancelled" ? "relayCancelled" : msg().caller_alias
                                 ? "assignment"
                                 : msg().peer_question
                                   ? "peerQuestion"
@@ -385,7 +385,7 @@ export function ThreadPanel(props: {
                       <Text class="text-xs text-muted-foreground">{msg().stage || word("cancelled")}</Text>
                     ) : null}
                     {msg().error ? (
-                      <Text class="text-xs text-destructive">{failureText(msg().error)}</Text>
+                      <Text class="text-xs text-destructive">{failureText(msg().error, msg().task_issue)}</Text>
                     ) : null}
                   </View>
                 )}

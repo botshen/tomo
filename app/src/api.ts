@@ -397,6 +397,15 @@ export const getChanges = (id:string,signal:AbortSignal) => reqJSON<DiffReview>(
   {signal,headers:{"X-Tomo-Local":"interactive"}},
 );
 
+export async function dangerMode(enabled?: boolean): Promise<boolean> {
+  const data = await reqJSON<{ enabled: boolean }>("/api/danger-mode", {
+    headers: { "X-Tomo-Local": "interactive" },
+    ...(enabled === undefined ? {} : { method: "PATCH", body: JSON.stringify({ enabled }) }),
+  });
+  if (typeof data.enabled !== "boolean") throw new Error("Invalid access setting");
+  return data.enabled;
+}
+
 export async function setProjectAccess(room: Room, enabled: boolean): Promise<Room> {
   const data = await reqJSON<{room: Room}>(`/api/rooms/${encodeURIComponent(room.id)}/project-access`, {
     method: "PATCH", headers: { "X-Tomo-Local": "interactive" },

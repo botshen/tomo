@@ -115,6 +115,9 @@ func Run(name string, args []string) error {
 		}
 		return test(p, root, native)
 	}
+	if p.Name == instance.Dev && action == "restart" && os.Getenv("TOMO_AFTER_DEV") != "" {
+		return finishSelfRestart(p, wait)
+	}
 	v, err := manage(p, action, wait, models)
 	if err != nil {
 		return err
@@ -206,7 +209,8 @@ func manage(p instance.Profile, action string, wait time.Duration, models bool) 
 	}
 	next := v.Candidate
 	if p.Name == instance.Dev {
-		if online && s.Busy() && wait == 0 {
+		self := action == "restart" && online && s.Busy() && selfRestart(p)
+		if online && s.Busy() && wait == 0 && !self {
 			return v, fmt.Errorf("%w: %s", instance.ErrBusy, s.Summary())
 		}
 		root, err := project()
@@ -216,6 +220,9 @@ func manage(p instance.Profile, action string, wait time.Duration, models bool) 
 		next, err = build(p, root)
 		if err != nil {
 			return v, err
+		}
+		if self {
+			return v, queueSelfRestart(p, s, next, wait)
 		}
 	} else if action == "rollback" {
 		next = v.Previous

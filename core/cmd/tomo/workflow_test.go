@@ -58,6 +58,9 @@ func TestCLIWorkflow(t *testing.T) {
 	}
 	roster := agents.NewStore(dir)
 	svc := room.NewService(dir, offlineTeam{})
+	if err := svc.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	api := httptest.NewServer(server.New(svc, roster, nil))
 	defer api.Close()
 	defer svc.Terminals().Shutdown(context.Background())

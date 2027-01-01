@@ -19,6 +19,26 @@ func (s *Server) localRoutes() {
 			handler(w, r)
 		})
 	}
+	route("GET /api/danger-mode", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": s.rooms.DangerMode()})
+	})
+	route("PATCH /api/danger-mode", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if !readInput(w, r, &in) {
+			return
+		}
+		if in.Enabled == nil {
+			collaborationError(w, room.ErrInvalid)
+			return
+		}
+		if err := s.rooms.SetDangerMode(*in.Enabled); err != nil {
+			collaborationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": *in.Enabled})
+	})
 	route("GET /api/rooms/{id}/messages/{mid}/attachments/{aid}", s.downloadAttachment)
 	route("GET /api/rooms/{id}/observer", func(w http.ResponseWriter, r *http.Request) {
 		result, err := s.rooms.Observation(r.PathValue("id"))

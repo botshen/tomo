@@ -38,6 +38,9 @@ func (s *Service) SetCodexSandbox(ctx context.Context, id, mode, expectedDir str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.rooms[id]
+	if current.DangerMode {
+		return model.Room{}, ErrDenied
+	}
 	if s.active[id] > 0 || current.WorkDir != rm.WorkDir || current.ProjectAccess && s.projectBusyLocked(rm.WorkDir) {
 		return model.Room{}, ErrRoomBusy
 	}

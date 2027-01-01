@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ type chatCall struct {
 }
 
 type chatStream struct {
+	counts   tokenCounts
 	calls    []chatCall
 	text     strings.Builder
 	tokens   int
@@ -101,19 +103,19 @@ func (s *chatStream) read(body io.Reader, ollama bool, emit func(Chunk)) error {
 				Delta  chatDelta `json:"delta"`
 				Finish string    `json:"finish_reason"`
 			} `json:"choices"`
-			Usage struct {
-				Tokens int `json:"completion_tokens"`
-			} `json:"usage"`
-			Message   chatDelta       `json:"message"`
-			EvalCount int             `json:"eval_count"`
-			Error     json.RawMessage `json:"error"`
-			Done      bool            `json:"done"`
+			Usage      *apiCounts      `json:"usage"`
+			Message    chatDelta       `json:"message"`
+			PromptEval *int            `json:"prompt_eval_count"`
+			EvalCount  *int            `json:"eval_count"`
+			Error      json.RawMessage `json:"error"`
+			Done       bool            `json:"done"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			return fmt.Errorf("模型的流式响应不完整: %w", err)
 		}
 		if len(ev.Error) > 0 && string(ev.Error) != "null" && string(ev.Error) != `""` {
-			return errors.New(truncate(string(ev.Error), 600))
+			issue := textIssue(strings.ToLower(string(ev.Error)))
+			return &providerError{Failure{Issue: issue}, errors.New(IssueText(issue))}
 		}
 		d := ev.Message
 		if len(ev.Choices) > 0 {
@@ -125,7 +127,14 @@ func (s *chatStream) read(body io.Reader, ollama bool, emit func(Chunk)) error {
 				return fmt.Errorf("模型提前结束: %s", ev.Choices[0].Finish)
 			}
 		}
-		actual = max(actual, ev.Usage.Tokens, ev.EvalCount)
+		if ollama && ev.Done {
+			s.counts = tokenCounts{Input: ev.PromptEval, Output: ev.EvalCount}
+		} else if ev.Usage != nil {
+			s.counts = ev.Usage.tokens()
+		}
+		if s.counts.Output != nil {
+			actual = max(actual, *s.counts.Output)
+		}
 		if d.Reasoning != "" || d.Thinking != "" {
 			emit(Chunk{Stage: "思考中…", ThinkingDelta: d.Reasoning + d.Thinking})
 		}
@@ -148,7 +157,7 @@ func (s *chatStream) read(body io.Reader, ollama bool, emit func(Chunk)) error {
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	if !s.complete && len(s.calls) > 0 {
+	if !s.complete {
 		return io.ErrUnexpectedEOF
 	}
 	for _, c := range s.calls {
@@ -192,8 +201,23 @@ func chatRequest(ctx context.Context, url, model, key string, ollama bool, messa
 	return http.DefaultClient.Do(req)
 }
 
+// Only negotiate away tools when the server explicitly rejects the
+// capability. A schema error, authorization failure or echoed prompt
+// mentioning a tool must not trigger another POST.
+func unsupportedTools(body []byte) bool {
+	text := strings.ToLower(string(body))
+	for _, reason := range []string{"tools unsupported", "unsupported tools", "tools not supported", "tools are not supported", "does not support tools", "doesn't support tools", "tool use is not supported", "tool calling is not supported"} {
+		if strings.Contains(text, reason) {
+			return true
+		}
+	}
+	return false
+}
+
 func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.Time, url, id, key string, ollama bool) (Result, error) {
 	var messages []map[string]any
+	meter := usageMeter{tools: counter(0)}
+	promptBytes := 0
 	tokens := 0
 	maxRounds := 4
 	if req.Team != nil && req.Team.CanTerminal {
@@ -202,38 +226,48 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 	var progress []string
 	for round := 0; round < maxRounds; round++ {
 		if len(messages) == 0 {
-			messages = []map[string]any{
-				{"role": "system", "content": "You are " + req.Member.Alias + " in Tomo. Only call tools exposed by this API. If no tools are available, complete the assignment directly."},
-				chatUserMessage(req, ollama),
-			}
+			parts := splitPrompt(req, "")
+			system := joinPrompt("Only use available tools. If none, answer directly.", parts.rules)
+			parts.rules = ""
+			user := parts.render(req)
+			promptBytes = len(system) + len(user)
+			messages = []map[string]any{{"role": "system", "content": system}, chatInput(req, ollama, user)}
 		}
+		meter.bytes += promptBytes
 		res, err := chatRequest(ctx, url, id, key, ollama, messages, req.Team)
 		if err != nil {
-			return finishMetrics(start, tokens), err
+			// A response timeout is ambiguous: the server may already have
+			// accepted this POST. A failed dial is safe before any first turn.
+			var op *net.OpError
+			notSent := errors.As(err, &op) && op.Op == "dial"
+			return meter.finish(finishMetrics(start, tokens)), chatFailure(err, round, notSent)
 		}
 		if res.StatusCode >= 300 {
 			raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 			res.Body.Close()
-			if round == 0 && req.Team != nil && (res.StatusCode == 400 || res.StatusCode == 422) && strings.Contains(strings.ToLower(string(raw)), "tool") {
+			problem := httpFailure(res.StatusCode, raw, res.Header.Get("Retry-After"))
+			if f := Diagnose(problem); round == 0 && req.Team != nil && (res.StatusCode == 400 || res.StatusCode == 422) &&
+				f.Issue == "unknown" && f.RetryAfter == 0 && unsupportedTools(raw) {
 				req.Team = nil
 				messages = nil
 				emit(Chunk{Stage: "此模型不支持工具，正在直接回答…"})
 				continue
 			}
-			return finishMetrics(start, tokens), fmt.Errorf("API %d: %s", res.StatusCode, strings.TrimSpace(string(raw)))
+			return meter.finish(finishMetrics(start, tokens)), chatFailure(problem, round, true)
 		}
 		var stream chatStream
 		err = stream.read(res.Body, ollama, emit)
 		res.Body.Close()
 		tokens += stream.tokens
+		meter.add(stream.counts)
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
 		if err != nil || len(stream.calls) == 0 {
-			return finishMetrics(start, tokens), err
+			return meter.finish(finishMetrics(start, tokens)), chatFailure(err, round, false)
 		}
 		if req.Team == nil {
-			return finishMetrics(start, tokens), errors.New("当前会话未启用协作工具")
+			return meter.finish(finishMetrics(start, tokens)), errors.New("当前会话未启用协作工具")
 		}
 		if stream.text.Len() > 0 {
 			progress = append(progress, stream.text.String())
@@ -243,9 +277,10 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 		yield := false
 		for i, c := range stream.calls {
 			if err := ctx.Err(); err != nil {
-				return finishMetrics(start, tokens), err
+				return meter.finish(finishMetrics(start, tokens)), err
 			}
 			emit(Chunk{Stage: "正在联系同伴…"})
+			increment(&meter.tools)
 			receipt, callErr := req.Team.Invoke(c.name, []byte(c.args))
 			if callErr != nil {
 				receipt = callErr.Error()
@@ -263,10 +298,10 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 			replies = append(replies, map[string]any{"role": "tool", "tool_call_id": c.id, "tool_name": c.name, "content": receipt})
 		}
 		if yield {
-			return finishMetrics(start, tokens), nil
+			return meter.finish(finishMetrics(start, tokens)), nil
 		}
 		messages = append(messages, map[string]any{"role": "assistant", "content": stream.text.String(), "tool_calls": calls})
 		messages = append(messages, replies...)
 	}
-	return finishMetrics(start, tokens), errors.New("模型连续调用工具，已达到本轮上限")
+	return meter.finish(finishMetrics(start, tokens)), errors.New("模型连续调用工具，已达到本轮上限")
 }

@@ -48,6 +48,8 @@ type execution struct {
 	sources         []model.Reference
 	files           []model.Attachment
 	notes           []model.Message
+	admitted        []model.Message // updates in this turn, until prompt submission is known
+	backoff         bool
 	readyNotes      int // prefix to attach to the next available step
 	restartedNotes  int // of that prefix, updates which ended an active step
 	follow          string
@@ -110,6 +112,10 @@ func (s *Service) refreshLocked(e *execution, preview string) {
 	r.JobCount = len(r.Jobs) - e.jobStart
 	r.Total = len(e.wave) + r.JobCount
 	trackStatus(e)
+	if r.Status == model.RunQueued && e.backoff {
+		// A queued correction or peer question is an event, not a reconnect.
+		r.Activity = "retry"
+	}
 	rm.ActiveRuns = nil
 	rm.Status = "done"
 	if s.roomErrors[rm.ID] {
@@ -331,6 +337,9 @@ func (s *Service) submit(ctx context.Context, id, text, target, mode, runID stri
 }
 
 func (s *Service) scheduleLocked(e *execution, prompt, inputID string, included ...string) model.Message {
+	return s.scheduleTurnLocked(e, prompt, inputID, nil, included...)
+}
+func (s *Service) scheduleTurnLocked(e *execution, prompt, inputID string, resume *runtime.Continuation, included ...string) model.Message {
 	r, m := e.run, e.member
 	s.cancelCheckLocked(r.RoomID)
 	e.stream.reset()
@@ -361,7 +370,7 @@ func (s *Service) scheduleLocked(e *execution, prompt, inputID string, included 
 	// Snapshot the inputs before adding this turn's placeholder. Parallel
 	// placeholders are never a valid high-water mark for a warm conversation.
 	req := runtime.Request{Room: cloneRoom(s.rooms[r.RoomID]), Member: m, History: slices.Clone(s.messages[r.RoomID]),
-		Prompt: prompt, InputID: inputID, Included: included, References: slices.Clone(s.references[r.RoomID])}
+		Prompt: prompt, Continuation: resume, InputID: inputID, Included: included, References: slices.Clone(s.references[r.RoomID])}
 	if prev := s.runs[r.FollowsID]; prev != nil && prev.RoomID == r.RoomID && prev.MemberID == m.ID && prev.Status == model.RunDone && prev.ProjectDir == r.ProjectDir {
 		req.Following = []string{prev.InputID, prev.MessageID}
 	}
@@ -372,10 +381,12 @@ func (s *Service) scheduleLocked(e *execution, prompt, inputID string, included 
 	}
 	req.Room.Delegated = req.Room.Delegated || r.ParentID != "" || r.AnalysisOnly
 	req.Room.SharedTools = req.Room.SharedTools && !r.AnalysisOnly
+	req.Room.DangerMode = req.Room.DangerMode && !r.AnalysisOnly
+	if req.Room.DangerMode {
+		req.Room.CodexSandbox, req.Room.CodexWrite = "full", true
+	}
 	req.WritableCopy = e.copyAllowed && !r.AnalysisOnly && s.copyAllowedLocked(req.Room, m)
-	e.steering = make(chan runtime.Steering, maxFeedback)
-	req.Steering = e.steering
-	req.OnSteered = func(id string) { s.ackSteer(msg.RunID, msg.ID, id) }
+	s.bindAttemptLocked(e, &req, msg)
 	ctx, cancel := context.WithCancel(e.ctx)
 	e.cancel = cancel
 	// Reserve immediately when possible, but never wait under Service.mu.
@@ -402,6 +413,14 @@ func (s *Service) scheduleLocked(e *execution, prompt, inputID string, included 
 	return msg
 }
 
+// Attempts reuse one visible message, but never reuse a callback capability.
+func (s *Service) bindAttemptLocked(e *execution, req *runtime.Request, msg model.Message) {
+	ch := make(chan runtime.Steering, maxFeedback)
+	e.steering = ch
+	req.Steering = ch
+	req.OnSteered = func(id string) { s.ackSteer(msg.RunID, msg.ID, id, ch) }
+}
+
 func (s *Service) execute(ctx context.Context, req runtime.Request, msg model.Message, reserved bool) {
 	if !reserved {
 		select {
@@ -411,58 +430,102 @@ func (s *Service) execute(ctx context.Context, req runtime.Request, msg model.Me
 		case s.slots <- struct{}{}:
 		}
 	}
-	defer func() { <-s.slots }()
-	s.mu.Lock()
-	e := s.live[msg.RunID]
-	if e == nil || e.run.MessageID != msg.ID {
-		s.mu.Unlock()
-		return
-	}
-	if ctx.Err() != nil {
-		s.mu.Unlock()
-		s.finishStep(msg, runtime.Result{}, ctx.Err())
-		return
-	}
 	stepCtx, progress, cancel := stepContext(ctx, stepIdle, stepLimit)
 	defer cancel()
+	for retry := false; ; retry = true {
+		result, err := s.attempt(stepCtx, &req, msg, progress, retry)
+		<-s.slots
+		if cause := context.Cause(stepCtx); cause != nil {
+			s.finishStep(msg, result, cause)
+			return
+		}
+		var wait time.Duration
+		if err != nil {
+			wait = s.retryDelay(msg, err)
+		}
+		if wait == 0 {
+			s.finishStep(msg, result, err)
+			return
+		}
+		select {
+		case <-stepCtx.Done():
+			s.finishStep(msg, runtime.Result{}, context.Cause(stepCtx))
+			return
+		case <-time.After(wait):
+		}
+		select {
+		case <-stepCtx.Done():
+			s.finishStep(msg, runtime.Result{}, context.Cause(stepCtx))
+			return
+		case s.slots <- struct{}{}:
+		}
+	}
+}
+
+func (s *Service) attempt(ctx context.Context, req *runtime.Request, msg model.Message, progress func(), retry bool) (runtime.Result, error) {
+	s.mu.Lock()
+	e := s.live[msg.RunID]
+	if e == nil || e.run.MessageID != msg.ID || ctx.Err() != nil {
+		s.mu.Unlock()
+		return runtime.Result{}, context.Canceled
+	}
+	if retry {
+		e.sealed, e.backoff = false, false
+		e.readyNotes = len(e.notes)
+		s.bindAttemptLocked(e, req, msg)
+		for _, note := range e.admitted {
+			s.markDeliveryLocked(e.run.ID, note, note.Delivery)
+		}
+		m := s.messageLocked(msg.RoomID, msg.ID)
+		if e.readyNotes != 0 {
+			// The empty placeholder predates messages that will be included
+			// in this answer. Keep one ID and the same order after reload.
+			rows := s.messages[msg.RoomID]
+			if i := slices.IndexFunc(rows, func(row model.Message) bool { return row.ID == msg.ID }); i >= 0 && i < len(rows)-1 {
+				next := *m
+				next.CreatedAt = time.Now()
+				copy(rows[i:], rows[i+1:])
+				rows[len(rows)-1] = next
+				m = &rows[len(rows)-1]
+			}
+		}
+		m.Stage = "正在重新连接…"
+		s.emitMessageLocked(*m)
+	}
 	e.progress = progress
 	e.run.Status = model.RunRunning
 	attached := e.readyNotes > 0
-	s.attachNotesLocked(e, &req)
-	files, prior := turnAttachments(&req, e.run, s.runs[cmp.Or(e.run.ResumedFrom, e.run.RetryOf)])
+	s.attachNotesLocked(e, req)
+	req.Attachments, req.OmittedFiles = nil, 0
+	files, prior := turnAttachments(req, e.run, s.runs[cmp.Or(e.run.ResumedFrom, e.run.RetryOf)])
 	e.files, req.PreviousFiles = files, prior
-	e.sources = runtime.DelegationSources(req)
+	e.sources = runtime.DelegationSources(*req)
 	req.Team = s.toolsLocked(e)
 	sourceReview := e.check != nil && e.check.Phase == "review" && e.check.Basis == "source"
-	s.refreshLocked(e, "")
+	preview := ""
+	if retry {
+		preview = "正在重新连接…"
+	}
+	s.refreshLocked(e, preview)
 	if attached {
 		s.saveLocked()
 	}
 	s.mu.Unlock()
 
-	if err := s.prepareCopy(stepCtx, &req, msg); err != nil {
-		if cause := context.Cause(stepCtx); cause != nil {
-			err = cause
-		}
-		s.finishStep(msg, runtime.Result{}, err)
-		return
+	if err := s.prepareCopy(ctx, req, msg); err != nil {
+		return runtime.Result{}, runtime.SetupError(err)
 	}
-	if err := s.prepareAttachments(&req, files); err != nil {
-		s.finishStep(msg, runtime.Result{}, err)
-		return
+	if err := s.prepareAttachments(req, files); err != nil {
+		return runtime.Result{}, runtime.SetupError(err)
 	}
-	result, err := s.checkedRun(stepCtx, req, msg, sourceReview)
-	if cause := context.Cause(stepCtx); cause != nil {
-		err = cause
-	}
-	s.finishStep(msg, result, err)
+	return s.checkedRun(ctx, *req, msg, sourceReview)
 }
 
-func (s *Service) streamChunk(key model.Message, ch runtime.Chunk) {
+func (s *Service) streamChunk(key model.Message, attempt <-chan runtime.Steering, ch runtime.Chunk) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.live[key.RunID]
-	if e == nil || e.run.MessageID != key.ID || e.run.Status != model.RunRunning || e.stopping || e.interrupt || e.transfer != nil && e.transfer.requester == "" {
+	if e == nil || e.sealed || e.steering != attempt || e.run.MessageID != key.ID || e.run.Status != model.RunRunning || e.stopping || e.interrupt || e.transfer != nil && e.transfer.requester == "" {
 		return
 	}
 	m := s.messageLocked(key.RoomID, key.ID)
@@ -498,6 +561,24 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 	if e == nil || e.run.MessageID != key.ID || e.cancel == nil {
 		return
 	}
+	failure := runtime.Diagnose(err)
+	if failure.BeforeWork || e.backoff {
+		// Revoke provisional delivery when the turn never started. A safe
+		// handoff will attach these notes, otherwise completion cancels them.
+		for _, note := range e.admitted {
+			s.markDeliveryLocked(e.run.ID, note, "queued")
+		}
+		e.notes = append(e.admitted, e.notes...)
+	} else if err == nil {
+		// A prompt assembled locally is not proof that a peer's reply
+		// reached the model. Only acknowledge a completed delivery.
+		for _, note := range e.admitted {
+			if note.AuthorKind == "relay" && note.InReplyTo != "" {
+				milestone(e.run, "peer_reply", note.AuthorName)
+			}
+		}
+	}
+	e.admitted, e.backoff = nil, false
 	e.stream.reset()
 	e.cancel()
 	e.cancel = nil
@@ -505,7 +586,9 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 	e.grant = ""
 	m := s.messageLocked(key.RoomID, key.ID)
 	m.Stage = ""
+	receiptOnly := false
 	m.ElapsedMS, m.TPS = result.ElapsedMS, result.TPS
+	m.Usage = result.Usage
 	if result.CompletionTokens > 0 {
 		m.CompletionTokens = result.CompletionTokens
 	}
@@ -551,6 +634,9 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 			}
 			m.Status, m.Error = model.StatusError, problem
 			e.run.Issue = "evidence"
+			if failure.Issue != "" && failure.Issue != "unknown" {
+				e.run.Issue = failure.Issue
+			}
 			e.run.Verdict = "blocked"
 		}
 	case err != nil:
@@ -575,11 +661,18 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 			m.Content = fmt.Sprintf("已发出 %d 项协作请求。", len(e.wave))
 		}
 		if m.Content == "" && len(e.calls) > 0 {
+			receiptOnly = true
 			m.Content = "已发送协作消息。"
 		}
 		if strings.TrimSpace(m.Content) == "" {
 			m.Status, m.Error = model.StatusError, "模型没有返回可用的回复"
 		}
+	}
+	if m.Status == model.StatusError {
+		if failure.Issue == "" {
+			failure.Issue = diagnosis(m.Error)
+		}
+		m.TaskIssue = failure.Issue
 	}
 	s.emitMessageLocked(*m)
 	r := e.run
@@ -589,6 +682,8 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 		// Carry only the provider's public output. A second correction can
 		// arrive before the restarted turn has produced any new text.
 		e.pendingAnswer = cmp.Or(strings.TrimSpace(m.Progress+"\n"+m.Content), e.pendingAnswer)
+	} else if receiptOnly {
+		e.pendingAnswer = ""
 	} else {
 		e.pendingAnswer = m.Content
 	}
@@ -610,8 +705,10 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 		s.completeLocked(e, model.RunError, "", m.Error)
 	case m.Status == model.StatusCancelled:
 		s.abortLocked(e)
-	case m.Status == model.StatusError && len(e.wave) == 0 && len(r.Jobs) == e.jobStart && len(e.notes) == 0 && !e.reviewPending && r.Question == "" && r.AwaitingPeer == "":
-		if !s.recoverStepLocked(e, m.Error) {
+	case m.Status == model.StatusError && len(e.wave) == 0 && len(r.Jobs) == e.jobStart && r.Question == "" && r.AwaitingPeer == "":
+		// A queued peer question is not a request to repeat a failed call.
+		// Completion cancels undelivered notes and wakes waiting peers.
+		if !s.recoverStepLocked(e, failure) {
 			s.completeLocked(e, model.RunError, "", m.Error)
 		}
 	case r.Question != "" && e.answered:

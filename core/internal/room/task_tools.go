@@ -72,6 +72,19 @@ func (s *Service) taskToolLocked(caller *model.Run, raw json.RawMessage) (string
 		reply = map[string]any{"auto_resume": caller.AutoResume}
 	} else if args.AutoResume != nil {
 		return "", ErrInvalid
+	} else if args.Action == "sources" {
+		e := s.live[caller.ID]
+		if e == nil || args.RunID != "" || args.RunIDs != nil || args.View != "" || caller.Phase != "" {
+			return "", ErrDenied
+		}
+		// Exactly the immutable per-step selection window, never a room history query.
+		previews := slices.Clone(e.sources)
+		for i, src := range previews {
+			previews[i].RoomID = ""
+			previews[i].Text = truncateRunes(src.Text, 120)
+			previews[i].Truncated = src.Truncated || src.Text != previews[i].Text
+		}
+		reply = map[string]any{"sources": previews}
 	} else if args.Action == "results" {
 		if caller.ParentID != "" || args.RunIDs != nil || args.View != "" {
 			return "", ErrDenied
@@ -92,7 +105,7 @@ func (s *Service) taskToolLocked(caller *model.Run, raw json.RawMessage) (string
 		if previous == nil {
 			return "", ErrRunNotFound
 		}
-		reply = map[string]any{"run_id": previous.ID, "title": previous.Title, "output": s.resultsLocked(previous.Children) + jobResults(previous.Jobs)}
+		reply = map[string]any{"run_id": previous.ID, "title": previous.Title, "participation": s.participationLocked(previous.Children), "output": s.resultsLocked(previous.Children) + jobResults(previous.Jobs)}
 	} else if args.RunIDs != nil {
 		if args.Action != "open" || args.RunID != "" || len(args.RunIDs) > maxBatch {
 			return "", ErrInvalid
@@ -162,13 +175,16 @@ func (s *Service) taskToolLocked(caller *model.Run, raw json.RawMessage) (string
 		case "inspect":
 			// Only authored, user-visible progress or results. No transcript,
 			// references, tool data or model reasoning.
-			text := cmp.Or(r.Error, r.Result)
+			text := r.Result
+			if failed(r) {
+				text = taskProblem(r)
+			}
 			if !r.Status.Terminal() {
 				if msg := s.messageLocked(r.RoomID, r.MessageID); msg != nil {
 					text = cmp.Or(msg.Content, msg.Progress)
 				}
 			}
-			reply = map[string]any{"run": r.RunSummary, "events": r.Events, "checkpoint": r.Checkpoint, "evidence": r.Evidence, "output": truncateRunes(text, 8000), "complete": r.Status.Terminal()}
+			reply = map[string]any{"run": r.RunSummary, "participation": s.participationLocked([]string{r.ID})[0], "events": r.Events, "checkpoint": r.Checkpoint, "evidence": r.Evidence, "output": truncateRunes(text, 8000), "complete": r.Status.Terminal()}
 		case "open":
 			if !validView(args.View) {
 				return "", ErrInvalid

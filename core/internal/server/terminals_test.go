@@ -19,6 +19,9 @@ import (
 func TestNativeTerminalBoundary(t *testing.T) {
 	calls := make(bridge, 8)
 	svc := room.NewService("", calls)
+	if err := svc.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	rm := svc.CreateRoom("Local", []model.Member{{Alias: "A"}}, t.TempDir())
 	api := New(svc, nil, nil)
 	makeRequest := func(method, path, body string) *http.Request {

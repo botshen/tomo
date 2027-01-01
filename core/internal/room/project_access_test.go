@@ -2,6 +2,8 @@ package room
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -237,4 +239,95 @@ func TestDeniedReadOnlyWorkCannotBeReissuedWithBroaderAuthority(t *testing.T) {
 	}
 	newLead.answer("ok")
 	awaitRun(t, s, newLead.Team.RunID, false)
+}
+
+func TestDangerModeGlobalOverrideAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	s := NewService(dir, nil)
+	a := s.CreateRoom("A", nil, t.TempDir())
+	b := s.CreateRoom("B", nil, "")
+	if !s.DangerMode() || !a.SharedTools || !b.DangerMode || !s.Terminals().Allowed(b.ID) {
+		t.Fatal("missing default access")
+	}
+	if err := s.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectAccess(a.ID, a.WorkDir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTerminalPolicy(a.ID, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetCodexSandbox(t.Context(), b.ID, "read-only", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDangerMode(true); err != nil {
+		t.Fatal(err)
+	}
+	s = NewService(dir, nil)
+	current, _ := s.GetRoom(b.ID)
+	if !current.SharedTools || !s.Terminals().Allowed(b.ID) || s.terminalAsk[a.ID] {
+		t.Fatal("global override not applied")
+	}
+	if err := s.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
+	s = NewService(dir, nil)
+	current, _ = s.GetRoom(b.ID)
+	if s.DangerMode() || current.SharedTools || current.CodexSandbox != "read-only" || s.Terminals().Allowed(b.ID) || !s.terminalAsk[a.ID] {
+		t.Fatal("previous policy lost")
+	}
+}
+
+func TestDangerModeDelegation(t *testing.T) {
+	s, rm, calls := setupTeam(t)
+	if err := s.SetDangerMode(true); err != nil {
+		t.Fatal(err)
+	}
+	lead := sendLead(t, s, rm, calls)
+	defer s.Shutdown(t.Context())
+	if err := s.SetDangerMode(false); !errors.Is(err, ErrRoomBusy) {
+		t.Fatal("changed live access", err)
+	}
+	assign := func(parent invocation, args string) invocation {
+		t.Helper()
+		if _, err := parent.Team.Invoke("tomo_delegate", []byte(args)); err != nil {
+			t.Fatal(err)
+		}
+		return calls.next(t)
+	}
+	child := assign(lead, `{"tasks":[{"member":"A","prompt":"implement"}]}`)
+	nested := assign(child, `{"tasks":[{"member":"B","prompt":"test"}]}`)
+	for _, step := range []invocation{lead, child, nested} {
+		if !step.Room.DangerMode || !step.Room.SharedTools || !step.Team.CanTerminal || step.Room.CodexSandbox != "full" {
+			t.Fatal("inconsistent access", step.Member.Alias)
+		}
+		if _, err := step.Team.Invoke("tomo_terminal", []byte(`{"action":"list"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	review := assign(nested, `{"tasks":[{"member":"A","prompt":"review","read_only":true}]}`)
+	if review.Room.DangerMode || review.Room.SharedTools || review.Team.CanTerminal {
+		t.Fatal("read-only bypass")
+	}
+}
+
+func TestDangerModeUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	legacy := []byte(`{"rooms":[{"id":"old","codex_sandbox":"read-only","members":[]}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(dir, nil)
+	old, ok := s.GetRoom("old")
+	if !ok || !old.DangerMode || !old.SharedTools || !s.Terminals().Allowed("old") {
+		t.Fatal("legacy room missing global access")
+	}
+	if err := s.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
+	old, _ = NewService(dir, nil).GetRoom("old")
+	if old.DangerMode || old.SharedTools || old.CodexSandbox != "read-only" {
+		t.Fatal("legacy policy lost")
+	}
 }

@@ -111,7 +111,9 @@ func imageDataURL(mime string, data []byte) string {
 }
 
 func chatUserMessage(req Request, ollama bool) map[string]any {
-	prompt := buildPrompt(req)
+	return chatInput(req, ollama, buildPrompt(req))
+}
+func chatInput(req Request, ollama bool, prompt string) map[string]any {
 	user := map[string]any{"role": "user", "content": prompt}
 	var images [][]byte
 	parts := []map[string]any{{"type": "text", "text": prompt}}
@@ -137,7 +139,10 @@ func chatUserMessage(req Request, ollama bool) map[string]any {
 // Claude accepts structured input through stdin. Never pass base64 as a
 // process argument or mix it with plain conversation text.
 func claudeMessage(req Request) ([]byte, error) {
-	parts := []map[string]any{{"type": "text", "text": buildPrompt(req)}}
+	return claudeInput(req, buildPrompt(req))
+}
+func claudeInput(req Request, prompt string) ([]byte, error) {
+	parts := []map[string]any{{"type": "text", "text": prompt}}
 	for _, a := range req.Attachments {
 		kind := "image"
 		if a.Type == "application/pdf" {

@@ -24,6 +24,8 @@ func TestCodexProcessHelper(t *testing.T) {
 	ready := false
 	count := 0
 	var first string
+	native := os.Getenv("TOMO_TEST_CONTEXT") == "1"
+	var steps int
 	send := func(method, thread, text string) {
 		fmt.Printf(`{"method":"%s","params":{"threadId":"%s","delta":"%s","turn":{"status":"completed"}}}`+"\n", method, thread, text)
 	}
@@ -37,8 +39,10 @@ func TestCodexProcessHelper(t *testing.T) {
 			ID     int
 			Method string
 			Params struct {
-				ThreadID, TurnID string
-				Input            []struct{ Text string }
+				ThreadID, TurnID      string
+				DeveloperInstructions string
+				AdditionalContext     map[string]contextEntry
+				Input                 []struct{ Text string }
 			}
 		}
 		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
@@ -47,18 +51,38 @@ func TestCodexProcessHelper(t *testing.T) {
 		reply := func(result string) { fmt.Printf(`{"id":%d,"result":%s}`+"\n", msg.ID, result) }
 		switch msg.Method {
 		case "initialize":
-			reply("{}")
+			if native {
+				reply(`{"userAgent":"tomo/0.180.0"}`)
+			} else {
+				reply("{}")
+			}
 		case "initialized":
 			ready = true
 		case "thread/start":
 			if !ready {
 				os.Exit(3)
 			}
+			if native && (!strings.Contains(msg.Params.DeveloperInstructions, "tomo_delegate") || strings.Contains(msg.Params.DeveloperInstructions, "Alice")) {
+				os.Exit(20)
+			}
 			count++
 			reply(fmt.Sprintf(`{"thread":{"id":"thread%d"}}`, count))
 		case "turn/start":
 			text := msg.Params.Input[0].Text
 			id := msg.Params.ThreadID
+			if native {
+				steps++
+				roster := msg.Params.AdditionalContext["tomo-team"]
+				if text != "hi" || count != 1 || (steps == 2 && msg.Params.AdditionalContext != nil) || (steps != 2 && (roster.Kind != "untrusted" || !strings.Contains(roster.Value, "Alice"))) {
+					os.Exit(21)
+				}
+				for range 2 {
+					fmt.Printf(`{"method":"thread/tokenUsage/updated","params":{"threadId":"%s","tokenUsage":{"total":{"inputTokens":%d,"cachedInputTokens":0,"outputTokens":%d}}}}`+"\n", id, steps*25, steps*5)
+				}
+				if steps == 2 {
+					fmt.Printf(`{"method":"item/completed","params":{"threadId":"%s","item":{"type":"contextCompaction","id":"compact"}}}`+"\n", id)
+				}
+			}
 			if strings.Contains(text, "evict") {
 				fmt.Printf(`{"id":%d,"error":{"message":"evicted"}}`+"\n", msg.ID)
 				continue
@@ -179,5 +203,23 @@ func TestCodexRPCTimeoutRemovesPending(t *testing.T) {
 	_, err := c.call(ctx, "stall", nil)
 	if !errors.Is(err, context.DeadlineExceeded) || len(c.pending) != 0 {
 		t.Fatalf("pending timeout: %v", err)
+	}
+}
+
+func TestCodexNativeContextAcrossCompaction(t *testing.T) {
+	t.Setenv("TOMO_TEST_CONTEXT", "1")
+	c := testCodexProcess(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := Request{Prompt: "hi", Team: &Team{CanDelegate: true, Members: []string{"Alice"}}}
+	for i := 1; i <= 3; i++ {
+		r, err := c.RunTurn(ctx, req, func(Chunk) {})
+		if err != nil {
+			t.Fatal(i, err)
+		}
+		u := r.Usage
+		if u == nil || *u.InputTokens != 25 || *u.OutputTokens != 5 || *u.CacheReadTokens != 0 || (i == 2) != (u.PromptBytes == 2) || (i == 2) != (u.Compactions != nil) {
+			t.Fatal(i, u)
+		}
 	}
 }

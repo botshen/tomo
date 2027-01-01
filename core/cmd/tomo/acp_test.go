@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,12 +55,18 @@ func TestRegisteredACPWorkflow(t *testing.T) {
 	}
 	cp := catalog[0]
 	svc := room.NewService(dir, runtime.NewMultiRunner(store))
+	if err := svc.SetDangerMode(false); err != nil {
+		t.Fatal(err)
+	}
 	api := httptest.NewServer(server.New(svc, agents.NewStore(dir), store))
 	defer api.Close()
 	defer svc.Terminals().Shutdown(context.Background())
 	t.Setenv("TOMO_API_URL", api.URL)
 	rm := svc.CreateRoom("测试", []model.Member{{Alias: "owner", Engine: cp.Engine, Model: cp.Model, EndpointID: cp.EndpointID}}, dir)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	// The first local fixture starts with no catalogue, even though it
+	// echoes a current model. Only a new process after backoff is ready.
+	t.Setenv("TEST_TOMO_FIRST_ACP_SESSION", filepath.Join(dir, "first-session"))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, replies, err := svc.SendMessage(ctx, rm.ID, "fixture-start", rm.StewardID)
 	if err != nil || len(replies) != 1 {
@@ -82,6 +89,25 @@ func TestRegisteredACPWorkflow(t *testing.T) {
 			t.Log(r.Status, r.Title, r.Error, r.Result)
 		}
 		t.Fatal("no ACP join", err)
+	}
+	if done.Recoveries != 1 || !slices.ContainsFunc(done.Events, func(event model.Activity) bool {
+		return event.Kind == "retry" && event.Detail == "catalog"
+	}) {
+		t.Fatal("expected one pre-prompt catalogue recovery before delegation")
+	}
+	// Exercise the same registered program with global access. The fixture
+	// checks ACP permission selection without executing a command.
+	if err := svc.SetDangerMode(true); err != nil {
+		t.Fatal(err)
+	}
+	openRoom := svc.CreateRoom("shared", rm.Members, dir)
+	_, shared, err := svc.SendMessage(ctx, openRoom.ID, "fixture-shared", openRoom.StewardID)
+	if err != nil || len(shared) != 1 {
+		t.Fatal("shared request", err)
+	}
+	result, err := svc.WaitRun(ctx, shared[0].RunID, false)
+	if err != nil || result.Result != "execution allowed" {
+		t.Fatal("global ACP permission missing", err)
 	}
 	remove := exec.CommandContext(t.Context(), binary, "acp", "remove", "stage")
 	if err := remove.Run(); err != nil {
@@ -121,6 +147,7 @@ func TestLocalACPFixture(t *testing.T) {
 	enc := json.NewEncoder(os.Stdout)
 	dec := json.NewDecoder(os.Stdin)
 	var bridge mcpFixtureServer
+	emptyCatalog := false
 	for {
 		var req struct {
 			ID     int
@@ -134,6 +161,9 @@ func TestLocalACPFixture(t *testing.T) {
 		if dec.Decode(&req) != nil {
 			os.Exit(0)
 		}
+		if emptyCatalog {
+			os.Exit(12) // no model or prompt RPC is valid in this session
+		}
 		result := map[string]any{}
 		switch req.Method {
 		case "initialize":
@@ -145,6 +175,15 @@ func TestLocalACPFixture(t *testing.T) {
 			bridge = req.Params.MCPServers[0]
 			// Independent processes intentionally choose the same session ID.
 			result["sessionId"] = "fixed"
+			if path := os.Getenv("TEST_TOMO_FIRST_ACP_SESSION"); path != "" {
+				if err := os.Mkdir(path, 0700); err == nil {
+					emptyCatalog = true
+					result["configOptions"] = []any{map[string]any{"id": "model", "currentValue": "configured", "options": []any{}}}
+					break
+				} else if !os.IsExist(err) {
+					os.Exit(13)
+				}
+			}
 			result["configOptions"] = []any{
 				map[string]any{"id": "language_model", "category": "model", "currentValue": "other"},
 				map[string]any{"id": "boolean", "currentValue": false},
@@ -157,12 +196,18 @@ func TestLocalACPFixture(t *testing.T) {
 			if req.Params.SessionID != "fixed" || len(req.Params.Prompt) != 1 {
 				os.Exit(5)
 			}
-			if !checkPermission(enc, dec, "execute", "cancelled") || !checkPermission(enc, dec, "read", "selected") {
+			text := req.Params.Prompt[0].Text
+			want := "cancelled"
+			if strings.Contains(text, "fixture-shared") {
+				want = "selected"
+			}
+			if !checkPermission(enc, dec, "execute", want) || !checkPermission(enc, dec, "read", "selected") {
 				os.Exit(6)
 			}
-			text := req.Params.Prompt[0].Text
 			answer := "unexpected request"
 			switch {
+			case strings.Contains(text, "fixture-shared"):
+				answer = "execution allowed"
 			case strings.Contains(text, "result-seven") && strings.Contains(text, "result-nine"):
 				answer = "ACP joined 63"
 			case strings.Contains(text, "human-says-nine"):
