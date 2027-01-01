@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -19,9 +20,12 @@ import (
 // shell output or file content in Tomo. Git only enumerates names and index
 // entries here. No staging, filters, hooks, checkout or diff drivers.
 type ProofState struct {
+	Head  string
 	Sum   [32]byte
 	Files int
 }
+
+func (p ProofState) Hex() string { return hex.EncodeToString(p.Sum[:]) }
 
 const maxSourceBytes = 256 << 20
 
@@ -43,6 +47,7 @@ func Measure(ctx context.Context, dir string, citations []model.Evidence) (Proof
 	if err != nil {
 		return state, ErrProject
 	}
+	state.Head = strings.TrimSpace(string(head))
 	index, err := git(ctx, dir, "", 8<<20, "ls-files", "--stage", "-z")
 	if err != nil {
 		return state, err

@@ -15,6 +15,7 @@ type participation struct {
 	RunID       string          `json:"run_id"`
 	Member      string          `json:"member"`
 	Status      model.RunStatus `json:"status"`
+	Outcome     string          `json:"outcome,omitempty"`
 	Returned    bool            `json:"returned"`
 	Issue       string          `json:"issue,omitempty"`
 	Prior       string          `json:"prior_member,omitempty"`
@@ -25,13 +26,49 @@ type participation struct {
 	Incomplete  bool            `json:"incomplete,omitempty"`
 }
 
+// Host-adjudicated terminal outcome: model text is only a candidate; the host
+// settles done / failed / needs_verification / cancelled from run state, jobs,
+// child runs, and proof freshness.
+func adjudicateOutcome(r *model.Run, repairs *repairIndex) string {
+	if r == nil || !r.Status.Terminal() {
+		return ""
+	}
+	if r.Status == model.RunCancelled {
+		return "cancelled"
+	}
+	if failed(r) {
+		if repairs != nil && repairs.attempt(r) == recovered {
+			return "done"
+		}
+		if r.Status == model.RunInterrupted {
+			return "needs_verification"
+		}
+		return "failed"
+	}
+	for _, j := range r.Jobs {
+		if j.Status == "error" || (j.Status == "done" && j.ExitCode != 0) {
+			return "failed"
+		}
+		if j.Status != "done" {
+			return "needs_verification"
+		}
+	}
+	if unresolvedReview(r) || r.ProofStale || strings.TrimSpace(r.Result) == "" {
+		return "needs_verification"
+	}
+	if repairs != nil && repairs.attempt(r) != recovered {
+		return "needs_verification"
+	}
+	return "done"
+}
+
 func (s *Service) participationLocked(ids []string) []participation {
 	receipts := make([]participation, 0, len(ids))
 	repairs := s.repairsLocked()
 	for _, id := range ids {
 		r := s.runs[id]
 		if r == nil {
-			receipts = append(receipts, participation{RunID: id, Member: id, Issue: "unknown"})
+			receipts = append(receipts, participation{RunID: id, Member: id, Outcome: "failed", Issue: "unknown"})
 			continue
 		}
 		// Count work, not attempts. Only collapse a validated replacement
@@ -41,13 +78,14 @@ func (s *Service) participationLocked(ids []string) []participation {
 				continue
 			}
 		}
-		item := participation{RunID: id, Member: r.Alias, Status: r.Status, Issue: r.Issue,
+		outcome := adjudicateOutcome(r, repairs)
+		item := participation{RunID: id, Member: r.Alias, Status: r.Status, Outcome: outcome, Issue: r.Issue,
 			Prior: r.PriorAlias, Recoveries: r.Recoveries, RetryOf: r.RetryOf, ReplacedBy: r.ReplacedBy,
 			Returned: r.Status == model.RunDone && strings.TrimSpace(r.Result) != ""}
 		if old := s.runs[r.RetryOf]; old != nil && old.ReplacedBy == id && old.Alias != r.Alias && item.Prior == "" {
 			item.Prior = old.Alias
 		}
-		item.Incomplete = item.Returned && repairs.attempt(r) != recovered
+		item.Incomplete = item.Returned && outcome != "done"
 		for _, event := range r.Events {
 			if event.Kind == "peer_reply" && event.Alias == r.Alias && !slices.Contains(item.RepliesFrom, event.Detail) {
 				item.RepliesFrom = append(item.RepliesFrom, event.Detail)
@@ -87,7 +125,16 @@ func writeParticipation(out *strings.Builder, batch []participation) {
 		return
 	}
 	var returned, missing, exchanges []string
+	var doneCount, verifyCount, failedCount int
 	for _, p := range batch {
+		switch p.Outcome {
+		case "done":
+			doneCount++
+		case "needs_verification":
+			verifyCount++
+		case "failed":
+			failedCount++
+		}
 		name := p.Member
 		if p.Prior != "" {
 			name += "（接手 " + p.Prior + "）"
@@ -96,7 +143,7 @@ func writeParticipation(out *strings.Builder, batch []participation) {
 		}
 		if p.Returned {
 			if p.Incomplete {
-				name += "（有未核实项）"
+				name += "（待核实）"
 			}
 			returned = append(returned, name)
 		} else {
@@ -106,7 +153,7 @@ func writeParticipation(out *strings.Builder, batch []participation) {
 			exchanges = append(exchanges, who+" → "+p.Member)
 		}
 	}
-	fmt.Fprintf(out, "\n[协作回执 · 收到 %d/%d 份结果]", len(returned), len(batch))
+	fmt.Fprintf(out, "\n[协作回执 · 收到 %d/%d 份结果 | 宿主裁定：完成 %d / 待核实 %d / 失败 %d]", len(returned), len(batch), doneCount, verifyCount, failedCount)
 	if len(returned) != 0 {
 		out.WriteString("\n已返回：" + strings.Join(returned, "、"))
 	}
@@ -116,5 +163,5 @@ func writeParticipation(out *strings.Builder, batch []participation) {
 	if len(exchanges) != 0 {
 		out.WriteString("\n已送达的同伴答复：" + strings.Join(exchanges, "、"))
 	}
-	out.WriteString("\n独立结果不代表互相讨论或达成共识。仅根据实际答复归属观点。\n")
+	out.WriteString("\n模型自述仅作候选内容，以宿主裁定、证据与命令退出码为准。独立结果不代表互相讨论或达成共识。仅根据实际答复归属观点。\n")
 }

@@ -211,7 +211,7 @@ func TestDeniedReadOnlyWorkCannotBeReissuedWithBroaderAuthority(t *testing.T) {
 			t.Fatal("broader assignment accepted", err)
 		}
 	}
-	if _, err := joined.Team.Invoke("tomo_delegate", []byte(`{"tasks":[{"member":"B","read_only":true,"prompt":"unrelated analysis"}]}`)); err != nil {
+	if _, err := joined.Team.Invoke("tomo_delegate", []byte(`{"synthesize":true,"tasks":[{"member":"B","read_only":true,"prompt":"unrelated analysis"}]}`)); err != nil {
 		t.Fatal(err)
 	}
 	safe := calls.next(t)

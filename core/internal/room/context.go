@@ -5,18 +5,21 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"tomo.dev/core/internal/model"
 )
 
 const (
-	maxDepth      = 4
-	maxBudget     = 32
-	defaultBudget = 8
-	maxBatch      = 8
-	maxPrompt     = 24000
-	maxFeedback   = 16
+	maxDepth               = 4
+	maxBudget              = 32
+	defaultBudget          = 8
+	maxBatch               = 8
+	maxPrompt              = 24000
+	maxFeedback            = 16
+	defaultTokenLimit      = 400000
+	defaultDurationLimitMS = int64(20 * time.Minute / time.Millisecond)
 )
 
 var (
@@ -24,9 +27,59 @@ var (
 	ErrQuestionChanged = errors.New("question already answered or no longer current")
 	ErrFinished        = errors.New("task is no longer active")
 	ErrLimit           = errors.New("delegation budget, depth or queue limit exceeded")
+	ErrStopLoss        = errors.New("task tree token or duration stop-loss reached; pause new dispatches and summarize current progress for the user")
 	ErrDenied          = errors.New("operation outside this task's scope")
 	ErrInvalid         = errors.New("invalid collaboration request")
 )
+
+func (s *Service) stopLossReasonLocked(r *model.Run) string {
+	if r == nil {
+		return ""
+	}
+	root := s.runs[r.RootID]
+	if root == nil {
+		root = r
+	}
+	tokLimit := root.TokenLimit
+	if tokLimit <= 0 {
+		tokLimit = defaultTokenLimit
+	}
+	if root.TokensUsed >= tokLimit {
+		return fmt.Sprintf("任务树累计 Token 已达止损线 (%d/%d)，已暂停新派发，请汇总现有结果等待用户指令", root.TokensUsed, tokLimit)
+	}
+	durLimit := root.DurationLimitMS
+	if durLimit <= 0 {
+		durLimit = defaultDurationLimitMS
+	}
+	if root.ElapsedMS >= durLimit {
+		return fmt.Sprintf("任务树累计耗时已达止损线 (%ds/%ds)，已暂停新派发，请汇总现有结果等待用户指令", root.ElapsedMS/1000, durLimit/1000)
+	}
+	return ""
+}
+
+// SetRunStopLoss overrides the token and duration stop-loss thresholds on a
+// task tree's root run. Stop-loss only pauses new autonomous dispatches and
+// never blocks human input.
+func (s *Service) SetRunStopLoss(runID string, tokenLimit int, durationLimitMS int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[runID]
+	if r == nil {
+		return ErrRunNotFound
+	}
+	root := s.runs[r.RootID]
+	if root == nil {
+		root = r
+	}
+	if tokenLimit < 0 || durationLimitMS < 0 {
+		return ErrInvalid
+	}
+	root.TokenLimit = tokenLimit
+	root.DurationLimitMS = durationLimitMS
+	root.BudgetPaused = s.stopLossReasonLocked(root) != ""
+	s.saveLocked()
+	return nil
+}
 
 func (s *Service) SetRoster(fn func() []model.Member) {
 	s.mu.Lock()

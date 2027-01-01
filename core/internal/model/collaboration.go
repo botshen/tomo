@@ -31,6 +31,10 @@ func (s RunStatus) Terminal() bool {
 // RunSummary is small enough for room snapshots and sidebar updates.
 type RunSummary struct {
 	AnalysisOnly  bool       `json:"analysis_only,omitempty"`
+	HostOutcome   string     `json:"host_outcome,omitempty"`
+	TokensUsed    int        `json:"tokens_used,omitempty"`
+	ElapsedMS     int64      `json:"elapsed_ms,omitempty"`
+	BudgetPaused  bool       `json:"budget_paused,omitempty"`
 	Progress      string     `json:"progress,omitempty"`
 	Activity      string     `json:"activity,omitempty"`
 	ActivityAt    *time.Time `json:"activity_at,omitempty"`
@@ -105,6 +109,9 @@ type Run struct {
 	Events     []Activity  `json:"events,omitempty"`
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 	Evidence   []Evidence  `json:"evidence,omitempty"`
+	ProofHead  string      `json:"proof_head,omitempty"`
+	ProofSum   string      `json:"proof_sum,omitempty"`
+	ProofStale bool        `json:"proof_stale,omitempty"`
 	Finding    string      `json:"finding,omitempty"`
 	SubjectID  string      `json:"subject_id,omitempty"`
 	RetryOf    string      `json:"retry_of,omitempty"`
@@ -130,6 +137,8 @@ type Run struct {
 	Depth           int           `json:"depth"`
 	Used            int           `json:"used,omitempty"`
 	Budget          int           `json:"budget"`
+	TokenLimit      int           `json:"token_limit,omitempty"`
+	DurationLimitMS int64         `json:"duration_limit_ms,omitempty"`
 	Result          string        `json:"result,omitempty"`
 	Error           string        `json:"error,omitempty"`
 	CreatedAt       time.Time     `json:"created_at"`

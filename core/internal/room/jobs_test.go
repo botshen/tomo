@@ -126,7 +126,8 @@ func TestTerminalSlotsRenewAfterEachBatch(t *testing.T) {
 		t.Fatal("oldest buffer not retired", err)
 	}
 	frame, err := s.Terminals().Capture(last, 0)
-	if err != nil || !strings.Contains(frame.Data, "job-4-3") || len(s.Terminals().List(rm.ID)) != terminal.MaxSessions {
+	wantLast := fmt.Sprintf("job-%d-%d", batches-1, terminalParallelism-1)
+	if err != nil || !strings.Contains(frame.Data, wantLast) || len(s.Terminals().List(rm.ID)) != terminal.MaxFinished {
 		t.Fatal("missing recent output or unbounded history", err)
 	}
 	lead.answer("done")

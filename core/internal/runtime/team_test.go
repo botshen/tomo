@@ -341,3 +341,48 @@ func TestFollowUpKeepsItsExchangeWithinTheBoundedTranscript(t *testing.T) {
 		t.Fatal("cancelled message exposed")
 	}
 }
+
+func TestChatReadOnlySourceRounds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct{ Content string }
+			Tools    []struct{ Function struct{ Name string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		found := false
+		for _, tool := range body.Tools {
+			if tool.Function.Name == "tomo_files" {
+				found = true
+			}
+			if tool.Function.Name == "tomo_terminal" {
+				t.Error("unexpected shell")
+			}
+		}
+		if !found {
+			t.Error("missing source tool")
+		}
+		if len(body.Messages) > 2 && body.Messages[len(body.Messages)-1].Content != "2:evidence" {
+			t.Error("source result not delivered")
+		}
+		if len(body.Messages) < 10 {
+			fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x%d","function":{"name":"tomo_files","arguments":"{\"action\":\"read\",\"path\":\"main.go\"}"}}]}}]}`+"\n\ndata: [DONE]\n\n", len(body.Messages))
+		} else {
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"review complete"}}]}`+"\n\ndata: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+	req := Request{Room: model.Room{WorkDir: t.TempDir(), Delegated: true}, Team: &Team{ParentID: "parent", Call: func(name string, raw json.RawMessage) (string, error) {
+		if name != "tomo_files" {
+			t.Fatal(name)
+		}
+		return "2:evidence", nil
+	}}}
+	var reply string
+	_, err := runHTTPChat(t.Context(), req, func(c Chunk) { reply += c.TextDelta }, time.Now(), srv.URL, "local", "", false)
+	if err != nil || reply != "review complete" {
+		t.Fatal(err, reply)
+	}
+}

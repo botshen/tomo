@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	MaxSessions = 16
+	MaxSessions = 32
+	MaxFinished = 32
 	MaxHistory  = 512 << 10
 	MaxInput    = 64 << 10
 )
@@ -184,10 +185,21 @@ func (m *Manager) Start(o Options) (Session, error) {
 	if o.OwnerRun != "" && !m.allowed[o.RoomID] {
 		return Session{}, ErrDenied
 	}
-	// Finished agent jobs are a bounded output history. Never discard
-	// interactive terminals or a user's own sessions to make room.
-	if len(m.sessions)-len(m.finished) >= MaxSessions {
+	// Count only active (non-ended) PTYs against MaxSessions and automatically
+	// reap oldest ended PTYs beyond MaxFinished so exited sessions never block
+	// new work, while running interactive terminals are never discarded.
+	activeCount := 0
+	for _, s := range m.sessions {
+		if !s.Ended {
+			activeCount++
+		}
+	}
+	if activeCount >= MaxSessions {
 		return Session{}, ErrLimit
+	}
+	for len(m.finished) > MaxFinished {
+		delete(m.sessions, m.finished[0])
+		m.finished = m.finished[1:]
 	}
 	var key [12]byte
 	_, _ = rand.Read(key[:])
@@ -275,14 +287,12 @@ func (m *Manager) run(p *instance) {
 	p.Ended = true
 	p.Stopped = p.stopping
 	p.ExitCode = code
-	if p.Job && p.OwnerRun != "" {
-		// Keep the most recent completions, even if a long-running job
-		// happened to start before every other job in the history.
-		m.finished = append(m.finished, p.ID)
-		if len(m.finished) > MaxSessions {
-			delete(m.sessions, m.finished[0])
-			m.finished = m.finished[1:]
-		}
+	// Track all ended sessions in completion order and auto-reap oldest
+	// exited PTYs once the bounded output history exceeds MaxFinished.
+	m.finished = append(m.finished, p.ID)
+	for len(m.finished) > MaxFinished {
+		delete(m.sessions, m.finished[0])
+		m.finished = m.finished[1:]
 	}
 	close(p.done)
 	m.signalLocked()

@@ -178,6 +178,7 @@ type Message struct {
 	Status           MessageStatus     `json:"status"`
 	Error            string            `json:"error,omitempty"`
 	ElapsedMS        int64             `json:"elapsed_ms,omitempty"`
+	Trace            *TurnTrace        `json:"trace,omitempty"`
 	Usage            *ModelUsage       `json:"usage,omitempty"`
 	CompletionTokens int               `json:"completion_tokens,omitempty"`
 	TPS              float64           `json:"tps,omitempty"`
@@ -188,6 +189,8 @@ type Message struct {
 	SourceRoomID     string            `json:"source_room_id,omitempty"`
 	PeerQuestion     bool              `json:"peer_question,omitempty"`
 	InReplyTo        string            `json:"in_reply_to,omitempty"`
+	AnsweredBy       string            `json:"answered_by,omitempty"`
+	MachineAnswered  bool              `json:"machine_answered,omitempty"`
 	CallerAlias      string            `json:"caller_alias,omitempty"`
 	SourceRunID      string            `json:"source_run_id,omitempty"`
 	Deliveries       map[string]string `json:"deliveries,omitempty"`

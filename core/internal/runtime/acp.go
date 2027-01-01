@@ -632,6 +632,9 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 
 	var upd struct {
 		Usage         *acpUsage
+		RawInput      json.RawMessage
+		RawOutput     json.RawMessage
+		Locations     []struct{ Path string }
 		ToolCallID    string          `json:"toolCallId"`
 		SessionUpdate string          `json:"sessionUpdate"`
 		Kind          string          `json:"kind"`
@@ -669,13 +672,30 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			turn.toolIDs[upd.ToolCallID] = true
 			turn.mu.Unlock()
 		}
+		ch := Chunk{Tool: toolEvent(upd.ToolCallID, upd.Kind, "running")}
+		if upd.Status == "completed" || upd.Status == "failed" || upd.Status == "cancelled" {
+			ch.Tool.State = upd.Status
+			if n := len(upd.RawOutput); n > 0 {
+				ch.Tool.ResultBytes = &n
+			}
+		}
+		ch.toolInput(upd.RawInput)
+		if ch.Tool.Target == "" {
+			ch.Tool.Target = commandLabel(upd.Title)
+		}
+		if len(upd.Locations) > 0 {
+			raw, _ := json.Marshal(upd.Locations[0])
+			ch.toolInput(raw)
+		}
 		if upd.Status == "" || upd.Status == "pending" || upd.Status == "in_progress" || upd.Status == "running" {
 			title := strings.TrimSpace(upd.Title)
 			stage := "正在调用工具…"
 			if title != "" {
 				stage = "正在执行 " + truncate(title, 36) + "…"
 			}
-			turn.emit(Chunk{Stage: stage, ExternalAction: upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)})
+			turn.emit(Chunk{Stage: stage, Tool: ch.Tool, ExternalAction: upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)})
+		} else {
+			turn.emit(ch)
 		}
 	case "token_usage":
 		if upd.Usage != nil {

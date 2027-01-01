@@ -70,13 +70,24 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 	if e.check != nil {
 		team.Basis = e.check.Basis
 	}
-	team.CanDelegate = r.Phase == "" && team.Remaining > 0 && r.Depth < maxDepth && len(team.Members) > 0
+	team.CanDelegate = r.Phase == "" && team.Remaining > 0 && r.Depth < maxDepth && len(team.Members) > 0 && s.stopLossReasonLocked(r) == ""
 	for _, p := range s.live {
 		if reachablePeer(e, p) {
 			team.Peers = append(team.Peers, fmt.Sprintf("%s (%s)", p.run.Alias, p.run.ID))
 		}
 	}
 	slices.Sort(team.Peers)
+	hasOtherMember := slices.ContainsFunc(members, func(m model.Member) bool { return !sameProfile(m, e.member) })
+	hasFailedChild := slices.ContainsFunc(r.Children, func(id string) bool { return failed(s.runs[id]) })
+	priorBatch := s.priorBatchLocked(r)
+	team.MinimalTools = true
+	team.HasWorkDir = rm.WorkDir != "" && rm.WorkDir == r.ProjectDir
+	team.CanVerify = r.Phase == "review" || (r.Phase == "" && rm.TeamMode != "off" && rm.CopyBase == "" && hasOtherMember)
+	team.CanRetry = r.Phase == "" && rm.TeamMode != "off" && rm.CopyBase == "" && (hasFailedChild || priorBatch != nil)
+	team.CanHandoff = r.Phase == "" && rm.CopyBase == "" && hasOtherMember
+	team.HasPeers = len(team.Peers) > 0 || r.ParentID != "" || len(r.Children) > 0 || (team.CanDelegate && hasOtherMember)
+	team.HasTasks = team.CanDelegate || team.Continue || r.ParentID != "" || len(r.Children) > 0 || len(team.Peers) > 0 || priorBatch != nil
+	team.HasCheckpoint = r.Phase != "" || r.ParentID != "" || r.Step > 1 || len(r.Children) > 0 || hasOtherMember
 	return team
 }
 
@@ -142,6 +153,20 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 	if e.report != nil {
 		return "", fmt.Errorf("%w: review submitted, end turn", ErrFinished)
 	}
+	if name == "tomo_files" {
+		if r.Phase == "review" && (e.check == nil || e.check.Basis != "source") || rm.WorkDir == "" || rm.WorkDir != r.ProjectDir {
+			return "", ErrDenied
+		}
+		// Never hold the room service lock while traversing a source tree.
+		grant, ctx, goal := e.grant, e.ctx, r.Goal
+		s.mu.Unlock()
+		data, err := inspectSource(ctx, rm.WorkDir, rm.DangerMode && rm.CopyBase == "", goal, raw)
+		s.mu.Lock()
+		if s.live[runID] != e || e.grant != grant || e.run.MessageID != stepID || e.stopping || e.interrupt || e.sealed || ctx.Err() != nil {
+			return "", ErrFinished
+		}
+		return data, err
+	}
 	if r.Phase != "" && name == "tomo_tasks" {
 		if params, ok := args.(map[string]any); !ok || params["action"] != "update" {
 			return "", ErrDenied
@@ -191,6 +216,7 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 		var input struct {
 			model.Plan
 			AutoResume *bool `json:"auto_resume,omitempty"`
+			Synthesize *bool `json:"synthesize,omitempty"`
 		}
 		if err := decodeArgs(raw, &input); err != nil {
 			return "", err
@@ -213,15 +239,40 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 		if err != nil {
 			return "", err
 		}
-		if input.AutoResume != nil {
+		switch {
+		case input.Synthesize != nil:
+			r.AutoResume = *input.Synthesize
+			e.autoResumeExplicit = true
+		case input.AutoResume != nil:
 			r.AutoResume = *input.AutoResume
+			e.autoResumeExplicit = true
+		case strings.TrimSpace(input.Continue) != "":
+			r.AutoResume = true
+			e.autoResumeExplicit = true
+		default:
+			// Routine pure read-only batches with no dependency/review graph
+			// skip the extra lead-model synthesis turn by default unless a
+			// child fails or needs host verification.
+			routineReadOnly := len(input.Tasks) > 0
+			for _, task := range input.Tasks {
+				if !task.ReadOnly || len(task.After) > 0 || task.Review || task.Draft {
+					routineReadOnly = false
+					break
+				}
+			}
+			if routineReadOnly && len(e.wave) == 0 {
+				r.AutoResume = false
+				e.autoResumeExplicit = false
+			} else if !routineReadOnly && !e.autoResumeExplicit {
+				r.AutoResume = true
+			}
 		}
 		tasks := s.dispatchLocked(e, input.Plan, jobs)
 		next := "End this turn. Tomo will return the results to you."
 		if !r.AutoResume {
-			next = "End this turn. Tomo will keep the individual results without another model turn."
+			next = "End this turn. Tomo will post host-adjudicated structured receipts directly without another model turn."
 		}
-		result = map[string]any{"tasks": tasks, "remaining": root.Budget - root.Used, "auto_resume": r.AutoResume, "next": next}
+		result = map[string]any{"tasks": tasks, "remaining": root.Budget - root.Used, "auto_resume": r.AutoResume, "synthesize": r.AutoResume, "next": next}
 	case "tomo_send":
 		var args struct {
 			To      string `json:"to"`
@@ -277,6 +328,10 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 		msg := model.Message{ID: newID("msg"), RoomID: dest.run.RoomID, RunID: dest.run.ID, AuthorKind: "relay",
 			AuthorName: r.Alias, AvatarColor: e.member.AvatarColor, AvatarGlyph: e.member.AvatarGlyph, SourceRoomID: r.RoomID, SourceRunID: r.ID,
 			PeerQuestion: args.Wait, InReplyTo: replyTo, SourceMessageID: r.MessageID, Content: args.Message, Delivery: "queued", Status: model.StatusDone, CreatedAt: time.Now()}
+		if replyTo != "" && s.ownsTaskLocked(r, dest.run) {
+			msg.AnsweredBy = r.Alias
+			msg.MachineAnswered = true
+		}
 		receipt := map[string]string{"sent_to": dest.run.ID, "message_id": msg.ID}
 		if args.Wait {
 			label := dest.run.Alias
@@ -306,17 +361,42 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 	case "tomo_ask_user":
 		var args struct {
 			Question string `json:"question"`
+			Scope    string `json:"scope,omitempty"`
 		}
 		if err := decodeArgs(raw, &args); err != nil {
 			return "", err
 		}
 		q := strings.TrimSpace(args.Question)
-		if q == "" || utf8.RuneCountInString(q) > 4000 {
+		scope := cmp.Or(strings.TrimSpace(args.Scope), "decision")
+		if q == "" || utf8.RuneCountInString(q) > 4000 || (scope != "decision" && scope != "technical" && scope != "approval") {
 			return "", ErrInvalid
+		}
+		// Routine technical questions from a child worker are routed to the live
+		// parent coordinator first (with machine-answered tagging, never granting
+		// user authorization). Human decisions and high-risk approvals always go
+		// directly to the user.
+		if scope == "technical" && r.ParentID != "" && r.Phase == "" && r.AwaitingPeer == "" {
+			if parent := s.live[r.ParentID]; parent != nil && !parent.stopping && parent.run.Phase == "" && parent.run.Question == "" && parent.run.ApprovalCount == 0 {
+				askMsg := model.Message{
+					ID: newID("msg"), RoomID: parent.run.RoomID, RunID: parent.run.ID, AuthorKind: "relay",
+					AuthorName: r.Alias, AvatarColor: e.member.AvatarColor, AvatarGlyph: e.member.AvatarGlyph,
+					SourceRoomID: r.RoomID, SourceRunID: r.ID, PeerQuestion: true,
+					SourceMessageID: r.MessageID, Content: "[子任务技术提问，如不涉及用户授权或高危操作请直接代答] " + q,
+					Delivery: "queued", Status: model.StatusDone, CreatedAt: time.Now(),
+				}
+				r.AwaitingPeer, r.AwaitingMessage, r.PeerLabel = parent.run.ID, askMsg.ID, truncateRunes(parent.run.Alias+" (主控代答)", 50)
+				milestone(r, "sent", parent.run.Alias)
+				milestone(parent.run, "received", r.Alias)
+				s.refreshLocked(e, "")
+				s.appendLocked(askMsg)
+				s.interjectLocked(parent, askMsg, true)
+				result = map[string]any{"routed_to": parent.run.ID, "scope": "technical", "message_id": askMsg.ID, "next": "Routed to your coordinator for a technical answer (machine-tagged, never user authorization). Yield now."}
+				break
+			}
 		}
 		r.Question = q
 		s.refreshLocked(e, q)
-		result = map[string]string{"next": "End this turn now. Tomo will resume you with the human's answer. Do not guess."}
+		result = map[string]string{"scope": scope, "next": "End this turn now. Tomo will resume you with the human's answer. Do not guess."}
 	default:
 		return "", ErrDenied
 	}
@@ -337,6 +417,7 @@ func (s *Service) SetAutoResume(id string, enabled bool) (model.Run, error) {
 		return model.Run{}, ErrFinished
 	}
 	e.run.AutoResume = enabled
+	e.autoResumeExplicit = true
 	s.refreshLocked(e, "")
 	s.saveLocked()
 	return cloneRun(e.run), nil

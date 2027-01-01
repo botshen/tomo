@@ -128,6 +128,10 @@ func (s *Service) prepareLocked(rm model.Room, plan model.Plan, e *execution) ([
 		if e.run.Depth >= maxDepth {
 			return nil, ErrLimit
 		}
+		if reason := s.stopLossReasonLocked(e.run); reason != "" {
+			root.BudgetPaused = true
+			return nil, fmt.Errorf("%w: %s", ErrStopLoss, reason)
+		}
 	}
 	if len(plan.Tasks) > min(maxBatch, left) {
 		return nil, ErrLimit
@@ -339,6 +343,8 @@ func (s *Service) dispatchLocked(parent *execution, plan model.Plan, jobs []prep
 			req := SpawnSubthreadRequest{Prompt: j.spec.Prompt, Title: j.spec.Title, Context: j.spec.Context, Cutoff: j.spec.Cutoff}
 			if j.spec.Draft {
 				req.draftBase = caller.CopyGrant
+			} else if j.check != nil && j.check.WorkDir != "" && j.check.WorkDir != caller.WorkDir {
+				req.workDir = j.check.WorkDir
 			}
 			child = s.childLocked(caller, m, req, j.refs, true)
 			m = child.Members[0]
@@ -470,16 +476,17 @@ func (s *Service) Resume(ctx context.Context, id, instruction string) (model.Run
 		s.saveLocked()
 		return cloneRun(e.run), nil
 	}
+	cpText, cpRefs := s.deterministicCheckpointLocked(previous, "")
 	prompt := "原任务：" + previous.Goal + "\n用户补充：" + text
 	if previous.Unanswered != "" {
 		prompt += "\n之前未解决的问题：" + previous.Unanswered
 	}
-	prompt += s.recoveryContextLocked(previous) + s.failedHintLocked(previous.Children)
+	prompt += "\n" + cpText + s.failedHintLocked(previous.Children)
 	if previous.Result != "" {
 		prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
 	}
 	milestone(e.run, "resume", previous.Alias)
-	s.scheduleLocked(e, prompt, note.ID)
+	s.scheduleLocked(e, prompt, note.ID, cpRefs...)
 	s.saveLocked()
 	return cloneRun(e.run), nil
 }

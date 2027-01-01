@@ -70,7 +70,8 @@ func (s *Service) peerReplyLocked(sender, recipient *execution) string {
 		return ""
 	}
 	ask := s.messageLocked(sender.run.RoomID, r.AwaitingMessage)
-	if ask == nil || ask.SourceRunID != r.ID || ask.RunID != sender.run.ID || !ask.PeerQuestion || ask.Delivery != "delivered" {
+	if ask == nil || ask.SourceRunID != r.ID || ask.RunID != sender.run.ID || !ask.PeerQuestion ||
+		(ask.Delivery != "delivered" && ask.Delivery != "steered" && ask.Delivery != "restarted") {
 		return ""
 	}
 	return ask.ID

@@ -28,11 +28,34 @@ type verification struct {
 	Criteria  string
 	Candidate string
 	Basis     string
+	WorkDir   string
 	Revisions int
 	Round     int
 	Edit      bool
 	Phase     string
 	Feedback  string
+}
+
+// hadExecutableWorkLocked reports whether the subject run (or any child in its
+// subtree) delegated work, ran terminal jobs, performed external tool actions,
+// or wrote to an isolated Git copy. Such work cannot be self-attested with
+// basis=answer when ground-truth source or job verification is available.
+func (s *Service) hadExecutableWorkLocked(r *model.Run) bool {
+	if r == nil {
+		return false
+	}
+	if len(r.Children) > 0 || len(r.Jobs) > 0 || r.ExternalAction {
+		return true
+	}
+	if rm, ok := s.rooms[r.RoomID]; ok && rm.CopyReady {
+		return true
+	}
+	for _, cid := range r.Children {
+		if s.hadExecutableWorkLocked(s.runs[cid]) {
+			return true
+		}
+	}
+	return false
 }
 
 type verifyRequest struct {
@@ -112,10 +135,17 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 	subject := r
 	if in.RunID != "" && in.RunID != r.ID {
 		subject = s.runs[in.RunID]
-		if subject == nil || subject.ParentID != r.ID || subject.Status != model.RunDone || subject.Phase != "" || s.rooms[subject.RoomID].WorkDir != rm.WorkDir {
+		if subject == nil || subject.ParentID != r.ID || subject.Status != model.RunDone || subject.Phase != "" {
+			return nil, ErrDenied
+		}
+		subjectRoom := s.rooms[subject.RoomID]
+		sameScope := subjectRoom.WorkDir == rm.WorkDir || (subjectRoom.CopyReady && subjectRoom.ParentID == rm.ID && subjectRoom.WorkDir != "")
+		if !sameScope {
 			return nil, ErrDenied
 		}
 	}
+	subjectRoom := s.rooms[subject.RoomID]
+	targetDir := cmp.Or(subjectRoom.WorkDir, rm.WorkDir)
 	if len(e.wave) > 0 && !s.readyLocked(e.wave) || e.pendingJobs() > 0 {
 		return nil, fmt.Errorf("%w: finish the pending work before review", ErrRoomBusy)
 	}
@@ -149,9 +179,23 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 	if utf8.RuneCountInString(candidate) > maxReviewChars {
 		return nil, fmt.Errorf("%w: candidate exceeds %d characters; submit a focused summary as its own subject", ErrInvalid, maxReviewChars)
 	}
-	basis := cmp.Or(in.Basis, "answer")
-	if !slices.Contains([]string{"answer", "source", "job"}, basis) || basis == "source" && rm.WorkDir == "" || basis == "job" && len(subject.Jobs) == 0 {
+	hadWork := s.hadExecutableWorkLocked(subject)
+	basis := in.Basis
+	if basis == "" {
+		switch {
+		case hadWork && targetDir != "":
+			basis = "source"
+		case hadWork && len(subject.Jobs) > 0:
+			basis = "job"
+		default:
+			basis = "answer"
+		}
+	}
+	if !slices.Contains([]string{"answer", "source", "job"}, basis) || basis == "source" && targetDir == "" || basis == "job" && len(subject.Jobs) == 0 {
 		return nil, ErrInvalid
+	}
+	if basis == "answer" && hadWork && (targetDir != "" || len(subject.Jobs) > 0) {
+		return nil, fmt.Errorf("%w: delegated or executed work cannot be self-attested with basis=answer; use basis=source or basis=job", ErrDenied)
 	}
 	revisions := 1
 	if in.Revisions != nil {
@@ -173,7 +217,7 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 	flow := verification{
 		Phase: "review", Subject: subject.ID, Author: authorID, Reviewer: reviewer.ID,
 		Title: truncateRunes(title, 32), Criteria: in.Criteria, Candidate: candidate,
-		Basis: basis, Revisions: revisions, Round: 1, Edit: in.Edit,
+		Basis: basis, WorkDir: targetDir, Revisions: revisions, Round: 1, Edit: in.Edit,
 	}
 	task, err := s.sendPhaseLocked(e, flow)
 	if err != nil {
@@ -320,7 +364,52 @@ func (s *Service) checkedRun(ctx context.Context, req runtime.Request, msg model
 	case errors.Is(problem, drafts.ErrEvidence):
 		return result, errCitation
 	}
+	s.mu.Lock()
+	if e := s.live[msg.RunID]; e != nil && e.run.MessageID == msg.ID {
+		e.run.ProofHead = after.Head
+		e.run.ProofSum = after.Hex()
+		e.run.ProofStale = false
+		if e.report != nil && e.report.Verdict == "pass" && e.check != nil {
+			if subject := s.runs[e.check.Subject]; subject != nil {
+				subject.ProofHead = after.Head
+				subject.ProofSum = after.Hex()
+				subject.ProofStale = false
+			}
+		}
+	}
+	s.mu.Unlock()
 	return result, err
+}
+
+// VerifyFreshness re-measures the Git head and workspace hash pinned when a
+// source verification passed. If the repository changed, the old proof is
+// marked stale and the run's host outcome is downgraded to needs_verification.
+func (s *Service) VerifyFreshness(ctx context.Context, runID string) (bool, error) {
+	s.mu.RLock()
+	r := s.runs[runID]
+	if r == nil {
+		s.mu.RUnlock()
+		return false, ErrRunNotFound
+	}
+	head, sum, dir := r.ProofHead, r.ProofSum, cmp.Or(r.ProjectDir, s.rooms[r.RoomID].WorkDir)
+	s.mu.RUnlock()
+	if sum == "" || dir == "" {
+		return true, nil
+	}
+	current, err := drafts.Measure(ctx, dir, nil)
+	fresh := err == nil && current.Head == head && current.Hex() == sum
+	if !fresh {
+		s.mu.Lock()
+		if cur := s.runs[runID]; cur != nil && cur.ProofSum == sum {
+			cur.ProofStale = true
+			if cur.Status.Terminal() {
+				cur.HostOutcome = adjudicateOutcome(cur, s.repairsLocked())
+			}
+			s.saveLocked()
+		}
+		s.mu.Unlock()
+	}
+	return fresh, nil
 }
 
 var errCitation = errors.New("引用的文件、行号与原文不符，不能通过复核。")

@@ -45,7 +45,14 @@ func (s *Service) resultsLocked(ids []string) string {
 		if copyRoom := s.rooms[r.RoomID]; copyRoom.CopyReady {
 			fmt.Fprintf(&out, "\n[Independent Git copy in Tomo room %s. Changes await human review and have not been applied to the source.]\n", r.RoomID)
 		}
-		fmt.Fprintf(&out, "\n[%s · %s · %s · %s]\n", r.Alias, r.Title, r.ID, r.Status)
+		outcome := item.Outcome
+		if outcome == "" {
+			outcome = string(r.Status)
+		}
+		fmt.Fprintf(&out, "\n[%s · %s · %s · %s | 宿主裁定:%s]\n", r.Alias, r.Title, r.ID, r.Status, outcome)
+		if r.ProofStale {
+			out.WriteString("[警告：代码在复核后发生变动，旧验收结论已失效]\n")
+		}
 		if item.Returned {
 			out.WriteString(truncateRunes(r.Result, min(12000, 36000/max(1, len(ids)))) + "\n")
 		} else if failed(r) {
@@ -122,11 +129,37 @@ func (s *Service) advanceLocked(e *execution) {
 		}
 	}
 	if len(e.wave) > 0 || len(r.Jobs) > e.jobStart {
+		batch := s.participationLocked(e.wave)
 		summary := s.resultsLocked(e.wave) + jobResults(r.Jobs[e.jobStart:])
+		waveJobs := r.Jobs[e.jobStart:]
 		e.jobStart = len(r.Jobs)
-		if !r.AutoResume && !e.hasUserReply() && !slices.ContainsFunc(e.notes, func(m model.Message) bool {
+		needFollowup := false
+		if !e.autoResumeExplicit && !r.AutoResume {
+			// When synthesis was skipped by default for a routine read-only batch,
+			// wake the caller only if a child or job did not finish cleanly.
+			for _, item := range batch {
+				if item.Outcome != "done" {
+					needFollowup = true
+					break
+				}
+			}
+			for _, job := range waveJobs {
+				if job.Status != "done" || job.ExitCode != 0 {
+					needFollowup = true
+					break
+				}
+			}
+		}
+		if !r.AutoResume && !needFollowup && !e.hasUserReply() && !slices.ContainsFunc(e.notes, func(m model.Message) bool {
 			return m.PeerQuestion || m.InReplyTo != ""
 		}) {
+			if r.ParentID == "" && strings.TrimSpace(summary) != "" {
+				s.appendLocked(model.Message{
+					ID: newID("msg"), RoomID: r.RoomID, RunID: r.ID, Step: r.Step,
+					AuthorKind: "system", AuthorName: "协作回执",
+					Content: strings.TrimSpace(summary), Status: model.StatusDone, CreatedAt: time.Now(),
+				})
+			}
 			s.completeLocked(e, model.RunDone, summary, "")
 			return
 		}
@@ -201,13 +234,17 @@ func (s *Service) attachNotesLocked(e *execution, req *runtime.Request) {
 			fmt.Fprintf(&prompt, "[source %s] ", note.ID)
 		}
 		instruction := s.addPeerInstructionLocked(note)
-		fmt.Fprintf(&prompt, "[%s] %s\n", note.AuthorName, texts[i])
+		prefix := ""
+		if note.MachineAnswered {
+			prefix = fmt.Sprintf("[主控代答 answered_by=%s · 仅作技术参考，不代表用户同意、授权或高危操作批准] ", note.AnsweredBy)
+		}
+		fmt.Fprintf(&prompt, "[%s] %s%s\n", note.AuthorName, prefix, texts[i])
 		prompt.WriteString(instruction)
 		if req.Continuation != nil {
 			if note.AuthorKind == "user" {
 				req.Continuation.Updates = append(req.Continuation.Updates, texts[i])
 			} else {
-				req.Continuation.Details += fmt.Sprintf("[%s] %s\n%s", note.AuthorName, texts[i], instruction)
+				req.Continuation.Details += fmt.Sprintf("[%s] %s%s\n%s", note.AuthorName, prefix, texts[i], instruction)
 			}
 		}
 		state := "delivered"
@@ -246,6 +283,7 @@ func (s *Service) completeLocked(e *execution, status model.RunStatus, result, p
 	}
 	now := time.Now()
 	r.Status, r.Result, r.Error, r.FinishedAt = status, result, problem, &now
+	r.HostOutcome = adjudicateOutcome(r, s.repairsLocked())
 	r.Question = ""
 	clearPeerWait(r)
 	for _, m := range e.notes {
@@ -353,6 +391,22 @@ func (s *Service) interjectLocked(e *execution, note model.Message, immediate bo
 		r.CorrectionIDs = append(r.CorrectionIDs, note.ID)
 		if len(r.CorrectionIDs) > maxFeedback {
 			r.CorrectionIDs = slices.Delete(r.CorrectionIDs, 0, 1)
+		}
+		// Human input is never blocked by stop-loss; extend the window on follow-up.
+		if root := s.runs[r.RootID]; root != nil && root.BudgetPaused {
+			if root.TokenLimit <= 0 {
+				root.TokenLimit = defaultTokenLimit
+			}
+			if root.TokensUsed >= root.TokenLimit {
+				root.TokenLimit = root.TokensUsed + defaultTokenLimit
+			}
+			if root.DurationLimitMS <= 0 {
+				root.DurationLimitMS = defaultDurationLimitMS
+			}
+			if root.ElapsedMS >= root.DurationLimitMS {
+				root.DurationLimitMS = root.ElapsedMS + defaultDurationLimitMS
+			}
+			root.BudgetPaused = false
 		}
 		milestone(r, "update", "")
 	}

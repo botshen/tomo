@@ -141,3 +141,36 @@ func TestPTYInteractionAndShutdown(t *testing.T) {
 		t.Fatal("reopened after shutdown")
 	}
 }
+
+func TestAutoReapEndedPTYsDoesNotBlockNewSessions(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip()
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	m := New()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	defer m.Shutdown(ctx)
+
+	dir := t.TempDir()
+	// Start and finish more jobs than MaxSessions to ensure exited PTYs are
+	// reaped automatically and never block subsequent sessions.
+	total := MaxFinished + 4
+	for i := 0; i < total; i++ {
+		s, err := m.Start(Options{RoomID: "room", Directory: dir, Command: "exit 0"})
+		if err != nil {
+			t.Fatalf("job %d failed to start: %v", i, err)
+		}
+		if _, err := m.Wait(ctx, s.ID); err != nil {
+			t.Fatalf("job %d wait failed: %v", i, err)
+		}
+	}
+	if n := len(m.List("room")); n > MaxFinished {
+		t.Fatalf("ended PTYs not reaped: got %d > %d", n, MaxFinished)
+	}
+	// Active session still starts cleanly.
+	live, err := m.Start(Options{RoomID: "room", Directory: dir})
+	if err != nil || live.Ended {
+		t.Fatalf("live interactive shell failed after reaping: %v", err)
+	}
+}

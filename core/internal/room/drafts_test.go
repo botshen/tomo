@@ -1,6 +1,7 @@
 package room
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -92,7 +93,11 @@ func TestDelegatedGitCopyRequiresFreshUserConsent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "answer.txt")); !os.IsNotExist(err) {
 		t.Fatal("source modified")
 	}
+	// Release the original service before reopening its state, and finish
+	// background state writes before the test removes the directory.
+	s.Shutdown(context.Background())
 	restored := NewService(state, calls)
+	defer restored.Shutdown(context.Background())
 	if parent, _ := restored.GetRoom(rm.ID); parent.CopyGrant != "" {
 		t.Fatal("grant survived restart")
 	}

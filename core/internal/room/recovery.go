@@ -88,9 +88,23 @@ func (s *Service) retryDelay(key model.Message, err error) time.Duration {
 	r := e.run
 	root := s.runs[r.RootID]
 	m := s.messageLocked(key.RoomID, key.ID)
-	if m == nil || root.Used >= root.Budget || m.Content != "" || m.Progress != "" || len(e.calls) != 0 ||
+	if m == nil || root.Used >= root.Budget || s.stopLossReasonLocked(r) != "" || m.Content != "" || m.Progress != "" || len(e.calls) != 0 ||
 		!f.BeforeWork && (!r.AnalysisOnly || r.Phase != "" || len(r.Jobs)+len(r.Children) != 0) {
 		return 0
+	}
+	// An idle provider may already have accepted the request. Retry once
+	// only for a silent read-only attempt. Never replay ACP prompts.
+	if err == errStepLimit || (!f.BeforeWork && (m.Thinking != "" || m.Trace != nil && len(m.Trace.Tools) > 0)) {
+		return 0
+	}
+	if err == errStepIdle {
+		if m.Trace != nil && len(m.Trace.Requests) > 0 {
+			last := m.Trace.Requests[len(m.Trace.Requests)-1]
+			if last.FirstMS != nil || last.Status >= 400 {
+				return 0
+			}
+		}
+		f = runtime.Failure{Issue: "timeout"}
 	}
 	if r.Fallback != "" && (!f.BeforeWork || r.Recoveries > 0) {
 		return 0
@@ -155,7 +169,7 @@ func (s *Service) recoverStepLocked(e *execution, f runtime.Failure) bool {
 		return false
 	}
 	root := s.runs[r.RootID]
-	if root.Used >= root.Budget {
+	if root.Used >= root.Budget || s.stopLossReasonLocked(r) != "" {
 		return false
 	}
 	m, err := s.transferMemberLocked(e, r.Fallback)

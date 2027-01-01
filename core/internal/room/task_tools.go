@@ -67,6 +67,7 @@ func (s *Service) taskToolLocked(caller *model.Run, raw json.RawMessage) (string
 			return "", ErrInvalid
 		}
 		caller.AutoResume = *args.AutoResume
+		e.autoResumeExplicit = true
 		s.refreshLocked(e, "")
 		s.saveLocked()
 		reply = map[string]any{"auto_resume": caller.AutoResume}

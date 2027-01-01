@@ -69,6 +69,7 @@ type SpawnSubthreadRequest struct {
 	References []string
 	AutoResume bool
 	draftBase  string // set only after checking the caller’s permission in prepareLocked
+	workDir    string // optional read-only review directory override (e.g. isolated Git copy)
 }
 
 // Service manages the unified Session tree (direct chats, groups, child sub-threads),
@@ -91,6 +92,7 @@ type Service struct {
 	subs            map[chan model.StreamEvent]subscription
 	active          map[string]int // in-flight bot turns per room
 	runner          runtime.Runner
+	idleLimit       time.Duration
 	stateDir        string
 	storageIssue    string // "" (ok), "pending" (save failed) or "unreadable" (protect original file)
 	runs            map[string]*model.Run
@@ -120,6 +122,7 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		subs:       make(map[chan model.StreamEvent]subscription),
 		active:     make(map[string]int),
 		runner:     runner,
+		idleLimit:  stepIdle,
 		stateDir:   stateDir,
 		runs:       make(map[string]*model.Run),
 		live:       make(map[string]*execution),
@@ -358,6 +361,10 @@ func (s *Service) childLocked(parent model.Room, chosen model.Member, req SpawnS
 	if mode == "roster" {
 		mode = "invited"
 	}
+	workDir := parent.WorkDir
+	if req.workDir != "" {
+		workDir = req.workDir
+	}
 	child := model.Room{
 		ID:            newID("sub"),
 		Kind:          model.RoomKindSubthread,
@@ -366,7 +373,7 @@ func (s *Service) childLocked(parent model.Room, chosen model.Member, req SpawnS
 		Title:         title,
 		Members:       []model.Member{childMember},
 		StewardID:     childMember.ID,
-		WorkDir:       parent.WorkDir,
+		WorkDir:       workDir,
 		HandoffBudget: parent.HandoffBudget,
 		ContextMode:   cmp.Or(req.Context, "relevant"),
 		ContextCount:  len(refs),

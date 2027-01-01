@@ -2,10 +2,12 @@ package room
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"tomo.dev/core/internal/model"
@@ -177,17 +179,85 @@ func (s *Service) switchMemberLocked(e *execution) {
 	}
 	s.appendLocked(model.Message{ID: newID("msg"), RoomID: r.RoomID, RunID: r.ID, AuthorKind: "system", AuthorName: "Tomo", Status: model.StatusDone,
 		Content: fmt.Sprintf("%s 已接手 %s 的工作", next.Alias, r.PriorAlias), CreatedAt: *r.ActivityAt})
-	context := fmt.Sprintf("你已接手 %s 的任务。保留原目标和用户约束，先核对已有成果、文件与执行状态，不得重复执行已开始的操作。交接说明仅供参考：%s", r.PriorAlias, cmp.Or(move.message, "沿用已有进度。"))
-	// The next provider may not see the full transcript. Explicitly carry
-	// delivered updates and omit those same messages from its quoted history.
+	header := fmt.Sprintf("你已接手 %s 的任务。保留原目标和用户约束，先核对已有成果、文件与执行状态，不得重复执行已开始的操作。\n", r.PriorAlias)
+	// Build a deterministic Store Checkpoint directly from persisted room/run
+	// state without ever calling the old model to summarize.
 	var referenced []string
 	if move.inputID != "" {
 		referenced = append(referenced, move.inputID)
 	}
-	var updates strings.Builder
-	referenced = append(referenced, s.writeUpdatesLocked(&updates, r)...)
-	context += updates.String()
-	s.continueLocked(e, context+s.recoveryContextLocked(r), referenced...)
+	cpText, cpRefs := s.deterministicCheckpointLocked(r, cmp.Or(move.message, "沿用已有进度。"))
+	referenced = append(referenced, cpRefs...)
+	s.continueLocked(e, header+cpText, referenced...)
+}
+
+// SwitchMember transfers a live run or takes over a failed/interrupted run
+// with another member using a deterministic Store Checkpoint (zero old-model calls).
+func (s *Service) SwitchMember(ctx context.Context, runID, memberKey, note string) (model.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return model.Run{}, context.Canceled
+	}
+	note = strings.TrimSpace(note)
+	if utf8.RuneCountInString(note) > 2400 {
+		return model.Run{}, ErrInvalid
+	}
+	if e := s.live[runID]; e != nil {
+		if !s.canTransferLocked(e) {
+			return model.Run{}, ErrRoomBusy
+		}
+		to, err := s.transferMemberLocked(e, memberKey)
+		if err != nil {
+			return model.Run{}, err
+		}
+		if s.memberBusyLocked(e.run.RoomID, to.ID) {
+			return model.Run{}, ErrRoomBusy
+		}
+		e.transfer = &transfer{to: to, message: note}
+		milestone(e.run, "handoff_pending", to.Alias)
+		s.releaseForTransferLocked(e)
+		s.saveLocked()
+		return cloneRun(e.run), nil
+	}
+	previous := s.runs[runID]
+	if previous == nil {
+		return model.Run{}, ErrRunNotFound
+	}
+	if !previous.Status.Terminal() {
+		return model.Run{}, ErrRoomBusy
+	}
+	rm := s.rooms[previous.RoomID]
+	to, err := pickMember(rm.Members, memberKey)
+	if err != nil {
+		return model.Run{}, err
+	}
+	if s.memberBusyLocked(rm.ID, to.ID) {
+		return model.Run{}, ErrRoomBusy
+	}
+	text := cmp.Or(note, fmt.Sprintf("由 %s 接手 %s 的未完任务。", to.Alias, previous.Alias))
+	msg := model.Message{ID: newID("msg"), RoomID: rm.ID, AuthorKind: "system", AuthorName: "Tomo", Content: fmt.Sprintf("%s 已通过确定性快照接手 %s 的工作", to.Alias, previous.Alias), Status: model.StatusDone, SourceRunID: runID, CreatedAt: time.Now()}
+	e := s.newRunLocked(ctx, rm, to, previous.Goal, previous.Title, msg.ID, nil)
+	e.run.ResumedFrom = runID
+	e.run.PriorAlias = previous.Alias
+	e.run.AnalysisOnly = e.run.AnalysisOnly || previous.AnalysisOnly || (!e.copyAllowed && !rm.SharedTools && previous.ParentID != "")
+	if e.run.AnalysisOnly {
+		e.terminalAllowed = false
+	}
+	msg.RunID = e.run.ID
+	s.appendLocked(msg)
+	if failed(previous) {
+		s.syncRepairsLocked()
+	}
+	cpText, cpRefs := s.deterministicCheckpointLocked(previous, text)
+	prompt := "原任务：" + previous.Goal + "\n" + cpText + s.failedHintLocked(previous.Children)
+	if previous.Result != "" {
+		prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
+	}
+	milestone(e.run, "handoff", previous.Alias)
+	s.scheduleLocked(e, prompt, msg.ID, cpRefs...)
+	s.saveLocked()
+	return cloneRun(e.run), nil
 }
 
 // Wait for the requesting turn to yield too. A natural completion that wins

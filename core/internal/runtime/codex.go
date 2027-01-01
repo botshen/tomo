@@ -598,7 +598,12 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 	switch method {
 	case "item/started", "item/completed":
 		var p struct {
-			Item struct{ ID, Type, Phase, Text string }
+			Item struct {
+				ID, Type, Phase, Text, Status, Tool, Command string
+				Changes                                      []struct{ Path string }
+				ExitCode                                     *int
+				Arguments                                    json.RawMessage
+			}
 		}
 		if json.Unmarshal(paramsRaw, &p) != nil {
 			return
@@ -610,9 +615,32 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 				turn.mu.Unlock()
 			}
 		}
-		if method == "item/started" && (p.Item.Type == "commandExecution" || p.Item.Type == "fileChange" || p.Item.Type == "mcpToolCall") {
+		switch p.Item.Type {
+		case "commandExecution", "fileChange", "mcpToolCall", "webSearch", "collabAgentToolCall":
 			if turn := c.getTurn(head.ThreadID); turn != nil {
-				turn.emit(Chunk{Stage: "正在调用工具…", ExternalAction: true})
+				ch := Chunk{Tool: toolEvent(p.Item.ID, p.Item.Type, "running")}
+				if p.Item.Tool != "" {
+					ch.Tool.Target = traceName(p.Item.Tool)
+				}
+				ch.toolInput(p.Item.Arguments)
+				if p.Item.Type == "commandExecution" {
+					ch.Tool.Target = commandLabel(p.Item.Command)
+				}
+				if len(p.Item.Changes) > 0 {
+					raw, _ := json.Marshal(p.Item.Changes[0])
+					ch.toolInput(raw)
+				}
+				if method == "item/started" {
+					ch.Stage = "正在调用工具…"
+					ch.ExternalAction = true
+				} else {
+					ch.Tool.State = "completed"
+					ch.Tool.ExitCode = p.Item.ExitCode
+					if p.Item.Status == "failed" || p.Item.Status == "declined" || p.Item.ExitCode != nil && *p.Item.ExitCode != 0 {
+						ch.Tool.State = "failed"
+					}
+				}
+				turn.emit(ch)
 			}
 		}
 		if p.Item.Type == "agentMessage" && p.Item.ID != "" {
@@ -727,7 +755,15 @@ func (c *codexAppClient) handleServerRequest(rawID json.RawMessage, method strin
 			}
 			t.mu.Unlock()
 			if valid {
+				if t.emit != nil {
+					ch := Chunk{Tool: toolEvent(p.CallID, p.Tool, "running")}
+					ch.toolInput(p.Arguments)
+					t.emit(ch)
+				}
 				text, err = t.team.Invoke(p.Tool, p.Arguments)
+				if t.emit != nil {
+					t.emit(toolResult(p.CallID, p.Tool, err != nil, len(text)))
+				}
 			}
 		}
 		if err != nil {

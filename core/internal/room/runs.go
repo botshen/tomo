@@ -18,43 +18,44 @@ import (
 // All transitions (including the last-child join) happen under Service.mu.
 // Network I/O and provider callbacks always run outside the lock.
 type execution struct {
-	stream          streamBuffer
-	check           *verification
-	report          *verifyRequest
-	transfer        *transfer
-	claim           string
-	reported        model.RunStatus
-	reportedStep    int
-	run             *model.Run
-	member          model.Member
-	ctx             context.Context
-	cancel          context.CancelFunc
-	unwatch         func() bool
-	stopping        bool
-	interrupt       bool
-	steering        chan runtime.Steering
-	progress        func()
-	grant           string
-	sealed          bool
-	interacted      bool
-	terminalAllowed bool
-	terminalAsk     bool
-	copyAllowed     bool
-	wave            []string
-	waveCalls       map[string][]model.Dispatch // repeat protection until this batch returns
-	jobCalls        map[commandKey]int          // exec receipts, in memory only
-	protectedJobs   int                         // command outcomes inherited by a handoff or interrupted step
-	jobStart        int                         // first terminal job not yet delivered to the model
-	sources         []model.Reference
-	files           []model.Attachment
-	notes           []model.Message
-	admitted        []model.Message // updates in this turn, until prompt submission is known
-	backoff         bool
-	readyNotes      int // prefix to attach to the next available step
-	restartedNotes  int // of that prefix, updates which ended an active step
-	follow          string
-	reviewPending   bool
-	pendingAnswer   string
+	stream             streamBuffer
+	check              *verification
+	report             *verifyRequest
+	transfer           *transfer
+	claim              string
+	reported           model.RunStatus
+	reportedStep       int
+	run                *model.Run
+	member             model.Member
+	ctx                context.Context
+	cancel             context.CancelFunc
+	unwatch            func() bool
+	stopping           bool
+	interrupt          bool
+	steering           chan runtime.Steering
+	progress           func()
+	grant              string
+	sealed             bool
+	interacted         bool
+	terminalAllowed    bool
+	terminalAsk        bool
+	copyAllowed        bool
+	wave               []string
+	waveCalls          map[string][]model.Dispatch // repeat protection until this batch returns
+	jobCalls           map[commandKey]int          // exec receipts, in memory only
+	protectedJobs      int                         // command outcomes inherited by a handoff or interrupted step
+	jobStart           int                         // first terminal job not yet delivered to the model
+	sources            []model.Reference
+	files              []model.Attachment
+	notes              []model.Message
+	admitted           []model.Message // updates in this turn, until prompt submission is known
+	backoff            bool
+	readyNotes         int // prefix to attach to the next available step
+	restartedNotes     int // of that prefix, updates which ended an active step
+	follow             string
+	reviewPending      bool
+	autoResumeExplicit bool
+	pendingAnswer      string
 	// Only a targeted human reply submitted after the question can answer it.
 	answered bool
 	calls    map[string]string
@@ -430,10 +431,18 @@ func (s *Service) execute(ctx context.Context, req runtime.Request, msg model.Me
 		case s.slots <- struct{}{}:
 		}
 	}
-	stepCtx, progress, cancel := stepContext(ctx, stepIdle, stepLimit)
+	stepCtx, cancel := context.WithTimeoutCause(ctx, stepLimit, errStepLimit)
 	defer cancel()
 	for retry := false; ; retry = true {
-		result, err := s.attempt(stepCtx, &req, msg, progress, retry)
+		attemptCtx, progress, stop := stepContext(stepCtx, s.idleLimit, stepLimit)
+		result, err := s.attempt(attemptCtx, &req, msg, progress, retry)
+		if cause := context.Cause(attemptCtx); cause != nil {
+			err = cause
+		}
+		stop()
+		s.mu.Lock()
+		endTrace(s.messageLocked(msg.RoomID, msg.ID), err)
+		s.mu.Unlock()
 		<-s.slots
 		if cause := context.Cause(stepCtx); cause != nil {
 			s.finishStep(msg, result, cause)
@@ -492,6 +501,7 @@ func (s *Service) attempt(ctx context.Context, req *runtime.Request, msg model.M
 		m.Stage = "正在重新连接…"
 		s.emitMessageLocked(*m)
 	}
+	beginTrace(s.messageLocked(msg.RoomID, msg.ID), e.member)
 	e.progress = progress
 	e.run.Status = model.RunRunning
 	attached := e.readyNotes > 0
@@ -532,12 +542,13 @@ func (s *Service) streamChunk(key model.Message, attempt <-chan runtime.Steering
 	if m == nil {
 		return
 	}
+	traced := traceChunk(m, ch)
 	if ch.ExternalAction && !e.run.ExternalAction {
 		e.run.ExternalAction = true
 		milestone(e.run, "engine_action", "")
 		s.refreshLocked(e, "")
 	}
-	if e.progress != nil && (ch.TextDelta != "" || ch.ThinkingDelta != "" || ch.ProgressDelta != "" ||
+	if e.progress != nil && (ch.ToolDelta || ch.Tool != nil || ch.TextDelta != "" || ch.ThinkingDelta != "" || ch.ProgressDelta != "" ||
 		ch.Stage != "" && ch.Stage != m.Stage ||
 		ch.Snapshot != nil && (m.Progress != ch.Snapshot.Progress || m.Content != ch.Snapshot.Answer)) {
 		e.progress()
@@ -549,7 +560,7 @@ func (s *Service) streamChunk(key model.Message, attempt <-chan runtime.Steering
 		}
 		s.pulseLocked(e, kind)
 	}
-	if e.stream.apply(m, ch) {
+	if e.stream.apply(m, ch) || traced {
 		s.queueStreamLocked(e, m)
 	}
 }
@@ -591,6 +602,33 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 	m.Usage = result.Usage
 	if result.CompletionTokens > 0 {
 		m.CompletionTokens = result.CompletionTokens
+	}
+	stepTokens := result.CompletionTokens
+	if result.Usage != nil {
+		measured := 0
+		if result.Usage.InputTokens != nil {
+			measured += *result.Usage.InputTokens
+		}
+		if result.Usage.OutputTokens != nil {
+			measured += *result.Usage.OutputTokens
+		}
+		if measured > 0 {
+			stepTokens = measured
+		}
+	}
+	if stepTokens > 0 || result.ElapsedMS > 0 {
+		e.run.TokensUsed += stepTokens
+		e.run.ElapsedMS += result.ElapsedMS
+		if root := s.runs[e.run.RootID]; root != nil {
+			if root != e.run {
+				root.TokensUsed += stepTokens
+				root.ElapsedMS += result.ElapsedMS
+			}
+			if reason := s.stopLossReasonLocked(root); reason != "" && !root.BudgetPaused {
+				root.BudgetPaused = true
+				milestone(root, "stop_loss", reason)
+			}
+		}
 	}
 	switch {
 	case e.claim != "":

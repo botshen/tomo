@@ -1,8 +1,11 @@
 package room
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 
 	"tomo.dev/core/internal/model"
 )
@@ -13,14 +16,15 @@ type checkpoint struct {
 	Check *verification `json:"check,omitempty"`
 	// Preserve the old permission ceiling, never an executable capability.
 	// Restoration intersects it with the current project policy.
-	TerminalAllowed bool                        `json:"terminal_allowed,omitempty"`
-	TerminalAsk     bool                        `json:"terminal_ask,omitempty"`
-	WaveCalls       map[string][]model.Dispatch `json:"wave_calls,omitempty"`
-	JobStart        int                         `json:"job_start,omitempty"`
-	Wave            []string                    `json:"wave,omitempty"`
-	Notes           []string                    `json:"notes,omitempty"`
-	Follow          string                      `json:"follow,omitempty"`
-	ReviewPending   bool                        `json:"review_pending,omitempty"`
+	TerminalAllowed    bool                        `json:"terminal_allowed,omitempty"`
+	TerminalAsk        bool                        `json:"terminal_ask,omitempty"`
+	AutoResumeExplicit bool                        `json:"auto_resume_explicit,omitempty"`
+	WaveCalls          map[string][]model.Dispatch `json:"wave_calls,omitempty"`
+	JobStart           int                         `json:"job_start,omitempty"`
+	Wave               []string                    `json:"wave,omitempty"`
+	Notes              []string                    `json:"notes,omitempty"`
+	Follow             string                      `json:"follow,omitempty"`
+	ReviewPending      bool                        `json:"review_pending,omitempty"`
 }
 
 func (s *Service) checkpointsLocked() map[string]checkpoint {
@@ -32,13 +36,103 @@ func (s *Service) checkpointsLocked() map[string]checkpoint {
 		if out == nil {
 			out = make(map[string]checkpoint)
 		}
-		cp := checkpoint{Check: e.check, TerminalAllowed: e.terminalAllowed, TerminalAsk: e.terminalAsk, JobStart: e.jobStart, Wave: e.wave, WaveCalls: e.waveCalls, Follow: e.follow, ReviewPending: e.reviewPending}
+		cp := checkpoint{Check: e.check, TerminalAllowed: e.terminalAllowed, TerminalAsk: e.terminalAsk, AutoResumeExplicit: e.autoResumeExplicit, JobStart: e.jobStart, Wave: e.wave, WaveCalls: e.waveCalls, Follow: e.follow, ReviewPending: e.reviewPending}
 		for _, m := range e.notes {
 			cp.Notes = append(cp.Notes, m.ID)
 		}
 		out[id] = cp
 	}
 	return out
+}
+
+// deterministicCheckpointLocked builds a zero-LLM-cost, store-derived handoff
+// packet directly from persisted room/run/approval state, filtering out any
+// revoked workspace directories and never exposing private reasoning.
+func (s *Service) deterministicCheckpointLocked(r *model.Run, handoffNote string) (string, []string) {
+	rm := s.rooms[r.RoomID]
+	revokedDir := ""
+	if r.ProjectDir != "" && r.ProjectDir != rm.WorkDir {
+		revokedDir = r.ProjectDir
+	}
+	redact := func(text string) string {
+		if revokedDir == "" || text == "" {
+			return text
+		}
+		return strings.ReplaceAll(text, revokedDir, "[已撤权工作区]")
+	}
+	var b strings.Builder
+	b.WriteString("[确定性状态快照 · 零模型摘要交接]\n")
+	if note := strings.TrimSpace(handoffNote); note != "" {
+		fmt.Fprintf(&b, "交接说明（仅供参考）：%s\n", redact(note))
+	}
+	if revokedDir != "" {
+		b.WriteString("权限变更：原工作区已撤权或切换，涉及原目录的内容已脱敏过滤。\n")
+	}
+	if c := r.Checkpoint; c != nil {
+		fmt.Fprintf(&b, "最近公开进度：%s\n", redact(c.Summary))
+		if c.Next != "" {
+			fmt.Fprintf(&b, "未完成事项：%s\n", redact(c.Next))
+		}
+	}
+	if q := cmp.Or(r.Question, r.Unanswered); q != "" {
+		fmt.Fprintf(&b, "待决问题：%s\n", redact(q))
+	}
+	// Pending approvals owned by this run (titles/IDs only, never raw commands).
+	var pendingApprovals []string
+	for _, a := range s.approvals {
+		if a.RunID == r.ID {
+			pendingApprovals = append(pendingApprovals, fmt.Sprintf("%s (%s)", a.Title, a.ID))
+		}
+	}
+	slices.Sort(pendingApprovals)
+	if len(pendingApprovals) > 0 {
+		fmt.Fprintf(&b, "待批决策：%s\n", strings.Join(pendingApprovals, "、"))
+	}
+	// Active and completed children, filtered by current workspace authorization.
+	if len(r.Children) > 0 {
+		var allowedChildren []string
+		var activeLines []string
+		for _, cid := range r.Children {
+			child := s.runs[cid]
+			if child == nil {
+				continue
+			}
+			childRoom := s.rooms[child.RoomID]
+			if child.ProjectDir != "" && child.ProjectDir != rm.WorkDir && !childRoom.CopyReady {
+				continue
+			}
+			if !child.Status.Terminal() {
+				activeLines = append(activeLines, fmt.Sprintf("- %s · %s · %s · %s", child.Alias, child.ID, child.Status, redact(child.Title)))
+			} else {
+				allowedChildren = append(allowedChildren, cid)
+			}
+		}
+		if len(activeLines) > 0 {
+			b.WriteString("活跃子任务（请勿重复派发）：\n" + strings.Join(activeLines, "\n") + "\n")
+		}
+		if len(allowedChildren) > 0 {
+			b.WriteString("已完成子任务，完成项不要重做：" + redact(truncateRunes(s.resultsLocked(allowedChildren), 8000)) + "\n")
+		}
+	}
+	if len(r.Jobs) > 0 {
+		b.WriteString(redact(jobResults(r.Jobs)))
+	}
+	if r.ExternalAction {
+		b.WriteString("之前的引擎已报告工具操作，结果可能不完整。先核对现场，不得重复执行。\n")
+	}
+	// Include last public output when resuming a terminal run (live runs carry
+	// pendingAnswer directly in continueLocked).
+	if m := s.messageLocked(r.RoomID, r.MessageID); r.Status.Terminal() && m != nil && m.AuthorKind == "bot" {
+		if text := strings.TrimSpace(m.Content); text != "" && text != r.Result {
+			fmt.Fprintf(&b, "此前尚未完成的公开回复（仅作参考）：%s\n", redact(truncateRunes(text, 2400)))
+		}
+	}
+	var updates strings.Builder
+	referenced := s.writeUpdatesLocked(&updates, r)
+	if updates.Len() > 0 {
+		b.WriteString(redact(updates.String()) + "\n")
+	}
+	return b.String(), referenced
 }
 
 // Reattach only complete, quiescent trees with at least one pending question.
@@ -74,7 +168,7 @@ func (s *Service) restoreWaitersLocked(waiters map[string]checkpoint) {
 			if err != nil {
 				break
 			}
-			e := &execution{run: r, check: cp.Check, jobStart: cp.JobStart, member: member, ctx: context.Background(), wave: cp.Wave, waveCalls: cp.WaveCalls, follow: cp.Follow, reviewPending: cp.ReviewPending}
+			e := &execution{run: r, check: cp.Check, jobStart: cp.JobStart, member: member, ctx: context.Background(), wave: cp.Wave, waveCalls: cp.WaveCalls, follow: cp.Follow, reviewPending: cp.ReviewPending, autoResumeExplicit: cp.AutoResumeExplicit}
 			e.terminalAllowed = cp.TerminalAllowed && rm.SharedTools && s.canUseTerminalLocked(r)
 			e.terminalAsk = cp.TerminalAsk || s.terminalAsk[r.RoomID]
 			for _, mid := range cp.Notes {
