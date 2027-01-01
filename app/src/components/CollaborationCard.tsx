@@ -7,6 +7,7 @@ import { Avatar } from "./Avatar";
 import { hint } from "../ui/Actions";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
+import { engineShortBadge, isDirectApiEngine } from "../workflows";
 
 export type TimelineMessage = Message & { assignments?: Message[] };
 
@@ -309,6 +310,18 @@ export function CollaborationCard(props: {
                         <Text class="shrink text-xs text-muted-foreground line-clamp-1">
                           {item().author_name}
                         </Text>
+                      ) : null}
+                      {!props.compact && !branch() && engineShortBadge(item().engine) ? (
+                        <View
+                          style={continuousSurface(5)}
+                          class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(item().engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                        >
+                          <Text
+                            class={`text-[10px] font-medium ${isDirectApiEngine(item().engine) ? "text-amber-600" : "text-muted-foreground"}`}
+                          >
+                            {engineShortBadge(item().engine)}
+                          </Text>
+                        </View>
                       ) : null}
                     </View>
                     {note() ? (

@@ -470,3 +470,43 @@ export function decideApproval(id:string, allow:boolean) {
     method:"POST",headers:{"X-Tomo-Local":"interactive"},body:JSON.stringify({allow}),
   });
 }
+
+export interface WorkflowTemplate {
+  id: string;
+  title: string;
+  title_en?: string;
+  description: string;
+  description_en?: string;
+  source: "builtin" | "project";
+  file?: string;
+  mode?: string;
+  tags?: string[];
+  prompt: string;
+}
+
+export interface RepoPolicy {
+  active: boolean;
+  source?: string;
+  ask_first?: string[];
+  deny_commands?: string[];
+  protected_paths?: string[];
+  rules?: string[];
+  max_repeat_steps?: number;
+  parse_error?: string;
+}
+
+export async function fetchRoomWorkflows(roomId: string, signal?: AbortSignal): Promise<WorkflowTemplate[]> {
+  const data = await reqJSON<{ workflows?: WorkflowTemplate[] }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/workflows`,
+    { signal },
+  );
+  return data.workflows ?? [];
+}
+
+export async function fetchRoomPolicy(roomId: string, signal?: AbortSignal): Promise<RepoPolicy> {
+  const data = await reqJSON<{ policy?: RepoPolicy }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/policy`,
+    { signal },
+  );
+  return data.policy ?? { active: false };
+}

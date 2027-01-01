@@ -9,6 +9,7 @@ import { Icon } from "../ui/Icon";
 import { continuousSurface, floatingGlass, isDarkAppearance } from "../ui/glass";
 import { Avatar } from "./Avatar";
 import { memberSubtitle } from "./AgentIdentity";
+import { engineShortBadge, isDirectApiEngine } from "../workflows";
 
 interface Props {
   room: () => Room | undefined;
@@ -74,6 +75,18 @@ export function Recipients(props: Props) {
           <Text class="text-xs font-medium text-foreground shrink line-clamp-1">
             {caption() || word("recipients")}
           </Text>
+          {!props.compact() && recipients().length === 1 && engineShortBadge(recipients()[0]?.engine) ? (
+            <View
+              style={continuousSurface(5)}
+              class={`px-1.5 py-0.5 ${isDirectApiEngine(recipients()[0]?.engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+            >
+              <Text
+                class={`text-[10px] font-medium ${isDirectApiEngine(recipients()[0]?.engine) ? "text-amber-600" : "text-muted-foreground"}`}
+              >
+                {engineShortBadge(recipients()[0]?.engine)}
+              </Text>
+            </View>
+          ) : null}
           <Icon name="chevron-down" size={12} tone="muted" />
         </View>
       )}
@@ -141,7 +154,21 @@ export function Recipients(props: Props) {
                         animate={false}
                       />
                       <View class="flex-1 min-w-0 gap-0.5">
-                        <Text class="text-[13px] font-medium text-foreground line-clamp-1">{m().alias}</Text>
+                        <View class="flex-row items-center gap-1.5">
+                          <Text class="shrink text-[13px] font-medium text-foreground line-clamp-1">{m().alias}</Text>
+                          {engineShortBadge(m().engine) ? (
+                            <View
+                              style={continuousSurface(5)}
+                              class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(m().engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                            >
+                              <Text
+                                class={`text-[10px] font-medium ${isDirectApiEngine(m().engine) ? "text-amber-600" : "text-muted-foreground"}`}
+                              >
+                                {engineShortBadge(m().engine)}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                         <Text class="text-xs text-muted-foreground line-clamp-1">
                           {run()?.question || (run() ? statusLabel(run()?.status) : memberSubtitle(m()))}
                         </Text>

@@ -12,7 +12,7 @@ const engines: Record<EngineKind, string> = {
   claude: "Claude Code",
   pi: "Pi",
   acp: "ACP",
-  openai: "API",
+  openai: "OpenAI API",
   ollama: "Ollama",
   demo: "Demo",
 };
@@ -39,7 +39,7 @@ export function searchAgents(agents: AgentProfile[], query: string) {
   const q = query.trim().toLowerCase();
   if (!q) return agents;
   return agents.filter((a) =>
-    [a.name, a.engine, engines[a.engine], a.model, a.soul].join(" ").toLowerCase().includes(q),
+    [a.name, a.engine, engines[a.engine], a.engine === "openai" ? "api" : "", a.model, a.soul].join(" ").toLowerCase().includes(q),
   );
 }
 

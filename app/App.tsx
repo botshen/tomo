@@ -95,6 +95,8 @@ import { AttachButton, AttachmentViewer, createFileViewer, DraftAttachments, Mes
 import { ThreadPanel } from "./src/components/ThreadPanel";
 import { createTerminalDeck, TerminalPanel } from "./src/components/TerminalPanel";
 import { TaskPanel } from "./src/components/TaskPanel";
+import { WorkflowPicker } from "./src/components/WorkflowPicker";
+import { applyWorkflowPrompt, directApiWorkspaceWarning, engineShortBadge, isDirectApiEngine } from "./src/workflows";
 import { local, locale, tr } from "./src/i18n";
 import { engineName, memberSubtitle } from "./src/components/AgentIdentity";
 import type {
@@ -2163,8 +2165,29 @@ export function App() {
                       class="text-[15px] text-foreground"
                     />
                   </View>
+                  {directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en") ? (
+                    <View
+                      style={continuousSurface(8)}
+                      class="px-2.5 py-1 bg-amber-500/10 border border-amber-500/20 flex-row items-center gap-1.5"
+                    >
+                      <Icon name="lightbulb" size={12} tone="amber" />
+                      <Text class="flex-1 text-[11px] text-amber-700 dark:text-amber-400 line-clamp-1">
+                        {directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en")}
+                      </Text>
+                    </View>
+                  ) : null}
                   <View class="flex-row items-center gap-1.5">
                     <AttachButton id={activeRoomId} drafts={attachments} focus={() => composerInputRef?.focus()} />
+                    <WorkflowPicker
+                      roomId={activeRoomId}
+                      workDir={() => activeRoom()?.work_dir}
+                      connected={connected}
+                      compact={compact}
+                      onApply={(tpl) => {
+                        writeDraft(activeRoomId(), applyWorkflowPrompt(draft(), tpl));
+                        composerInputRef?.focus();
+                      }}
+                    />
                     {(activeRoom()?.members.length ?? 0) > 1 ? (
                       <Recipients room={activeRoom} target={target} draft={draft} compact={compact}
                         onTarget={(id) => {choose(id); composerInputRef?.focus();}} />
@@ -2178,6 +2201,18 @@ export function App() {
                           <Text class="shrink text-xs text-muted-foreground line-clamp-1">
                             {modelLabel()}
                           </Text>
+                          {primaryMember() && engineShortBadge(primaryMember()?.engine) ? (
+                            <View
+                              style={continuousSurface(5)}
+                              class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(primaryMember()?.engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                            >
+                              <Text
+                                class={`text-[10px] font-medium ${isDirectApiEngine(primaryMember()?.engine) ? "text-amber-600" : "text-muted-foreground"}`}
+                              >
+                                {engineShortBadge(primaryMember()?.engine)}
+                              </Text>
+                            </View>
+                          ) : null}
                           <Icon name="chevron-down" size={11} tone="muted" />
                         </View>
                       </View>
@@ -2252,7 +2287,7 @@ export function App() {
       {terminalView(false)}
 
       {showTaskHistory() ? (
-        <TaskPanel onQuote={addDiff} initialRun={viewedTask} canTile={() => windowWidth() >= 790} onTile={openTaskTiles} onReview={showInbox} room={activeRoom} rooms={rooms} terminalRevision={terminals.revision}
+        <TaskPanel onQuote={addDiff} initialRun={viewedTask} canTile={() => windowWidth() >= 790} onTile={openTaskTiles} onReview={showInbox} room={activeRoom} rooms={rooms} messages={activeMessages} terminalRevision={terminals.revision}
           onTerminal={(t) => visitTerminal(t,false)} onPeek={openPeek} onDetach={detachRoom} onClose={() => tasksOpen.set(false)} />
       ) : null}
 
