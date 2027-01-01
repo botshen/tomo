@@ -1,22 +1,34 @@
-import { computed, effect, List, signal, Text, View, type ListRef } from "nsh";
+import { computed, effect, List, Scroll, signal, Text, View, type ListRef } from "nsh";
 import { RunAvatar } from "./Avatar";
 import { ToolbarAction, hint } from "../ui/Actions";
 import { TextView } from "nsh/base";
-import { fetchRunHistory, fetchRunTree, resumeRun } from "../api";
+import { fetchRoomPolicy, fetchRunHistory, fetchRunTree, resumeRun, type RepoPolicy } from "../api";
 import { terminalAPI, type LocalTerminal } from "../terminal";
 import { idleCallers, plainPreview } from "../collaboration";
 import { failureText, statusDotClass, statusLabel, word } from "../collabText";
-import type { Room, RunListItem, RunRecord } from "../types";
+import { local } from "../i18n";
+import type { Message, Room, RunListItem, RunRecord } from "../types";
 import { activityClock, eventLabel, progressLabel, resultLabel, resultStatus } from "../activity";
 import { TaskTrail } from "./TaskTrail";
 import { ChangesButton } from "./Changes";
+import { ExecutionDetails } from "./ExecutionDetails";
 import { ReviewCommand, RunStopButton } from "./RunControls";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
+import { engineShortBadge, isDirectApiEngine, summarizeRoomTraces } from "../workflows";
+
+type WorkbenchTab = "tasks" | "changes" | "trace";
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
+  return String(n);
+}
 
 export function TaskPanel(props: {
   room: () => Room | undefined;
   rooms: () => Room[];
+  messages?: () => Message[];
   onPeek: (id: string, runId?: string) => void;
   onDetach: (id: string) => void;
   onQuote: import("../diffQuote").AddDiffQuote;
@@ -29,6 +41,8 @@ export function TaskPanel(props: {
   terminalRevision: () => number;
 }) {
   let list: ListRef | null = null;
+  const tab = signal<WorkbenchTab>("tasks");
+  const policy = signal<RepoPolicy>({ active: false });
   const roots = signal<RunListItem[]>([]);
   const historyError = signal("");
   const treeError = signal("");
@@ -135,7 +149,36 @@ export function TaskPanel(props: {
     loaded.set(false);
     issue.set("");
     expanded.set({});
+    policy.set({ active: false });
   });
+  effect(() => {
+    const roomId = id();
+    const wd = props.room()?.work_dir;
+    if (!roomId || !wd) {
+      policy.set({ active: false });
+      return;
+    }
+    const ctrl = new AbortController();
+    void fetchRoomPolicy(roomId, ctrl.signal)
+      .then((p) => {
+        if (!ctrl.signal.aborted) policy.set(p);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  });
+  const memberEngine = (run: RunRecord) => {
+    const rm = props.rooms().find((r) => r.id === run.room_id) ?? props.room();
+    return rm?.members.find((m) => m.id === run.member_id || m.alias === run.alias)?.engine;
+  };
+  const copyRooms = computed(() => {
+    const rid = id();
+    if (!rid) return [];
+    const treeRooms = new Set(tree().map((r) => r.room_id));
+    return props.rooms().filter(
+      (r) => !!r.copy_base && (r.id === rid || r.parent_id === rid || treeRooms.has(r.id)),
+    );
+  });
+  const traceSummary = computed(() => summarizeRoomTraces(props.messages?.() ?? []));
   effect(() => {
     const roomId = id();
     historyRevision();
@@ -207,6 +250,245 @@ export function TaskPanel(props: {
         <Text class="flex-1 text-sm font-semibold text-foreground">{word("history")}</Text>
         <ToolbarAction label={word("closePane")} icon="close" onPress={props.onClose} />
       </View>
+      <View class="shrink-0 px-3 py-2 border-b border-border/60 bg-card/70 flex-row gap-1">
+        {(["tasks", "changes", "trace"] as WorkbenchTab[]).map((key) => {
+          const active = () => tab() === key;
+          const badge = () =>
+            key === "changes"
+              ? copyRooms().length
+              : key === "trace"
+                ? traceSummary().toolCalls
+                : 0;
+          const labelText = () =>
+            key === "tasks"
+              ? local("进度", "Tasks")
+              : key === "changes"
+                ? local("改动", "Changes")
+                : local("轨迹与策略", "Trace");
+          return (
+            <View
+              role="button"
+              accessibilityLabel={labelText()}
+              accessibilityState={{ selected: active() }}
+              onPress={() => tab.set(key)}
+              style={continuousSurface(8)}
+              class={`flex-1 h-7 px-2 flex-row items-center justify-center gap-1 ${
+                active() ? "bg-foreground/10" : "hover:bg-foreground/5 active:bg-accent"
+              }`}
+            >
+              <Text class={`text-xs font-medium line-clamp-1 ${active() ? "text-foreground" : "text-muted-foreground"}`}>
+                {labelText()}
+              </Text>
+              {badge() > 0 ? (
+                <View style={continuousSurface(5)} class="px-1 py-0.5 bg-foreground/8">
+                  <Text class="text-[10px] font-mono text-muted-foreground">{badge()}</Text>
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+      {tab() === "changes" ? (
+        <Scroll class="flex-1 overflow-hidden" contentClass="p-3.5 gap-3">
+          {copyRooms().length === 0 ? (
+            <View class="items-center justify-center py-14 px-4 gap-2.5">
+              <Icon name="diff" size={22} tone="muted" />
+              <Text class="text-[13px] font-medium text-foreground">
+                {local("当前暂无隔离改动副本", "No isolated Git copies yet")}
+              </Text>
+              <Text class="text-xs text-muted-foreground text-center">
+                {local(
+                  "开启「隔离副本」权限并委派写代码任务后，所有文件 Diff 与一键审阅卡片会集中汇总在这里。",
+                  "Enable Isolated Copies in room settings to inspect file diffs and review changes side-by-side here.",
+                )}
+              </Text>
+            </View>
+          ) : (
+            <Each of={copyRooms()} key={(r) => r.id}>
+              {(copy) => (
+                <View
+                  style={continuousSurface(14)}
+                  class="bg-card border border-border/75 p-3 gap-2"
+                >
+                  <View class="flex-row items-center gap-2">
+                    <Icon name="branch" size={14} tone="foreground" />
+                    <Text class="flex-1 text-[13px] font-semibold text-foreground line-clamp-1">
+                      {copy().title}
+                    </Text>
+                    <View class={`w-1.5 h-1.5 rounded-full ${statusDotClass(copy().status)}`} />
+                  </View>
+                  <Text class="text-xs font-mono text-muted-foreground line-clamp-1">
+                    {word("copyMode")} · {copy().copy_base?.slice(0, 8)}
+                  </Text>
+                  <View class="flex-row items-center gap-2 pt-0.5">
+                    <ChangesButton onQuote={props.onQuote} room={copy} />
+                    {copy().id !== id() ? (
+                      <View
+                        role="button"
+                        onPress={() => props.onPeek(copy().id)}
+                        style={continuousSurface(8)}
+                        class="h-7 px-2.5 bg-muted flex-row items-center gap-1 hover:bg-accent"
+                      >
+                        <Text class="text-xs font-medium text-foreground">{word("peek")}</Text>
+                        <Icon name="chevron-right" size={12} tone="muted" />
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+              )}
+            </Each>
+          )}
+        </Scroll>
+      ) : tab() === "trace" ? (
+        <Scroll class="flex-1 overflow-hidden" contentClass="p-3.5 gap-3">
+          <View style={continuousSurface(14)} class="bg-card border border-border/75 p-3 gap-2">
+            <View class="flex-row items-center justify-between">
+              <Text class="text-xs font-semibold text-foreground">
+                {local("仓库策略门禁 (.tomo/policy.json)", "Repo Policy (.tomo/policy.json)")}
+              </Text>
+              <View
+                style={continuousSurface(6)}
+                class={`px-1.5 py-0.5 ${
+                  policy().parse_error
+                    ? "bg-destructive/15"
+                    : policy().active
+                      ? "bg-emerald-500/12"
+                      : "bg-muted"
+                }`}
+              >
+                <Text
+                  class={`text-[10px] font-medium ${
+                    policy().parse_error
+                      ? "text-destructive"
+                      : policy().active
+                        ? "text-emerald-600"
+                        : "text-muted-foreground"
+                  }`}
+                >
+                  {policy().parse_error
+                    ? local("配置异常", "Invalid")
+                    : policy().active
+                      ? local("已生效", "Active")
+                      : local("未配置", "Off")}
+                </Text>
+              </View>
+            </View>
+            {policy().parse_error ? (
+              <Text class="text-xs text-destructive">{policy().parse_error}</Text>
+            ) : policy().active ? (
+              <View class="gap-1">
+                {policy().deny_commands?.length ? (
+                  <Text class="text-xs text-destructive">
+                    {local("禁止命令：", "Deny: ")}
+                    {policy().deny_commands!.join(" · ")}
+                  </Text>
+                ) : null}
+                {policy().ask_first?.length ? (
+                  <Text class="text-xs text-amber-600">
+                    {local("需审批：", "Ask-first: ")}
+                    {policy().ask_first!.join(" · ")}
+                  </Text>
+                ) : null}
+                {policy().protected_paths?.length ? (
+                  <Text class="text-xs text-muted-foreground">
+                    {local("受保护路径：", "Protected: ")}
+                    {policy().protected_paths!.join(" · ")}
+                  </Text>
+                ) : null}
+                {policy().rules?.length ? (
+                  <Text class="text-xs text-muted-foreground">
+                    {local("注入规则：", "Rules: ")}
+                    {policy().rules!.length}
+                  </Text>
+                ) : null}
+              </View>
+            ) : (
+              <Text class="text-xs text-muted-foreground">
+                {local(
+                  "在项目根目录创建 .tomo/policy.json 可配置 ask_first / deny_commands / protected_paths / rules 自动门禁。",
+                  "Add .tomo/policy.json in your workspace to enforce ask_first, deny_commands, and repo rules.",
+                )}
+              </Text>
+            )}
+          </View>
+
+          <View style={continuousSurface(14)} class="bg-card border border-border/75 p-3 gap-2">
+            <Text class="text-xs font-semibold text-foreground">
+              {local("本会话执行统计", "Session Execution Metrics")}
+            </Text>
+            <View class="flex-row flex-wrap gap-2">
+              <View style={continuousSurface(8)} class="px-2.5 py-1.5 bg-muted/70">
+                <Text class="text-[10px] text-muted-foreground">{local("输入 / 输出", "In / Out")}</Text>
+                <Text class="text-xs font-mono font-medium text-foreground">
+                  {formatCompactCount(traceSummary().inputTokens)} / {formatCompactCount(traceSummary().outputTokens)}
+                </Text>
+              </View>
+              <View style={continuousSurface(8)} class="px-2.5 py-1.5 bg-muted/70">
+                <Text class="text-[10px] text-muted-foreground">{local("工具调用", "Tools")}</Text>
+                <Text class="text-xs font-mono font-medium text-foreground">
+                  {traceSummary().toolCalls}
+                </Text>
+              </View>
+              {traceSummary().cachedTokens > 0 ? (
+                <View style={continuousSurface(8)} class="px-2.5 py-1.5 bg-muted/70">
+                  <Text class="text-[10px] text-muted-foreground">{local("缓存命中", "Cached")}</Text>
+                  <Text class="text-xs font-mono font-medium text-emerald-600">
+                    {formatCompactCount(traceSummary().cachedTokens)}
+                  </Text>
+                </View>
+              ) : null}
+              {traceSummary().compactions > 0 ? (
+                <View style={continuousSurface(8)} class="px-2.5 py-1.5 bg-muted/70">
+                  <Text class="text-[10px] text-muted-foreground">{local("上下文折叠", "Compactions")}</Text>
+                  <Text class="text-xs font-mono font-medium text-foreground">
+                    {traceSummary().compactions}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+
+          {traceSummary().tracedMessages.length === 0 ? (
+            <View class="items-center justify-center py-8 gap-2">
+              <Icon name="history" size={20} tone="muted" />
+              <Text class="text-xs text-muted-foreground">
+                {local("暂无工具调用或请求诊断轨迹", "No tool or request traces yet")}
+              </Text>
+            </View>
+          ) : (
+            <Each of={traceSummary().tracedMessages.slice(0, 12)} key={(m) => m.id}>
+              {(msg) => (
+                <View style={continuousSurface(14)} class="bg-card border border-border/75 p-3 gap-1.5">
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="flex-1 text-xs font-semibold text-foreground line-clamp-1">
+                      {msg().author_name}
+                    </Text>
+                    {engineShortBadge(msg().engine) ? (
+                      <View
+                        style={continuousSurface(5)}
+                        class={`px-1.5 py-0.5 ${isDirectApiEngine(msg().engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                      >
+                        <Text
+                          class={`text-[10px] font-medium ${isDirectApiEngine(msg().engine) ? "text-amber-600" : "text-muted-foreground"}`}
+                        >
+                          {engineShortBadge(msg().engine)}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <Text class="text-[10px] font-mono text-muted-foreground">
+                      {msg().created_at.slice(11, 19)}
+                    </Text>
+                  </View>
+                  {msg().error ? (
+                    <Text class="text-xs text-destructive line-clamp-2">{msg().error}</Text>
+                  ) : null}
+                  {msg().trace ? <ExecutionDetails message={msg} /> : null}
+                </View>
+              )}
+            </Each>
+          )}
+        </Scroll>
+      ) : (
       <List
         ref={(el) => {
           list = el;
@@ -269,9 +551,22 @@ export function TaskPanel(props: {
                           class={`flex-row flex-1 min-w-0 gap-1.5 items-center py-0.5 ${long(run()) ? "hover:bg-muted active:bg-accent" : ""}`}
                         >
                           <RunAvatar rooms={props.rooms} run={run} size={24} />
-                          <Text class="flex-1 min-w-0 text-[13px] text-foreground font-medium line-clamp-1">
+                          <Text class="shrink min-w-0 text-[13px] text-foreground font-medium line-clamp-1">
                             {run().alias}
                           </Text>
+                          {engineShortBadge(memberEngine(run())) ? (
+                            <View
+                              style={continuousSurface(5)}
+                              class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(memberEngine(run())) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                            >
+                              <Text
+                                class={`text-[10px] font-medium ${isDirectApiEngine(memberEngine(run())) ? "text-amber-600" : "text-muted-foreground"}`}
+                              >
+                                {engineShortBadge(memberEngine(run()))}
+                              </Text>
+                            </View>
+                          ) : null}
+                          <View class="flex-1" />
                           <View
                             class={`w-1.5 h-1.5 rounded-full ${run().next_phase_id ? "bg-slate-300" : run().verdict === "revise" ? "bg-amber-500" : statusDotClass(run().question ? "waiting_input" : resultStatus(run()))}`}
                           />
@@ -449,6 +744,7 @@ export function TaskPanel(props: {
           </View>
         )}
       </List>
+      )}
     </View>
   );
 }
