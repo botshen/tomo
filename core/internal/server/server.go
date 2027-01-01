@@ -33,16 +33,36 @@ func New(rooms *room.Service, agentStore *agents.Store, cfg *config.Store) *Serv
 		cfg:    cfg,
 		mux:    http.NewServeMux(),
 	}
+	if agentStore != nil {
+		rooms.SetRoster(func() []model.Member {
+			var result []model.Member
+			for _, a := range agentStore.List() {
+				m := agentToMember(a, false)
+				m.ID = a.ID
+				result = append(result, m)
+			}
+			return result
+		})
+	}
 	s.routes()
+	s.collaborationRoutes()
+	s.terminalRoutes()
+	s.localRoutes()
 	return s
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if !allowOrigin(w, r) {
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && s.rooms.StorageIssue() == "unreadable" {
+		writeErr(w, http.StatusServiceUnavailable, "local history could not be loaded. Resolve the storage issue and restart tomod")
 		return
 	}
 	s.mux.ServeHTTP(w, r)
@@ -53,9 +73,22 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"service": "tomod",
-			"version": "0.4.0",
+			"version": "0.6.0",
+			"storage": s.rooms.StorageIssue(),
 		})
 	})
+
+	s.mux.HandleFunc("POST /api/storage/retry", func(w http.ResponseWriter, r *http.Request) {
+		if !s.rooms.RetrySave() {
+			writeErr(w, http.StatusServiceUnavailable, "local history has not been saved")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"saved": true})
+	})
+
+	// --- Local filesystem directory browser & native picker ---
+	s.mux.HandleFunc("GET /api/fs/dirs", s.handleListDirs)
+	s.mux.HandleFunc("POST /api/fs/pick-dir", s.handlePickDir)
 
 	// --- User-created Agents (Roster) ---
 	s.mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +114,7 @@ func (s *Server) routes() {
 		}
 		created, err := s.agents.Create(in)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeAgentError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"agent": created})
@@ -98,12 +131,8 @@ func (s *Server) routes() {
 			return
 		}
 		updated, err := s.agents.Update(r.PathValue("id"), in)
-		if errors.Is(err, agents.ErrAgentNotFound) {
-			writeErr(w, http.StatusNotFound, err.Error())
-			return
-		}
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeAgentError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"agent": updated})
@@ -115,7 +144,7 @@ func (s *Server) routes() {
 			return
 		}
 		if err := s.agents.Delete(r.PathValue("id")); err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+			writeAgentError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -145,7 +174,7 @@ func (s *Server) routes() {
 		}
 		if s.cfg != nil {
 			if err := s.cfg.Save(next); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
+				writeErr(w, http.StatusInternalServerError, "could not save local configuration")
 				return
 			}
 			next = s.cfg.Get()
@@ -153,7 +182,7 @@ func (s *Server) routes() {
 		discover.InvalidateCache()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"config": next,
-			"items":  discover.Catalog(next),
+			"items":  s.catalog(next),
 		})
 	})
 
@@ -216,11 +245,7 @@ func (s *Server) routes() {
 		if s.cfg != nil {
 			cur = s.cfg.Get()
 		}
-		items := discover.Catalog(cur)
-		if items == nil {
-			items = []model.CatalogItem{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.catalog(cur)})
 	})
 
 	s.mux.HandleFunc("POST /api/catalog/refresh", func(w http.ResponseWriter, r *http.Request) {
@@ -229,11 +254,7 @@ func (s *Server) routes() {
 		if s.cfg != nil {
 			cur = s.cfg.Get()
 		}
-		items := discover.Catalog(cur)
-		if items == nil {
-			items = []model.CatalogItem{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.catalog(cur)})
 	})
 
 	// --- Rooms & Child Sub-threads ---
@@ -275,13 +296,14 @@ func (s *Server) routes() {
 			Title         *string `json:"title"`
 			StewardID     *string `json:"steward_id"`
 			HandoffBudget *int    `json:"handoff_budget"`
+			CodexWrite    *bool   `json:"codex_write"`
 			WorkDir       *string `json:"work_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		rm, err := s.rooms.UpdateRoom(id, body.Title, body.StewardID, body.HandoffBudget, body.WorkDir)
+		rm, err := s.rooms.UpdateRoom(id, body.Title, body.StewardID, body.HandoffBudget, body.WorkDir, body.CodexWrite)
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -366,6 +388,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rooms/{id}/subthreads", func(w http.ResponseWriter, r *http.Request) {
 		parentID := r.PathValue("id")
 		var body struct {
+			CallerID   string           `json:"caller_id"`
 			MemberID   string           `json:"member_id"`
 			Alias      string           `json:"alias"`
 			Engine     model.EngineKind `json:"engine"`
@@ -374,12 +397,17 @@ func (s *Server) routes() {
 			Soul       string           `json:"soul"`
 			Title      string           `json:"title"`
 			Prompt     string           `json:"prompt"`
+			Context    string           `json:"context"`
+			Cutoff     string           `json:"cutoff"`
+			References []string         `json:"references"`
+			AutoResume bool             `json:"auto_resume"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
 		child, card, err := s.rooms.SpawnSubthread(context.Background(), parentID, room.SpawnSubthreadRequest{
+			CallerID:   body.CallerID,
 			MemberID:   body.MemberID,
 			Alias:      body.Alias,
 			Engine:     body.Engine,
@@ -388,13 +416,10 @@ func (s *Server) routes() {
 			Soul:       body.Soul,
 			Title:      body.Title,
 			Prompt:     body.Prompt,
+			Context:    body.Context, Cutoff: body.Cutoff, References: body.References, AutoResume: body.AutoResume,
 		})
-		if errors.Is(err, room.ErrRoomNotFound) || errors.Is(err, room.ErrMemberNotFound) {
-			writeErr(w, http.StatusNotFound, err.Error())
-			return
-		}
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			collaborationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -404,6 +429,11 @@ func (s *Server) routes() {
 	})
 
 	s.mux.HandleFunc("GET /api/rooms/{id}/wait", func(w http.ResponseWriter, r *http.Request) {
+		until := r.URL.Query().Get("until")
+		if until != "" && until != "done" && until != "waiting_input" {
+			collaborationError(w, room.ErrInvalid)
+			return
+		}
 		sec := 120
 		if raw := r.URL.Query().Get("timeout"); raw != "" {
 			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 600 {
@@ -412,7 +442,7 @@ func (s *Server) routes() {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(sec)*time.Second)
 		defer cancel()
-		rm, err := s.rooms.WaitRoom(ctx, r.PathValue("id"))
+		rm, q, err := s.rooms.WaitRoomFor(ctx, r.PathValue("id"), until == "waiting_input")
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -425,7 +455,11 @@ func (s *Server) routes() {
 			writeErr(w, http.StatusGatewayTimeout, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
+		out := map[string]any{"room": rm}
+		if q != nil {
+			out["question"] = q
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 
 	s.mux.HandleFunc("POST /api/rooms/{id}/post", func(w http.ResponseWriter, r *http.Request) {
@@ -472,23 +506,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rooms/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Content string `json:"content"`
+			Mode    string `json:"mode"`
+			RunID   string `json:"run_id"`
 			Target  string `json:"target"` // "" | "all" | member_id
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		files, ok := messageBody(w, r, &body)
+		if !ok {
 			return
 		}
-		userMsg, botMsgs, err := s.rooms.SendMessage(context.Background(), r.PathValue("id"), body.Content, strings.TrimSpace(body.Target))
-		if errors.Is(err, room.ErrRoomNotFound) {
-			writeErr(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, room.ErrRoomBusy) {
-			writeErr(w, http.StatusConflict, err.Error())
-			return
-		}
+		userMsg, botMsgs, err := s.rooms.SubmitFiles(context.Background(), r.PathValue("id"), body.Content, strings.TrimSpace(body.Target), body.Mode, body.RunID, nil, files)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			collaborationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -497,6 +525,7 @@ func (s *Server) routes() {
 		})
 	})
 
+	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 	s.mux.HandleFunc("GET /api/rooms/{id}/events", s.handleSSE)
 }
 
@@ -525,7 +554,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch, cancel := s.rooms.Subscribe(r.PathValue("id"))
+	var ch <-chan model.StreamEvent
+	var cancel func()
+	if id := r.PathValue("id"); id != "" {
+		ch, cancel = s.rooms.Subscribe(id)
+	} else {
+		ch, cancel = s.rooms.SubscribeViews(r.URL.Query().Get("room"), r.URL.Query()["also"])
+	}
 	defer cancel()
 
 	fmt.Fprint(w, ": connected\n\n")
@@ -541,12 +576,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
-		case ev := <-ch:
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
 			raw, err := json.Marshal(ev)
 			if err != nil {
 				continue
 			}
-			fmt.Fprintf(w, "data: %s\n\n", raw)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -556,6 +596,26 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Catalog reads, refreshes and settings changes must expose the same providers.
+func (s *Server) catalog(cfg model.LocalConfig) []model.CatalogItem {
+	items := append(discover.Catalog(cfg), s.cfg.ACPCatalog()...)
+	if items == nil {
+		return []model.CatalogItem{}
+	}
+	return items
+}
+
+func writeAgentError(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	switch {
+	case errors.Is(err, agents.ErrAgentNotFound):
+		code = http.StatusNotFound
+	case errors.Is(err, agents.ErrSave):
+		code = http.StatusInternalServerError
+	}
+	writeErr(w, code, err.Error())
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {

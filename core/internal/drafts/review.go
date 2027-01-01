@@ -1,0 +1,82 @@
+package drafts
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+type File struct {
+	Path    string `json:"path"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
+	Binary  bool   `json:"binary,omitempty"`
+}
+type Review struct {
+	Base      string `json:"base"`
+	Directory string `json:"directory"`
+	Files     []File `json:"files"`
+	Patch     string `json:"patch,omitempty"`
+}
+
+// Always compare to the pinned commit, including new non-ignored files. Use
+// a throwaway index so a review cannot stage files or undo a worker's changes.
+func Inspect(ctx context.Context, state, key, work, sha string, withPatch bool) (Review, error) {
+	if !revision.MatchString(sha) || Validate(state, key, work) != nil {
+		return Review{}, ErrUnavailable
+	}
+	dir := filepath.Dir(work)
+	tmp, err := os.MkdirTemp(dir, ".review-")
+	if err != nil {
+		return Review{}, err
+	}
+	defer os.RemoveAll(tmp)
+	index := filepath.Join(tmp, "index")
+	run := func(args ...string) ([]byte, error) {
+		opts := []string{"--git-dir=" + filepath.Join(dir, "repo"), "--work-tree=" + work}
+		return git(ctx, work, index, 2<<20, append(opts, args...)...)
+	}
+	if _, err := run("read-tree", sha); err != nil {
+		return Review{}, err
+	}
+	if _, err := run("add", "--intent-to-add", "--all", "--", "."); err != nil {
+		return Review{}, err
+	}
+	args := []string{"diff", "--ita-invisible-in-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all"}
+	stats, err := run(append(args, "--numstat", "-z", sha, "--")...)
+	if err != nil {
+		return Review{}, err
+	}
+	result := Review{Base: sha, Directory: work, Files: []File{}}
+	for _, row := range bytes.Split(stats, []byte{0}) {
+		if len(row) == 0 {
+			continue
+		}
+		fields := strings.SplitN(string(row), "\t", 3)
+		if len(fields) != 3 {
+			return Review{}, ErrUnavailable
+		}
+		if len(result.Files) >= 512 {
+			return Review{}, ErrLarge
+		}
+		plus, _ := strconv.Atoi(fields[0])
+		minus, _ := strconv.Atoi(fields[1])
+		result.Files = append(result.Files, File{Path: fields[2], Added: plus, Removed: minus, Binary: fields[0] == "-"})
+	}
+	if withPatch && len(result.Files) > 0 {
+		patch, err := run(append(args, "--binary", "--full-index", sha, "--")...)
+		if err != nil {
+			return Review{}, err
+		}
+		if !utf8.Valid(patch) {
+			return Review{}, errors.New("non-UTF-8 patch; inspect the copy directly")
+		}
+		result.Patch = string(patch)
+	}
+	return result, nil
+}

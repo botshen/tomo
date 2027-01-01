@@ -1,32 +1,69 @@
-import { Text, View } from "nsh";
+import { computed, View } from "nsh";
+import type { Room } from "../types";
+import { BotAvatar, type BotAvatarProps } from "./BotAvatar";
 
-interface AvatarProps {
-  color?: string;
-  glyph?: string;
-  size?: number;
-}
+export type AvatarProps = BotAvatarProps;
 
 export function Avatar(props: AvatarProps) {
-  const size = props.size ?? 32;
-  const radius = Math.round(size / 2);
-  const fontSize = Math.max(11, Math.round(size * 0.46));
+  return <BotAvatar {...props} size={props.size ?? 34} />;
+}
 
+// Show a group as a group. Picking a different default recipient never
+// promotes a member to the room icon or rearranges the people in it.
+export function ConversationAvatar(props: { room: () => Room; busy: () => boolean }) {
+  const members = () => props.room()?.members ?? [];
+  const first = () => members()[0];
+  const pair = ["top-0 left-0", "bottom-0 right-0"];
+  const trio = ["top-0 left-2", "bottom-0 left-0", "bottom-0 right-0"];
   return (
-    <View
-      class="items-center justify-center shrink-0"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: radius,
-        backgroundColor: props.color ?? "#3B82F6",
-      }}
-    >
-      <Text
-        class="font-semibold text-white"
-        style={{ fontSize, lineHeight: fontSize + 2 }}
-      >
-        {props.glyph ?? "◉"}
-      </Text>
+    <View class="w-10 h-10 shrink-0 items-center justify-center">
+      {members().length < 2 ? (
+        <Avatar
+          color={() => first()?.avatar_color}
+          glyph={() => first()?.avatar_glyph}
+          seedHint={() => first()?.alias || props.room()?.title}
+          mood={() => (props.busy() ? "thinking" : "idle")}
+          animate={false}
+          statusDot={() => (props.busy() ? "busy" : "none")}
+          size={38}
+        />
+      ) : (
+        <View class="w-10 h-10">
+          {members()
+            .slice(0, 3)
+            .map((m, index) => (
+              <View class={`absolute ${(members().length === 2 ? pair : trio)[index]}`}>
+                <Avatar
+                  color={m.avatar_color}
+                  glyph={m.avatar_glyph}
+                  seedHint={m.alias}
+                  size={members().length === 2 ? 25 : 21}
+                  animate={false}
+                />
+              </View>
+            ))}
+          {props.busy() ? (
+            <View class="absolute -bottom-0.5 -right-0.5 rounded-full bg-sky-500 border-2 border-background w-2.5 h-2.5" />
+          ) : null}
+        </View>
+      )}
     </View>
   );
+}
+
+// Runs retain the sender's historical alias. Use the stable, room-scoped
+// member ID for a portrait, never match a potentially re-used display name.
+export function RunAvatar(props: {
+  rooms: () => Room[];
+  run: () => { room_id: string; member_id?: string };
+  size?: number;
+}) {
+  const member = computed(() => {
+    const { room_id, member_id } = props.run();
+    return member_id ? props.rooms().find(r => r.id === room_id)?.members.find(m => m.id === member_id) : undefined;
+  });
+  return member() ? (
+    <Avatar color={() => member()?.avatar_color} glyph={() => member()?.avatar_glyph}
+      seedHint={() => member()?.alias} size={props.size ?? 28} animate={false} />
+  ) : null;
 }

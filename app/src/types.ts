@@ -1,4 +1,4 @@
-export type EngineKind = "codex" | "agy" | "pi" | "claude" | "openai" | "ollama" | "demo";
+export type EngineKind = "codex" | "agy" | "acp" | "pi" | "claude" | "openai" | "ollama" | "demo";
 export type RoomKind = "group" | "direct" | "subthread";
 
 export interface CLIStatus {
@@ -78,6 +78,8 @@ export interface MemberPatch {
   is_steward?: boolean;
 }
 
+export type CodexSandbox = "read-only" | "workspace-write" | "full";
+
 export interface Room {
   id: string;
   kind: RoomKind;
@@ -86,19 +88,60 @@ export interface Room {
   title: string;
   members: Member[];
   steward_id?: string;
+  follow_member_id?: string;
+  follow_run_id?: string;
+  temporary?: boolean;
+  linked_room_ids?: string[];
   handoff_budget: number;
   work_dir?: string;
-  status: string; // "idle" | "working" | "done" | "error"
+  copy_grant?: string;
+  copy_base?: string;
+  copy_ready?: boolean;
+  codex_write?: boolean;
+  codex_sandbox?: CodexSandbox;
+  status: string;
+  team_mode?: TeamMode;
+  active_runs?: RunSummary[];
+  last_run_id?: string;
+  resolution?: Resolution;
+  context_mode?: ContextMode;
+  context_count?: number;
+  context_cutoff?: string;
+  delegated?: boolean;
+  project_access?: boolean;
+  shared_tools?: boolean;
   last_preview?: string;
   updated_at: string;
 }
 
-export type MessageStatus = "waiting" | "streaming" | "done" | "error";
+export type MessageStatus = "waiting" | "streaming" | "done" | "error" | "cancelled";
+
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  type: string;
+  width?: number;
+  height?: number;
+}
 
 export interface Message {
   id: string;
   room_id: string;
-  author_kind: "user" | "bot" | "system" | "subthread";
+  attachments?: Attachment[];
+  author_kind: "user" | "bot" | "system" | "subthread" | "relay";
+  run_id?: string;
+  source_room_id?: string;
+  source_run_id?: string;
+  caller_alias?: string;
+  source_message_id?: string;
+  reply_message_id?: string;
+  peer_question?: boolean;
+  in_reply_to?: string;
+  delivery_targets?: { run_id: string; alias: string }[];
+  deliveries?: Record<string, "queued" | "delivered" | "steered" | "restarted" | "cancelled">;
+  delivery?: "queued" | "delivered" | "steered" | "restarted" | "cancelled" | "partial";
+  step?: number;
   member_id?: string;
   author_name: string;
   avatar_color?: string;
@@ -107,6 +150,7 @@ export interface Message {
   engine?: EngineKind;
   model?: string;
   stage?: string;
+  progress?: string;
   thinking?: string;
   content: string;
   status: MessageStatus;
@@ -114,8 +158,130 @@ export interface Message {
   elapsed_ms?: number;
   completion_tokens?: number;
   tps?: number;
+  task_activity?: string;
+  task_activity_at?: string;
+  task_phase?: "review" | "revision";
+  task_round?: number;
+  task_forwarded?: boolean;
+  task_verdict?: Verdict;
+  task_issue?: string;
+  task_resolution?: Resolution | "unresolved";
+  task_recoveries?: number;
+  task_retry_of?: string;
+  // Derived for display from later cards in this same chat.
+  replacement_status?: string;
+  prior_alias?: string;
   subthread_id?: string;
   subthread_title?: string;
   subthread_status?: string;
   created_at: string;
+}
+export type TeamMode = "invited" | "roster" | "off";
+export type ContextMode = "empty" | "relevant" | "snapshot" | "selected";
+export type RunStatus = "queued" | "running" | "waiting_children" | "waiting_input" |
+  "waiting_approval" | "waiting_dependencies" | "done" | "stopping" | "error" | "cancelled" | "interrupted";
+
+export type Verdict = "pass" | "revise" | "blocked";
+export type Resolution = "recovering" | "recovered";
+export interface RunEvent {
+  at: string;
+  step: number;
+  alias: string;
+  kind: string;
+  detail?: string;
+}
+
+export interface RunSummary {
+  analysis_only?: boolean;
+  progress?: string;
+  activity?: string;
+  activity_seq?: number;
+  activity_at?: string;
+  phase?: "review" | "revision";
+  round?: number;
+  next_phase_id?: string;
+  verdict?: Verdict;
+  issue?: string;
+  recoveries?: number;
+  prior_alias?: string;
+  transfers?: number;
+  id: string;
+  root_id: string;
+  caller_room_id?: string;
+  caller_alias?: string;
+  parent_id?: string;
+  room_id: string;
+  member_id: string;
+  alias: string;
+  status: RunStatus;
+  title: string;
+  step: number;
+  pending?: number;
+  question?: string;
+  awaiting_peer?: string;
+  peer_label?: string;
+  waiting_since?: string;
+  remaining?: number;
+  total?: number;
+  job_count?: number;
+  approval_count?: number;
+  auto_resume: boolean;
+}
+
+export interface Outcome {
+  member_id?: string;
+  resolution?: Resolution;
+  recovered?: number;
+  recovering?: number;
+  id: string;
+  room_id: string;
+  message_id?: string;
+  alias: string;
+  title: string;
+  status: RunStatus;
+  finished_at: string;
+  preview: string;
+  tasks: number;
+  jobs: number;
+  failures: number;
+  declined: number;
+}
+
+export interface RunRecord extends RunSummary {
+  resolution?: Resolution;
+  failures?: number;
+  events?: RunEvent[];
+  checkpoint?: { summary: string; next?: string; step: number; at: string };
+  evidence?: { path?: string; line?: number; contains?: string; job_id?: string }[];
+  finding?: string;
+  subject_id?: string;
+  retry_of?: string;
+  replaced_by?: string;
+  resumed_from?: string;
+  follows_id?: string;
+  unanswered?: string;
+  goal: string;
+  children?: string[];
+  jobs?: {id:string; title:string; status:"running"|"done"|"error"|"cancelled"|"interrupted"|"waiting_approval"|"declined";exit_code:number}[];
+  dependencies?: string[];
+  depth: number;
+  review?: boolean;
+  used?: number;
+  budget: number;
+  result?: string;
+  error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RunListItem = Pick<RunRecord,
+  "id" | "root_id" | "alias" | "title" | "status" | "created_at" | "resolution" | "failures">;
+
+export interface ContextReference {
+  room_id: string;
+  message_id: string;
+  author: string;
+  kind: string;
+  text: string;
+  truncated?: boolean;
 }

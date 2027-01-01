@@ -1,7 +1,11 @@
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
+import { Icon } from "../ui/Icon";
+import { ToolbarAction } from "../ui/Actions";
+import { continuousSurface } from "../ui/glass";
+import { dialogSubmit } from "../dialogSubmit";
 import { tr } from "../i18n";
-import { Avatar } from "./Avatar";
+import { AgentEmptySearch, AgentFace, AgentSearch, agentSubtitle, searchAgents } from "./AgentIdentity";
 import type { AgentProfile } from "../types";
 
 interface PickerDialogProps {
@@ -10,244 +14,209 @@ interface PickerDialogProps {
   agents: () => AgentProfile[];
   existingAgentIds: () => string[];
   onClose: () => void;
-  onCreateAgent: () => void;
-  onConfirm: (title: string, picked: AgentProfile[]) => void;
+  onCreateAgent: (pick: (id: string) => void) => void;
+  onConfirm: (title: string, picked: AgentProfile[]) => void | Promise<void>;
 }
 
 export function PickerDialog(props: PickerDialogProps) {
   const groupName = signal("");
   const query = signal("");
   const selectedIds = signal<string[]>([]);
+  const creating = () => props.mode() === "create";
+  const filteredAgents = computed(() => searchAgents(props.agents(), query()));
+  const existing = computed(() => new Set(creating() ? [] : props.existingAgentIds()));
 
-  const filteredAgents = computed<AgentProfile[]>(() => {
-    const q = query().trim().toLowerCase();
-    return props.agents().filter((a) => {
-      if (!q) return true;
-      return `${a.name} ${a.engine} ${a.model} ${a.soul ?? ""}`.toLowerCase().includes(q);
-    });
-  });
-
-  const pickedAgents = computed<AgentProfile[]>(() => {
+  const pickedAgents = computed(() => {
     const byId = new Map(props.agents().map((a) => [a.id, a]));
     return selectedIds()
       .map((id) => byId.get(id))
-      .filter((x): x is AgentProfile => Boolean(x));
+      .filter((x): x is AgentProfile => x !== undefined && !existing().has(x.id));
   });
 
-  const toggle = (id: string) => {
-    selectedIds.update((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  };
-
-  const resetAndClose = () => {
+  const submission = dialogSubmit(() => {
     groupName.set("");
     query.set("");
     selectedIds.set([]);
     props.onClose();
+  });
+  const toggle = (id: string) => {
+    if (existing().has(id) || submission.pending()) return;
+    selectedIds.update((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
-
+  const create = () => {
+    if (submission.pending()) return;
+    props.onCreateAgent((id) => {
+      query.set("");
+      if (!selectedIds().includes(id)) toggle(id);
+    });
+  };
   const submit = () => {
     const picked = pickedAgents();
-    if (picked.length === 0) return;
-    props.onConfirm(groupName().trim(), picked);
-    resetAndClose();
+    if (!picked.length) return;
+    void submission.run(() => props.onConfirm(groupName().trim(), picked));
   };
 
-  const rows = computed<AgentProfile[][]>(() => {
-    const list = filteredAgents();
-    const out: AgentProfile[][] = [];
-    for (let i = 0; i < list.length; i += 2) {
-      out.push(list.slice(i, i + 2));
-    }
-    return out;
-  });
+  // Use the full roster size so filtering and selecting don't move the dialog under the pointer.
+  const height = () => (creating() ? 240 : 190) + Math.max(2, Math.min(6, props.agents().length)) * 60;
 
   return (
     <Dialog
       open={props.open()}
-      onCancel={resetAndClose}
-      backdropClass="bg-black/35"
+      onCancel={submission.close}
+      closeOnBackdropPress={!submission.pending()}
+      closeOnEscape={!submission.pending()}
+      backdropTestID="dialog-backdrop"
+      backdropClass="bg-black/30"
+      style={{ pointerEvents: "box-none" }}
       class="flex-1 w-full h-full items-center justify-center p-6"
     >
-      <View class="w-[620px] max-w-full h-[540px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
-        {/* Header */}
-        <View class="shrink-0 flex-row items-center justify-between px-5 pt-4 pb-3 border-b border-border/70">
-          <View class="flex-row items-center gap-2.5">
-            <Text class="text-base font-semibold text-foreground">
-              {props.mode() === "create" ? tr().newGroupTitle : tr().inviteTitle}
-            </Text>
-            <View
-              role="button"
-              onPress={() => {
-                resetAndClose();
-                props.onCreateAgent();
-              }}
-              class="px-2.5 h-6 rounded-md bg-accent border border-primary/25 items-center justify-center"
-            >
-              <Text class="text-xs font-medium text-primary">{tr().createAgentBtn}</Text>
-            </View>
-          </View>
-          <View
-            role="button"
-            accessibilityLabel={tr().cancel}
-            onPress={resetAndClose}
-            class="w-7 h-7 rounded-lg items-center justify-center active:bg-muted"
-          >
-            <Text class="text-sm text-muted-foreground">✕</Text>
+      <View
+        style={{ ...continuousSurface(20), height: height() }}
+        class="w-[510px] max-w-full max-h-full bg-card border border-border overflow-hidden shadow-xl"
+      >
+        <View class="shrink-0 flex-row items-center justify-between h-[52px] pl-5 pr-3.5">
+          <Text class="text-[15px] font-semibold text-foreground">
+            {creating() ? tr().newGroupTitle : tr().inviteTitle}
+          </Text>
+          <View class="flex-row items-center gap-1.5">
+            {props.agents().length ? (
+              <View
+                role="button"
+                accessibilityLabel={tr().createAgentBtn}
+                onPress={create}
+                style={continuousSurface(9)}
+                class="h-8 px-2 flex-row gap-1 items-center hover:bg-muted active:bg-accent"
+              >
+                <Icon name="plus" size={14} tone="muted" />
+                <Text class="text-[13px] font-medium text-foreground">{tr().createAgentTitle}</Text>
+              </View>
+            ) : null}
+            <ToolbarAction label={tr().close} icon="close" onPress={submission.close} />
           </View>
         </View>
 
-        {/* Top search & optional group name */}
-        <View class="shrink-0 px-5 pt-3 pb-2.5 gap-2.5 border-b border-border/40">
-          <View class="flex-row gap-2.5">
-            {props.mode() === "create" ? (
-              <View class="flex-1 bg-muted/70 rounded-xl px-3 h-9 justify-center border border-border/80">
-                <Input
-                  value={groupName()}
-                  placeholder={tr().groupNamePlaceholder}
-                  onChange={({ value }) => groupName.set(value)}
-                  class="text-sm text-foreground"
-                />
+        {props.agents().length ? (
+          <View class="shrink-0 px-5 pb-2">
+            <AgentSearch value={query} change={query.set} />
+          </View>
+        ) : null}
+        <Scroll class="flex-1 overflow-hidden px-3" contentClass="gap-1 py-1">
+          {!props.agents().length ? (
+            <View class="py-6 items-center gap-3">
+              <Text class="text-[13px] text-muted-foreground">{tr().goCreateAgentFirst}</Text>
+              <View
+                role="button"
+                onPress={create}
+                style={continuousSurface(10)}
+                class="px-4 h-8 bg-primary items-center justify-center"
+              >
+                <Text class="text-[13px] font-medium text-primary-foreground">{tr().createAgentBtn}</Text>
               </View>
-            ) : null}
-            <View class="flex-1 bg-muted/70 rounded-xl px-3 h-9 justify-center border border-border/80">
+            </View>
+          ) : !filteredAgents().length ? (
+            <AgentEmptySearch />
+          ) : null}
+          <Each of={filteredAgents()} key={(a) => a.id}>
+            {(agent) => {
+              const alreadyIn = () => existing().has(agent().id);
+              const checked = () => selectedIds().includes(agent().id);
+              return (
+                <View
+                  role="button"
+                  accessibilityLabel={agent().name}
+                  accessibilityState={{ disabled: alreadyIn() || submission.pending(), selected: checked() }}
+                  onPress={() => toggle(agent().id)}
+                  style={continuousSurface(12)}
+                  class={`h-[56px] flex-row items-center gap-3 pl-2 pr-3 ${
+                    alreadyIn() ? "opacity-65" : checked() ? "bg-accent" : "hover:bg-muted active:bg-accent"
+                  }`}
+                >
+                  <AgentFace agent={agent} size={38} />
+                  <View class="flex-1 min-w-0 gap-0.5">
+                    <Text class="text-sm font-medium text-foreground line-clamp-1">{agent().name}</Text>
+                    <Text class="text-xs text-muted-foreground line-clamp-1">{agentSubtitle(agent())}</Text>
+                  </View>
+                  {alreadyIn() ? (
+                    <Text class="text-xs text-muted-foreground">{tr().inRoom}</Text>
+                  ) : (
+                    <View
+                      class={`w-5 h-5 rounded-full items-center justify-center border ${
+                        checked() ? "bg-primary border-primary" : "border-foreground/25"
+                      }`}
+                    >
+                      {checked() ? (
+                        <Icon name="check" size={13} tone="primary-foreground" strokeWidth={2.3} />
+                      ) : null}
+                    </View>
+                  )}
+                </View>
+              );
+            }}
+          </Each>
+        </Scroll>
+
+        {creating() ? (
+          <View class="shrink-0 px-5 pt-3 pb-1">
+            <View
+              style={continuousSurface(11)}
+              class="h-9 px-3 flex-row gap-2 items-center border border-border"
+            >
+              <Icon name="edit" size={15} tone="muted" />
               <Input
-                value={query()}
-                placeholder={tr().searchAgentsPlaceholder}
-                onChange={({ value }) => query.set(value)}
-                class="text-sm text-foreground"
+                value={groupName()}
+                placeholder={tr().groupNamePlaceholder}
+                onChange={({ value }) => groupName.set(value)}
+                class="flex-1 text-[13px] text-foreground"
               />
             </View>
           </View>
-        </View>
-
-        {/* 2-column grid of USER-CREATED agents */}
-        <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-2.5 pt-3 pb-4">
-          {props.agents().length === 0 ? (
-            <View class="py-16 items-center justify-center gap-3">
-              <Text class="text-sm font-medium text-foreground">{tr().noAgentsTitle}</Text>
-              <Text class="text-xs text-muted-foreground">{tr().goCreateAgentFirst}</Text>
-              <View
-                role="button"
-                onPress={() => {
-                  resetAndClose();
-                  props.onCreateAgent();
-                }}
-                class="px-4 h-8 rounded-lg bg-primary items-center justify-center"
-              >
-                <Text class="text-xs font-medium text-primary-foreground">
-                  {tr().createAgentBtn}
-                </Text>
-              </View>
-            </View>
-          ) : (
-            rows().map((pair) => (
-              <View class="flex-row gap-2.5">
-                {pair.map((agent) => {
-                  const alreadyIn =
-                    props.mode() === "invite" && props.existingAgentIds().includes(agent.id);
-                  const checked = selectedIds().includes(agent.id);
-                  return (
-                    <View
-                      role="button"
-                      accessibilityLabel={agent.name}
-                      onPress={() => {
-                        if (!alreadyIn) toggle(agent.id);
-                      }}
-                      class={`flex-1 flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border ${
-                        alreadyIn
-                          ? "bg-muted/45 border-border/50 opacity-55"
-                          : checked
-                            ? "bg-accent border-primary"
-                            : "bg-background border-border"
-                      }`}
-                    >
-                      <Avatar color={agent.avatar_color} glyph={agent.avatar_glyph} size={32} />
-                      <View class="flex-1 gap-0.5">
-                        <Text class="text-sm font-medium text-foreground line-clamp-1">
-                          {agent.name}
-                        </Text>
-                        <Text class="text-xs text-muted-foreground line-clamp-1">
-                          {agent.engine} · {agent.model || "default"}
-                        </Text>
-                      </View>
-                      {alreadyIn ? (
-                        <View class="px-1.5 py-0.5 rounded bg-muted">
-                          <Text class="text-xs text-muted-foreground">{tr().inRoom}</Text>
-                        </View>
-                      ) : (
-                        <View
-                          class={`w-5 h-5 rounded-full items-center justify-center border ${
-                            checked ? "bg-primary border-primary" : "bg-background border-border"
-                          }`}
-                        >
-                          {checked ? <Text class="text-xs text-white font-bold">✓</Text> : null}
-                        </View>
-                      )}
-                    </View>
-                  );
-                })}
-                {pair.length === 1 ? <View class="flex-1" /> : null}
-              </View>
-            ))
-          )}
-        </Scroll>
-
-        {/* Selected chips preview */}
-        {pickedAgents().length > 0 ? (
-          <View class="shrink-0 px-5 py-2 border-t border-border/60 flex-row flex-wrap gap-1.5">
-            {pickedAgents().map((agent) => (
-              <View
-                role="button"
-                onPress={() => toggle(agent.id)}
-                class="flex-row items-center gap-1.5 pl-1.5 pr-2.5 h-6 rounded-full bg-accent border border-primary/35"
-              >
-                <Avatar color={agent.avatar_color} glyph={agent.avatar_glyph} size={16} />
-                <Text class="text-xs font-medium text-foreground">{agent.name}</Text>
-                <Text class="text-xs text-muted-foreground">×</Text>
-              </View>
-            ))}
-          </View>
         ) : null}
-
-        {/* Footer */}
-        <View class="shrink-0 px-5 py-3 border-t border-border/70 flex-row items-center justify-between">
-          <View class="flex-row items-center gap-3">
-            <Text class="text-xs text-muted-foreground">
-              {tr().selectedCount(selectedIds().length)}
-            </Text>
-            {selectedIds().length > 0 ? (
-              <View role="button" onPress={() => selectedIds.set([])}>
-                <Text class="text-xs font-medium text-primary">{tr().clear}</Text>
+        {submission.error() ? (
+          <Text class="shrink-0 px-5 pt-2 text-xs text-destructive line-clamp-3">{submission.error()}</Text>
+        ) : null}
+        <View class="shrink-0 px-5 py-4 flex-row items-center gap-2">
+          <View class="flex-1 flex-row items-center gap-2">
+            {pickedAgents().length ? (
+              <View class="flex-row items-center gap-0.5">
+                <Each of={pickedAgents().slice(0, 3)} key={(a) => a.id}>
+                  {(agent) => <AgentFace agent={agent} size={22} />}
+                </Each>
+              </View>
+            ) : null}
+            <Text class="text-xs text-muted-foreground">{tr().selectedCount(pickedAgents().length)}</Text>
+            {pickedAgents().length > 2 ? (
+              <View
+                role="button"
+                onPress={() => !submission.pending() && selectedIds.set([])}
+                class="h-7 px-1 items-center justify-center active:opacity-60"
+              >
+                <Text class="text-xs font-medium text-foreground">{tr().clear}</Text>
               </View>
             ) : null}
           </View>
-          <View class="flex-row items-center gap-2">
-            <View
-              role="button"
-              onPress={resetAndClose}
-              class="px-4 h-8 rounded-lg border border-border items-center justify-center active:bg-muted"
+          <View
+            role="button"
+            onPress={submission.close}
+            accessibilityState={{ disabled: submission.pending() }}
+            style={continuousSurface(10)}
+            class="h-[34px] px-3 justify-center hover:bg-muted active:bg-accent"
+          >
+            <Text class="text-[13px] font-medium text-foreground">{tr().cancel}</Text>
+          </View>
+          <View
+            role="button"
+            onPress={submit}
+            style={continuousSurface(10)}
+            accessibilityState={{ disabled: submission.pending() || !pickedAgents().length }}
+            class={`px-4 h-[34px] items-center justify-center ${
+              pickedAgents().length ? "bg-primary hover:bg-primary/90 active:bg-primary/80" : "bg-muted"
+            }`}
+          >
+            <Text
+              class={`text-[13px] font-medium ${pickedAgents().length ? "text-primary-foreground" : "text-muted-foreground"}`}
             >
-              <Text class="text-sm text-foreground">{tr().cancel}</Text>
-            </View>
-            <View
-              role="button"
-              onPress={submit}
-              class={`px-4 h-8 rounded-lg items-center justify-center ${
-                selectedIds().length > 0
-                  ? "bg-primary active:bg-primary/90"
-                  : "bg-muted opacity-50"
-              }`}
-            >
-              <Text
-                class={`text-sm font-medium ${
-                  selectedIds().length > 0 ? "text-primary-foreground" : "text-muted-foreground"
-                }`}
-              >
-                {props.mode() === "create" ? tr().createGroup : tr().inviteJoin}
-              </Text>
-            </View>
+              {submission.pending() ? "…" : creating() ? tr().createGroup : tr().inviteJoin}
+            </Text>
           </View>
         </View>
       </View>

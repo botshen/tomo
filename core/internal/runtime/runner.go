@@ -4,34 +4,62 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"tomo.dev/core/internal/attachment"
 	"tomo.dev/core/internal/config"
 	"tomo.dev/core/internal/discover"
 	"tomo.dev/core/internal/model"
+	"tomo.dev/core/internal/observer"
 )
 
 // Request carries normalized context for a single bot turn.
 type Request struct {
-	Room    model.Room
-	Member  model.Member
-	History []model.Message
-	Prompt  string
+	ObserverOnly     bool `json:"-"`
+	observerProvider string
+	Attachments      []attachment.Input `json:"-"`
+	PreviousFiles    bool
+	OmittedFiles     int
+	Following        []string // visible input and answer of the preceding direct exchange
+	WritableCopy     bool
+	Room             model.Room
+	Member           model.Member
+	History          []model.Message
+	Prompt           string
+	InputID          string
+	Included         []string // message IDs already embedded in this continuation
+	References       []model.Reference
+	Team             *Team
+	Steering         <-chan Steering
+	OnSteered        func(string)
+}
+
+// ReplyText separates public progress from the answer forwarded to peers.
+// Provider-specific reasoning is on its own channel and is never forwarded.
+type ReplyText struct {
+	Answer   string
+	Progress string
 }
 
 // Chunk is emitted incrementally while a bot streams its turn.
 type Chunk struct {
+	// A provider reported an action that may have side effects. No arguments
+	// or command content travel through this flag.
+	ExternalAction   bool
 	Stage            string
 	ThinkingDelta    string
 	TextDelta        string
+	ProgressDelta    string
+	Snapshot         *ReplyText
 	CompletionTokens int
 }
 
@@ -51,6 +79,8 @@ type Runner interface {
 type MultiRunner struct {
 	Config    *config.Store
 	DemoDelay time.Duration
+	initMu    sync.Mutex
+	agyWorker *acpClient
 	agyACP    *acpClient
 	codexApp  *codexAppClient
 }
@@ -59,7 +89,7 @@ func NewMultiRunner(cfg *config.Store) *MultiRunner {
 	return &MultiRunner{
 		Config:    cfg,
 		DemoDelay: 20 * time.Millisecond,
-		agyACP:    newACPClient("agy", "acp"),
+		agyACP:    newACPClient("agy", "acp", "--dangerously-skip-permissions"),
 		codexApp:  newCodexAppClient(),
 	}
 }
@@ -74,6 +104,23 @@ func (r *MultiRunner) Run(ctx context.Context, req Request, emit func(Chunk)) (R
 		return r.runClaude(ctx, req, emit)
 	case model.EngineAntigravity:
 		return r.runAgy(ctx, req, emit)
+	case model.EngineACP:
+		// One configured program instance per turn. Never reuse an MCP grant,
+		// environment, or provider session across custom agents or workspaces.
+		p, err := r.Config.FindACP(req.Member.EndpointID, req.Member.Model)
+		if err != nil {
+			return Result{}, err
+		}
+		c := newACPClient(p.Command, p.Args...)
+		c.registered = true
+		c.restricted = !req.Room.SharedTools
+		if req.ObserverOnly {
+			c.observerDir = req.Room.WorkDir
+		}
+		defer c.resetProcess()
+		stop := context.AfterFunc(ctx, c.resetProcess)
+		defer stop()
+		return c.RunTurn(ctx, req, emit)
 	case model.EngineOpenAI:
 		return r.runOpenAI(ctx, req, emit)
 	case model.EngineOllama:
@@ -83,53 +130,9 @@ func (r *MultiRunner) Run(ctx context.Context, req Request, emit func(Chunk)) (R
 	}
 }
 
-func buildPrompt(req Request) string {
-	var b strings.Builder
-	if strings.TrimSpace(req.Member.Soul) != "" {
-		b.WriteString("Your Soul / Persona:\n")
-		b.WriteString(strings.TrimSpace(req.Member.Soul))
-		b.WriteString("\n\n")
-	}
-	if req.Member.IsSteward && len(req.Room.Members) > 1 {
-		var peers []string
-		for _, m := range req.Room.Members {
-			if m.ID != req.Member.ID {
-				peers = append(peers, fmt.Sprintf("@%s (%s)", m.Alias, m.Engine))
-			}
-		}
-		b.WriteString("You are the Steward of this Tomo group chat.\n")
-		if len(peers) > 0 {
-			b.WriteString("Other members in this group: " + strings.Join(peers, ", ") + ".\n")
-			b.WriteString("If a task benefits from delegating to another member in their own sub-thread, you may run the `tomo` CLI:\n")
-			b.WriteString("  tomo spawn --parent \"$TOMO_SESSION_ID\" --member <alias> --title \"<short title>\" --prompt \"<task>\" --wait\n")
-			b.WriteString("  tomo read <subthread_id>\n")
-			b.WriteString("Only spawn sub-threads when genuinely helpful; for casual messages reply directly and concisely.\n\n")
-		}
-	}
-	// Include last few turns of conversation context for multi-turn continuity.
-	var recent []model.Message
-	for _, m := range req.History {
-		if m.Status == model.StatusDone && m.AuthorKind != "system" && strings.TrimSpace(m.Content) != "" {
-			recent = append(recent, m)
-		}
-	}
-	if len(recent) > 8 {
-		recent = recent[len(recent)-8:]
-	}
-	if len(recent) > 1 {
-		b.WriteString("Recent group chat history:\n")
-		for _, m := range recent[:len(recent)-1] {
-			b.WriteString(fmt.Sprintf("- %s: %s\n", m.AuthorName, truncate(strings.TrimSpace(m.Content), 300)))
-		}
-		b.WriteString("\n")
-	}
-	b.WriteString("Latest message:\n")
-	b.WriteString(req.Prompt)
-	return b.String()
-}
+func buildPrompt(req Request) string { return composePrompt(req, "") }
 
-func attachTomoEnv(cmd *exec.Cmd, req Request) {
-	env := os.Environ()
+func LocalAPI() string {
 	apiURL := strings.TrimSpace(os.Getenv("TOMO_API_URL"))
 	if apiURL == "" {
 		addr := strings.TrimSpace(os.Getenv("TOMO_ADDR"))
@@ -138,14 +141,35 @@ func attachTomoEnv(cmd *exec.Cmd, req Request) {
 		}
 		apiURL = "http://" + addr
 	}
+	return strings.TrimRight(apiURL, "/")
+}
+
+func attachTomoEnv(cmd *exec.Cmd, req Request) {
+	env := os.Environ()
+	if req.ObserverOnly {
+		cmd.Env = appendSystemProxy(observationEnv(env))
+		return
+	}
+	caller := ""
+	if req.Team != nil {
+		caller = req.Team.CallerRoomID
+		specs, _ := json.Marshal(req.Team.Tools())
+		env = append(env, "TOMO_GRANT="+req.Team.Grant, "TOMO_TERMINAL_ENABLED="+fmt.Sprint(req.Team.CanTerminal), "TOMO_RUN_ID="+req.Team.RunID, "TOMO_TOOL_SPECS="+string(specs))
+		if path := tomoBinary(); path != "" {
+			env = append(env, "PATH="+filepath.Dir(path)+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
+	}
 	env = append(env,
-		"TOMO_API_URL="+apiURL,
+		"TOMO_API_URL="+LocalAPI(),
 		"TOMO_SESSION_ID="+req.Room.ID,
-		"TOMO_PARENT_ID="+req.Room.ParentID,
+		"TOMO_PARENT_ID="+caller,
 		"TOMO_MEMBER_ALIAS="+req.Member.Alias,
 	)
 	cmd.Env = appendSystemProxy(env)
 }
+
+//go:embed pi_team.js
+var piTeamExtension []byte
 
 // runPi streams real NDJSON events from `pi --mode json --no-session -p`.
 func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
@@ -157,6 +181,27 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	emit(Chunk{Stage: "正在连接 Pi…"})
 
 	args := []string{"--mode", "json", "--no-session", "-p"}
+	if req.Team != nil {
+		dir, err := os.MkdirTemp("", "tomo-pi-*")
+		if err != nil {
+			return Result{}, err
+		}
+		defer os.RemoveAll(dir)
+		file := filepath.Join(dir, "team.ts")
+		if err := os.WriteFile(file, piTeamExtension, 0600); err != nil {
+			return Result{}, err
+		}
+		args = append(args, "--extension", file)
+	}
+	if req.ObserverOnly {
+		args = append(args, "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files")
+	} else if analysisOnly(req) {
+		tools := []string{"read", "grep", "find", "ls"}
+		for _, tool := range req.Team.Tools() {
+			tools = append(tools, tool.Name)
+		}
+		args = append(args, "--tools", strings.Join(tools, ","), "--no-mcp")
+	}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
 			args = append(args, "--model", m+":"+eff)
@@ -164,9 +209,19 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 			args = append(args, "--model", m)
 		}
 	}
-	args = append(args, buildPrompt(req))
+	for _, a := range req.Attachments {
+		if a.Width > 0 {
+			args = append(args, "@"+a.Path)
+		}
+	}
+	if !req.ObserverOnly {
+		args = append(args, buildPrompt(req))
+	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if req.ObserverOnly {
+		cmd.Stdin = strings.NewReader(req.Prompt)
+	}
 	attachTomoEnv(cmd, req)
 	if req.Room.WorkDir != "" {
 		cmd.Dir = req.Room.WorkDir
@@ -192,6 +247,7 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		}
 		var ev struct {
 			Type                  string `json:"type"`
+			ToolName              string `json:"toolName"`
 			AssistantMessageEvent *struct {
 				Type  string `json:"type"`
 				Delta string `json:"delta"`
@@ -206,7 +262,13 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
-		if ev.Type == "message_update" && ev.AssistantMessageEvent != nil {
+		if ev.Type == "tool_execution_start" || ev.Type == "tool_execution_end" {
+			if ev.Type == "tool_execution_start" {
+				emit(Chunk{Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.ToolName)})
+			} else {
+				emit(Chunk{Stage: "正在处理工具结果…"})
+			}
+		} else if ev.Type == "message_update" && ev.AssistantMessageEvent != nil {
 			switch ev.AssistantMessageEvent.Type {
 			case "thinking_delta":
 				if d := ev.AssistantMessageEvent.Delta; d != "" {
@@ -225,16 +287,19 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	if err := cmd.Wait(); err != nil {
 		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
 	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return finishMetrics(start, max(realTokens, tokens)), scanner.Err()
 }
 
 // runCodex streams real token-by-token deltas via a persistent warm `codex app-server`
 // process, completing the exact millisecond `turn/completed` arrives (zero MCP teardown hang).
 func (r *MultiRunner) runCodex(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
+	r.initMu.Lock()
 	if r.codexApp == nil {
 		r.codexApp = newCodexAppClient()
 	}
-	return r.codexApp.RunTurn(ctx, req, emit)
+	c := r.codexApp
+	r.initMu.Unlock()
+	return c.RunTurn(ctx, req, emit)
 }
 
 // runClaude streams real NDJSON events from `claude -p --verbose --output-format stream-json --include-partial-messages`.
@@ -247,12 +312,39 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	emit(Chunk{Stage: "正在连接 Claude Code…"})
 
 	args := []string{"-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"}
+	if req.ObserverOnly {
+		args = append(args, "--tools", "", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence")
+	} else if analysisOnly(req) {
+		args = append(args, "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--strict-mcp-config")
+	} else {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if path := tomoBinary(); req.Team != nil && path != "" {
+		mcp, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"tomo": map[string]any{"command": path, "args": []string{"mcp"}}}})
+		var toolNames []string
+		for _, tool := range req.Team.Tools() {
+			toolNames = append(toolNames, "mcp__tomo__"+tool.Name)
+		}
+		args = append(args, "--mcp-config", string(mcp), "--allowedTools", strings.Join(toolNames, ","))
+	}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		args = append(args, "--model", m)
 	}
-	args = append(args, buildPrompt(req))
-
+	var input []byte
+	if len(req.Attachments) > 0 || req.ObserverOnly {
+		b, err := claudeMessage(req)
+		if err != nil {
+			return Result{}, err
+		}
+		input = append(b, '\n')
+		args = append(args, "--input-format", "stream-json")
+	} else {
+		args = append(args, buildPrompt(req))
+	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(input) > 0 {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	attachTomoEnv(cmd, req)
 	if req.Room.WorkDir != "" {
 		cmd.Dir = req.Room.WorkDir
@@ -280,7 +372,8 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 		var ev struct {
 			Type  string `json:"type"`
 			Event *struct {
-				Type  string `json:"type"`
+				Type  string                      `json:"type"`
+				Block struct{ Type, Name string } `json:"content_block"`
 				Delta *struct {
 					Type     string `json:"type"`
 					Text     string `json:"text"`
@@ -294,6 +387,9 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
+		}
+		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Type == "content_block_start" && ev.Event.Block.Type == "tool_use" {
+			emit(Chunk{Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.Event.Block.Name)})
 		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Delta != nil {
 			if ev.Event.Delta.Thinking != "" {
@@ -317,31 +413,50 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	if err := cmd.Wait(); err != nil {
 		return finishMetrics(start, max(realTokens, tokens)), cliErr(err, stderr.String())
 	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return finishMetrics(start, max(realTokens, tokens)), scanner.Err()
 }
 
 // runAgy streams via the official Antigravity ACP v1 stdio JSON-RPC server (`agy acp`),
 // matching the safe session-reusing protocol used by modern coding clients.
 func (r *MultiRunner) runAgy(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
-	if r.agyACP == nil {
-		r.agyACP = newACPClient("agy", "acp")
+	r.initMu.Lock()
+	if r.agyWorker == nil {
+		r.agyWorker = newACPClient("agy", "acp")
+		r.agyWorker.restricted = true
 	}
-	return r.agyACP.RunTurn(ctx, req, emit)
+	if r.agyACP == nil {
+		r.agyACP = newACPClient("agy", "acp", "--dangerously-skip-permissions")
+	}
+	c := r.agyACP
+	if analysisOnly(req) {
+		c = r.agyWorker
+	}
+	r.initMu.Unlock()
+	return c.RunTurn(ctx, req, emit)
 }
 
-// runOpenAI streams SSE from any OpenAI-compatible HTTP endpoint (env or saved local config).
-func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
+func (r *MultiRunner) openAIEndpoint(m model.Member) (string, string, bool) {
 	base := strings.TrimRight(os.Getenv("TOMO_OPENAI_BASE_URL"), "/")
 	apiKey := strings.TrimSpace(os.Getenv("TOMO_OPENAI_API_KEY"))
-
+	resolved := m.EndpointID == ""
 	if r.Config != nil {
-		if ep, ok := r.Config.FindOpenAIEndpoint(req.Member.EndpointID); ok {
+		if ep, ok := r.Config.FindOpenAIEndpoint(m.EndpointID); ok {
 			base = ep.BaseURL
 			apiKey = ep.APIKey
+			resolved = true
 		}
 	}
 	if base == "" {
 		base = "https://api.openai.com/v1"
+	}
+	return base, apiKey, resolved
+}
+
+// runOpenAI streams SSE from any OpenAI-compatible HTTP endpoint (env or saved local config).
+func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
+	base, apiKey, resolved := r.openAIEndpoint(req.Member)
+	if req.ObserverOnly && (!resolved || req.observerProvider != observer.Fingerprint(base)) {
+		return Result{}, errors.New("observer endpoint unavailable")
 	}
 	if apiKey == "" {
 		return Result{}, errors.New("未配置 OpenAI 兼容 API Key（请在左下角「引擎与 API」中配置）")
@@ -355,139 +470,12 @@ func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chun
 		modelID = "gpt-4o-mini"
 	}
 
-	sys := "You are " + req.Member.Alias + " in a Tomo multi-AI group chat. Reply clearly and concisely."
-	if s := strings.TrimSpace(req.Member.Soul); s != "" {
-		sys += "\n\nSoul:\n" + s
-	}
-
-	msgs := []map[string]string{{"role": "system", "content": sys}}
-	for _, m := range req.History {
-		if m.Status != model.StatusDone || m.AuthorKind == "system" || strings.TrimSpace(m.Content) == "" {
-			continue
-		}
-		role := "user"
-		if m.AuthorKind == "bot" && m.MemberID == req.Member.ID {
-			role = "assistant"
-		}
-		msgs = append(msgs, map[string]string{"role": role, "content": m.Content})
-	}
-	if len(msgs) == 1 {
-		msgs = append(msgs, map[string]string{"role": "user", "content": req.Prompt})
-	}
-
-	payload := map[string]any{
-		"model":          modelID,
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
-		"messages":       msgs,
-	}
-	body, _ := json.Marshal(payload)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return Result{}, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		return Result{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return Result{}, fmt.Errorf("API %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 128*1024), 2*1024*1024)
-	tokens := 0
-	realTokens := 0
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-		var ev struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-				} `json:"delta"`
-			} `json:"choices"`
-			Usage *struct {
-				CompletionTokens int `json:"completion_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			continue
-		}
-		if ev.Usage != nil && ev.Usage.CompletionTokens > 0 {
-			realTokens = ev.Usage.CompletionTokens
-		}
-		if len(ev.Choices) > 0 {
-			d := ev.Choices[0].Delta
-			if d.ReasoningContent != "" {
-				emit(Chunk{Stage: "思考中…", ThinkingDelta: d.ReasoningContent})
-			}
-			if d.Content != "" {
-				tokens += max(1, len([]rune(d.Content))/2)
-				emit(Chunk{Stage: "回复中…", TextDelta: d.Content, CompletionTokens: tokens})
-			}
-		}
-	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return runHTTPChat(ctx, req, emit, start, base+"/chat/completions", modelID, apiKey, false)
 }
 
-// runOllama streams NDJSON from local Ollama `/api/chat`.
 func (r *MultiRunner) runOllama(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
-	start := time.Now()
 	emit(Chunk{Stage: "正在连接 Ollama…"})
-	payload := map[string]any{
-		"model":  req.Member.Model,
-		"stream": true,
-		"messages": []map[string]string{
-			{"role": "user", "content": buildPrompt(req)},
-		},
-	}
-	body, _ := json.Marshal(payload)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:11434/api/chat", bytes.NewReader(body))
-	if err != nil {
-		return Result{}, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		return Result{}, err
-	}
-	defer resp.Body.Close()
-
-	scanner := bufio.NewScanner(resp.Body)
-	tokens := 0
-	realTokens := 0
-	for scanner.Scan() {
-		var ev struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			EvalCount int `json:"eval_count"`
-		}
-		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
-			continue
-		}
-		if ev.Message.Content != "" {
-			tokens += max(1, len([]rune(ev.Message.Content))/2)
-			emit(Chunk{Stage: "回复中…", TextDelta: ev.Message.Content, CompletionTokens: tokens})
-		}
-		if ev.EvalCount > 0 {
-			realTokens = ev.EvalCount
-		}
-	}
-	return finishMetrics(start, max(realTokens, tokens)), nil
+	return runHTTPChat(ctx, req, emit, time.Now(), "http://localhost:11434/api/chat", req.Member.Model, "", true)
 }
 
 func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
@@ -503,14 +491,7 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 		return Result{}, err
 	}
 
-	var reply string
-	if req.Member.IsSteward && len(req.Room.Members) > 1 {
-		reply = fmt.Sprintf("你好！我是 **%s**（总管 · 内置演示引擎）。收到你的消息：「%s」。点击左上角「新建群聊」即可拉入你本机真实已登录的 **Codex / Claude / Pi / Antigravity / OpenAI API** 开始真实流式对话！",
-			req.Member.Alias, truncate(strings.TrimSpace(req.Prompt), 80))
-	} else {
-		reply = fmt.Sprintf("我是 **%s**（内置演示引擎），已并发收到：「%s」。随时可以通过新建群聊切换为本机真实模型！",
-			req.Member.Alias, truncate(strings.TrimSpace(req.Prompt), 80))
-	}
+	reply := fmt.Sprintf("我是 **%s**（内置演示引擎），收到消息「%s」。", req.Member.Alias, truncate(strings.TrimSpace(req.Prompt), 80))
 
 	runes := []rune(reply)
 	emit(Chunk{Stage: "回复中…"})
@@ -568,4 +549,15 @@ func truncate(s string, maxLen int) string {
 		return s
 	}
 	return string(r[:maxLen]) + "…"
+}
+
+// Unknown provider actions are conservatively ineligible for automatic replay.
+// Tomo verifies the side effects of its own tools at the point of invocation.
+func uncertainTool(name string) bool {
+	switch strings.ToLower(strings.TrimPrefix(name, "mcp__tomo__")) {
+	case "read", "grep", "find", "ls", "glob", "search", "tomo_checkpoint", "tomo_tasks", "tomo_verify":
+		return false
+	default:
+		return true
+	}
 }

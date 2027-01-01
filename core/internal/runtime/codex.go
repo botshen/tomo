@@ -23,12 +23,15 @@ import (
 // subprocess so Codex replies stream token-by-token and finish the instant
 // `turn/completed` arrives (zero cold start, zero MCP-teardown hang).
 type codexAppClient struct {
-	procMu  sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stderr  *bytes.Buffer
-	started bool
-	nextID  atomic.Int64
+	observerDir string
+	startMu     sync.Mutex
+	command     func() (*exec.Cmd, error)
+	procMu      sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stderr      *bytes.Buffer
+	started     bool
+	nextID      atomic.Int64
 
 	writeMu sync.Mutex
 
@@ -43,12 +46,26 @@ type codexAppClient struct {
 }
 
 type codexThreadState struct {
-	threadID  string
-	cwd       string
-	lastMsgID string
+	collaboration bool
+	terminal      bool
+	threadID      string
+	cwd           string
+	sandbox       string
+	lastMsgID     string
+}
+
+type codexMessage struct {
+	ID, Phase string
+	Text      strings.Builder
 }
 
 type codexTurnState struct {
+	messages     []*codexMessage
+	team         *Team
+	restricted   bool
+	turnID       string
+	ready        chan struct{}
+	completed    bool
 	mu           sync.Mutex
 	emit         func(Chunk)
 	estTokens    int
@@ -59,9 +76,52 @@ type codexTurnState struct {
 
 func newCodexAppClient() *codexAppClient {
 	return &codexAppClient{
+		command: codexCommand,
 		pending: make(map[int64]chan acpRPCResult),
 		threads: make(map[string]*codexThreadState),
 		turns:   make(map[string]*codexTurnState),
+	}
+}
+
+func codexWorkspace(req Request) (string, string, error) {
+	dir := strings.TrimSpace(req.Room.WorkDir)
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if req.WritableCopy {
+		if !req.Room.CopyReady || req.Room.CopyBase == "" || !req.Room.Delegated || req.Room.WorkDir == "" {
+			return "", "", errors.New("invalid isolated copy")
+		}
+		return dir, "workspace-write", nil
+	}
+	if analysisOnly(req) {
+		return dir, "read-only", nil
+	}
+	// The service resolved the originating room's explicit sandbox, including
+	// historical automatic read-only flags on delegated rooms.
+	if req.Room.SharedTools && req.Room.Delegated {
+		return dir, "danger-full-access", nil
+	}
+	switch req.Room.CodexSandbox {
+	case "", "full":
+		return dir, "danger-full-access", nil
+	case "read-only":
+		return dir, "read-only", nil
+	case "workspace-write":
+		if !filepath.IsAbs(req.Room.WorkDir) {
+			return "", "", errors.New("Codex project access requires an explicit workspace")
+		}
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return "", "", errors.New("Codex workspace unavailable")
+		}
+		return dir, "workspace-write", nil
+	default:
+		return "", "", errors.New("unrecognized Codex permission mode")
 	}
 }
 
@@ -69,14 +129,14 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	start := time.Now()
 	emit(Chunk{Stage: "正在连接 Codex…"})
 
+	dir, sandbox, err := codexWorkspace(req)
+	if err != nil {
+		return Result{}, err
+	}
 	if err := c.ensureStarted(ctx); err != nil {
 		return Result{}, err
 	}
 
-	dir := strings.TrimSpace(req.Room.WorkDir)
-	if dir == "" {
-		dir, _ = os.Getwd()
-	}
 	key := req.Room.ID + ":" + req.Member.ID
 
 	c.threadsMu.Lock()
@@ -84,12 +144,31 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	c.threadsMu.Unlock()
 
 	isNew := false
-	if th == nil || th.threadID == "" || th.cwd != dir {
+	withTerminal := req.Team != nil && req.Team.CanTerminal
+	if th == nil || th.terminal != withTerminal || th.threadID == "" || th.cwd != dir || th.sandbox != sandbox || th.collaboration != (req.Team != nil) {
 		isNew = true
 		params := map[string]any{
 			"cwd":            dir,
 			"approvalPolicy": "never",
-			"sandbox":        "workspace-write",
+			"sandbox":        sandbox,
+		}
+		if req.ObserverOnly {
+			params["ephemeral"] = true
+			params["config"] = map[string]any{
+				"web_search": "disabled",
+				"features":   map[string]bool{"shell_tool": false, "unified_exec": false, "apps": false, "plugins": false, "multi_agent": false},
+			}
+		} else if sandbox == "workspace-write" {
+			params["config"] = map[string]any{"sandbox_workspace_write": map[string]any{
+				"writable_roots": []string{}, "network_access": false, "exclude_tmpdir_env_var": true, "exclude_slash_tmp": true,
+			}}
+		}
+		if req.Team != nil {
+			var tools []map[string]any
+			for _, spec := range SessionTools(withTerminal) {
+				tools = append(tools, map[string]any{"type": "function", "name": spec.Name, "description": spec.Description, "inputSchema": spec.Schema})
+			}
+			params["dynamicTools"] = tools
 		}
 		if m := strings.TrimSpace(req.Member.Model); m != "" {
 			params["model"] = m
@@ -107,8 +186,8 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 			return Result{}, errors.New("Codex 未返回有效的 thread ID")
 		}
 		th = &codexThreadState{
-			threadID: resp.Thread.ID,
-			cwd:      dir,
+			threadID: resp.Thread.ID, collaboration: req.Team != nil, terminal: withTerminal,
+			cwd: dir, sandbox: sandbox,
 		}
 		c.threadsMu.Lock()
 		c.threads[key] = th
@@ -116,25 +195,30 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	}
 
 	turn := &codexTurnState{
+		team: req.Team, restricted: sandbox != "danger-full-access", ready: make(chan struct{}),
 		emit: emit,
 		done: make(chan error, 1),
 	}
 	c.turnsMu.Lock()
+	if c.turns[th.threadID] != nil {
+		c.turnsMu.Unlock()
+		return Result{}, errors.New("Codex 会话正在执行")
+	}
 	c.turns[th.threadID] = turn
 	c.turnsMu.Unlock()
 	defer func() {
 		c.turnsMu.Lock()
-		delete(c.turns, th.threadID)
+		if c.turns[th.threadID] == turn {
+			delete(c.turns, th.threadID)
+		}
 		c.turnsMu.Unlock()
 	}()
 
 	promptText := buildACPPrompt(req, isNew, th.lastMsgID)
 	turnParams := map[string]any{
 		"threadId": th.threadID,
-		"input": []map[string]any{
-			{"type": "text", "text": promptText},
-		},
-		"summary": "auto",
+		"input":    codexInputs(req, promptText),
+		"summary":  "auto",
 	}
 	if m := strings.TrimSpace(req.Member.Model); m != "" {
 		turnParams["model"] = m
@@ -144,7 +228,9 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	}
 
 	emit(Chunk{Stage: "Codex 思考中…"})
-	if _, err := c.call(ctx, "turn/start", turnParams); err != nil {
+	rawTurn, err := c.call(ctx, "turn/start", turnParams)
+	if err != nil {
+		close(turn.ready)
 		// If thread was evicted server-side, drop cached thread once so next turn recreates cleanly.
 		c.threadsMu.Lock()
 		delete(c.threads, key)
@@ -152,16 +238,63 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 		return Result{}, fmt.Errorf("Codex 启动轮次失败: %w", err)
 	}
 
-	var turnErr error
-	select {
-	case turnErr = <-turn.done:
-	case <-ctx.Done():
-		_ = c.notify("turn/interrupt", map[string]any{"threadId": th.threadID})
-		turnErr = ctx.Err()
+	var reply struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
 	}
-
-	if turnErr == nil && len(req.History) > 0 {
-		th.lastMsgID = req.History[len(req.History)-1].ID
+	_ = json.Unmarshal(rawTurn, &reply)
+	turn.mu.Lock()
+	turn.turnID = reply.Turn.ID
+	turn.mu.Unlock()
+	close(turn.ready)
+	var turnErr error
+	steering := req.Steering
+	steeredCursor := ""
+loop:
+	for {
+		select {
+		case turnErr = <-turn.done:
+			break loop
+		case note, ok := <-steering:
+			if !ok || reply.Turn.ID == "" {
+				steering = nil
+				continue
+			}
+			// Failed/racing steers stay in the service inbox for the next step.
+			steerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, steerErr := c.call(steerCtx, "turn/steer", map[string]any{
+				"threadId": th.threadID, "expectedTurnId": reply.Turn.ID,
+				"input": []map[string]any{{"type": "text", "text": note.Text}},
+			})
+			cancel()
+			if steerErr == nil {
+				steeredCursor = note.ID
+				if req.OnSteered != nil {
+					req.OnSteered(note.ID)
+				}
+			}
+		case <-ctx.Done():
+			// A late notification must not complete a later send.
+			c.threadsMu.Lock()
+			if c.threads[key] == th {
+				delete(c.threads, key)
+			}
+			c.threadsMu.Unlock()
+			if reply.Turn.ID != "" {
+				interrupt, cancel := context.WithTimeout(context.Background(), time.Second)
+				_, _ = c.call(interrupt, "turn/interrupt", map[string]any{"threadId": th.threadID, "turnId": reply.Turn.ID})
+				cancel()
+			}
+			turnErr = ctx.Err()
+			break loop
+		}
+	}
+	if turnErr == nil {
+		th.lastMsgID = deliveredCursor(req, th.lastMsgID)
+		if steeredCursor != "" {
+			th.lastMsgID = steeredCursor
+		}
 	}
 
 	turn.mu.Lock()
@@ -176,21 +309,37 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 	return res, turnErr
 }
 
+func codexCommand() (*exec.Cmd, error) {
+	bin := discover.FindBinary("codex")
+	if bin == "" {
+		return nil, errors.New("未找到本地 codex CLI，请先安装或切换其他引擎")
+	}
+	cmd := exec.Command(bin, "app-server", "-c", "thread_unload_delay_secs=300", "--listen", "stdio://")
+	cmd.Env = codexAppEnv()
+	return cmd, nil
+}
+
 func (c *codexAppClient) ensureStarted(ctx context.Context) error {
+	// Only one caller may negotiate initialize/initialized at a time.
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.procMu.Lock()
 	if c.started {
 		c.procMu.Unlock()
 		return nil
 	}
-
-	bin := discover.FindBinary("codex")
-	if bin == "" {
+	cmd, err := c.command()
+	if err != nil {
 		c.procMu.Unlock()
-		return errors.New("未找到本地 codex CLI，请先安装或切换其他引擎")
+		return err
 	}
-
-	cmd := exec.Command(bin, "app-server", "-c", "thread_unload_delay_secs=300", "--listen", "stdio://")
-	cmd.Env = codexAppEnv()
+	if c.observerDir != "" {
+		cmd.Dir, cmd.Env = c.observerDir, observationEnv(cmd.Env)
+		cmd.Args = append(cmd.Args, "-c", "mcp_servers={}", "-c", "features.plugins=false", "-c", "features.apps=false")
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		c.procMu.Unlock()
@@ -259,7 +408,7 @@ func (c *codexAppClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 
 		// Server-initiated approval request
 		if len(env.ID) > 0 && string(env.ID) != "null" && env.Method != "" {
-			go c.handleServerRequest(env.ID, env.Method)
+			go c.handleServerRequest(env.ID, env.Method, env.Params)
 			continue
 		}
 
@@ -292,23 +441,120 @@ func (c *codexAppClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 	c.onProcessExit(cmd)
 }
 
-func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMessage) {
+// Codex can stream one or more progress items, followed by an answer. Some
+// versions only report phase on completion. Reconcile with authoritative item
+// text then, so progress never leaks into a join or a context snapshot.
+func (turn *codexTurnState) messageEvent(method, id, phase, text string) {
+	turn.mu.Lock()
+	index := len(turn.messages)
+	for i, item := range turn.messages {
+		if item.ID == id {
+			index = i
+			break
+		}
+	}
+	if index == len(turn.messages) {
+		turn.messages = append(turn.messages, &codexMessage{ID: id})
+	}
+	item := turn.messages[index]
+	if phase != "" {
+		item.Phase = phase
+	}
+	var ch Chunk
 	switch method {
 	case "item/agentMessage/delta":
-		var p struct {
-			ThreadID string `json:"threadId"`
-			Delta    string `json:"delta"`
+		if turn.firstTokenAt.IsZero() {
+			turn.firstTokenAt = time.Now()
 		}
-		if json.Unmarshal(paramsRaw, &p) == nil && p.Delta != "" {
-			if turn := c.getTurn(p.ThreadID); turn != nil {
-				turn.mu.Lock()
-				if turn.firstTokenAt.IsZero() {
-					turn.firstTokenAt = time.Now()
+		turn.estTokens += max(1, len([]rune(text))/2)
+		sep := ""
+		if item.Text.Len() == 0 {
+			for _, prev := range turn.messages[:index] {
+				if prev.Text.Len() != 0 && (prev.Phase == "commentary") == (item.Phase == "commentary") {
+					sep = "\n\n"
+					break
 				}
-				turn.estTokens += max(1, len([]rune(p.Delta))/2)
-				tok := turn.estTokens
-				turn.mu.Unlock()
-				turn.emit(Chunk{Stage: "回复中…", TextDelta: p.Delta, CompletionTokens: tok})
+			}
+		}
+		item.Text.WriteString(text)
+		if item.Phase == "commentary" {
+			ch.ProgressDelta = sep + text
+			ch.Stage = "处理中…"
+		} else {
+			ch.TextDelta = sep + text
+			ch.Stage = "回复中…"
+		}
+		ch.CompletionTokens = turn.estTokens
+	case "item/completed":
+		if text != "" {
+			item.Text.Reset()
+			item.Text.WriteString(text)
+		}
+		var answer, progress []string
+		for _, msg := range turn.messages {
+			if msg.Text.Len() == 0 {
+				continue
+			}
+			if msg.Phase == "commentary" {
+				progress = append(progress, msg.Text.String())
+			} else {
+				answer = append(answer, msg.Text.String())
+			}
+		}
+		ch.Snapshot = &ReplyText{Answer: strings.Join(answer, "\n\n"), Progress: strings.Join(progress, "\n\n")}
+	default:
+		turn.mu.Unlock()
+		return
+	}
+	turn.mu.Unlock()
+	turn.emit(ch)
+}
+
+func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMessage) {
+	var head struct {
+		ThreadID, TurnID string
+		Turn             struct{ ID string }
+	}
+	if json.Unmarshal(paramsRaw, &head) != nil {
+		return
+	}
+	if head.TurnID == "" {
+		head.TurnID = head.Turn.ID
+	}
+	if turn := c.getTurn(head.ThreadID); turn != nil {
+		turn.mu.Lock()
+		stale := turn.completed || head.TurnID != "" && turn.turnID != "" && head.TurnID != turn.turnID
+		if method == "turn/completed" && !stale {
+			turn.completed = true
+		}
+		turn.mu.Unlock()
+		if stale {
+			return
+		}
+	}
+	switch method {
+	case "item/started", "item/completed":
+		var p struct {
+			Item struct{ ID, Type, Phase, Text string }
+		}
+		if json.Unmarshal(paramsRaw, &p) != nil {
+			return
+		}
+		if method == "item/started" && (p.Item.Type == "commandExecution" || p.Item.Type == "fileChange" || p.Item.Type == "mcpToolCall") {
+			if turn := c.getTurn(head.ThreadID); turn != nil {
+				turn.emit(Chunk{Stage: "正在调用工具…", ExternalAction: true})
+			}
+		}
+		if p.Item.Type == "agentMessage" && p.Item.ID != "" {
+			if turn := c.getTurn(head.ThreadID); turn != nil {
+				turn.messageEvent(method, p.Item.ID, p.Item.Phase, p.Item.Text)
+			}
+		}
+	case "item/agentMessage/delta":
+		var p struct{ ItemID, Delta string }
+		if json.Unmarshal(paramsRaw, &p) == nil && p.Delta != "" {
+			if turn := c.getTurn(head.ThreadID); turn != nil {
+				turn.messageEvent(method, p.ItemID, "", p.Delta)
 			}
 		}
 
@@ -383,13 +629,45 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 	}
 }
 
-func (c *codexAppClient) handleServerRequest(rawID json.RawMessage, method string) {
+func (c *codexAppClient) handleServerRequest(rawID json.RawMessage, method string, params ...json.RawMessage) {
+	var p struct {
+		ThreadID, TurnID, Tool, CallID string
+		Arguments                      json.RawMessage
+	}
+	if len(params) > 0 {
+		_ = json.Unmarshal(params[0], &p)
+	}
+	t := c.getTurn(p.ThreadID)
 	switch method {
+	case "item/tool/call":
+		var err error = errors.New("unknown or stale collaboration request")
+		var text string
+		if t != nil && t.team != nil && p.TurnID != "" && p.CallID != "" {
+			if t.ready != nil {
+				<-t.ready
+			}
+			t.mu.Lock()
+			valid := t.turnID == p.TurnID && !t.completed
+			t.mu.Unlock()
+			if valid {
+				text, err = t.team.Invoke(p.Tool, p.Arguments)
+			}
+		}
+		if err != nil {
+			text = err.Error()
+		}
+		_ = c.writeJSON(map[string]any{"id": rawID, "jsonrpc": "2.0", "result": map[string]any{"success": err == nil,
+			"contentItems": []map[string]string{{"type": "inputText", "text": text}},
+		}})
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		decision := "accept"
+		if len(params) > 0 && (t == nil || t.restricted) {
+			decision = "decline"
+		}
 		_ = c.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rawID,
-			"result":  map[string]any{"decision": "accept"},
+			"result":  map[string]any{"decision": decision},
 		})
 	default:
 		_ = c.writeJSON(map[string]any{
@@ -408,19 +686,19 @@ func (c *codexAppClient) getTurn(threadID string) *codexTurnState {
 
 func (c *codexAppClient) onProcessExit(exited *exec.Cmd) {
 	c.procMu.Lock()
-	if c.cmd == exited {
-		c.started = false
-		c.cmd = nil
-		c.stdin = nil
+	defer c.procMu.Unlock()
+	if c.cmd != exited {
+		return
 	}
+	c.started = false
+	c.cmd = nil
+	c.stdin = nil
 	errDetail := "Codex app-server 连接中断"
 	if c.stderr != nil {
 		if s := strings.TrimSpace(c.stderr.String()); s != "" {
 			errDetail = truncate(s, 260)
 		}
 	}
-	c.procMu.Unlock()
-
 	c.threadsMu.Lock()
 	c.threads = make(map[string]*codexThreadState)
 	c.threadsMu.Unlock()

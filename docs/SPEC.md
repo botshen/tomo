@@ -1,14 +1,27 @@
-# Tomo v0.1 Product Spec
+# Tomo 0.6 产品约定
 
-## Core Principles
+## 成员、会话和任务
 
-1. **Chat-first, not IDE-first**: Every single-bot conversation and multi-bot team uses the same calm IM layout—left room list, clean centered pill header, rounded message bubbles, flat composer, and a toggleable right member drawer.
-2. **Flexible roles, zero hardcoded pipelines**:
-   - No mandatory "coder / reviewer / tester" slots.
-   - Any room can appoint one **Steward** (default responder when no `@mention` is typed).
-   - Every member has an optional **Soul** (free-form persona/instruction, empty by default).
-   - All members share equal workspace permissions.
-3. **Grouped member picker**: Inviting or creating a room groups available bots by engine (`Codex`, `Claude`, `Pi`, `OpenAI`, `Ollama`, `Demo`) with a 2-column card grid, clear spacing, and a selected-members chip bar.
-4. **Transparent latency & throughput**:
-   - While waiting for the first token, render a crisp in-bubble connecting/thinking status—never an empty capsule.
-   - Show elapsed time and generation speed (`tok/s`) beneath every completed bot message.
+- **成员**都能直接接收消息、发起分工和汇总自己发起的工作。正文点名优先，其次是显式收件人、唯一活动成员、上一次单独对话的成员和默认接话人。工具权限、上下文范围和协作限额单独控制。
+- **会话**保存成员、工作目录与聊天记录。单聊、群聊和分工产生的会话都可以直接进入。已结束且没有草稿和待办的临时协作可折叠收纳。来源用于追溯，任务可以从任一会话发起。将会话并排显示不会自动授予互相委派的权限。
+- **任务**记录本次目标、发起者、依赖、问题、命令作业及最终结果。若 A 找 B，B 再找 C，C 的结果先交给 B，B 汇总后交给 A。同一会话的不同成员能同时发起各自的任务，历史卡片按原任务定位。
+- **终端**是服务持有的本机 PTY。交互式 Shell 可以独立继续运行，有限命令可作为任务的一部分，结束后把退出状态交还给发起者。
+
+## 用户始终能看见和介入
+
+1. 聊天页、侧栏、分栏、四格和独立窗口共享会话数据、输入草稿和本条收件人。左右面板和并排视图支持拖动调整大小。历史任务可切换到最新对话继续发言。
+2. 运行中直接发消息即可调整方向。支持实时插话的引擎在当前步骤接收，其余引擎按已有公开进度接续。界面显示送达状态。用户可以停止一个分支或整棵任务树。输入框支持直接粘贴图片和文件，发送前可预览、放大和移除，失败时保留草稿。
+3. 需要用户选择时在协作中心显示原问题或原命令。每个问题独立保存草稿。另一位 AI 不能替用户作答或批准命令。
+4. 分工、讨论和收尾方式由用户用自然语言指定。结果到齐后默认交还发起者继续工作。也可要求只保留独立意见，之后再向原发起人追问。同一任务树的协作者可以跨分支和层级问答，不能等待自己的上游或形成环路。卡片区分未解决、恢复中和已恢复的状态。
+5. 已授权工作目录下，发起者和协作者共用项目工具策略。更严格的显式沙箱、独立副本和终端归属仍有效。授权范围和撤销方法见[使用指南](COLLABORATION.md)。
+
+## 对话提醒
+
+后台观察员独立于所有成员。用户轮次结束后按频率检查，或由本机用户用 `/提醒` 或 ⌘K 发起一次检查。只有一条能定位到可见原文的提醒可以出现在输入区。默认不在聊天记录、任务树或模型的下一轮上下文中添加内容。用户主动引用后内容仍先留在草稿。提醒允许展开、换种说法、反馈和关闭，检查失败不会让工作任务变成异常。
+
+## 交接、恢复和复核
+
+- 交接改变执行者，保留任务、会话、已有分工和结果返回路径。成员没有固定的审核权或管理权。
+- 进度、插话送达、交接、重试、复核依据和未完成原因可在任务记录里查看。排队和等人期间不显示长时间无进度提示。
+- 中断后按需恢复，保留已完成结果。已经取消或被拒绝的操作不会自动恢复，终端作业不会自动重放。
+- 独立复核由其他成员在只读会话中执行，凭原文、源码或作业记录给出结论。默认至多修订一次，复验未通过时保留未解决项。

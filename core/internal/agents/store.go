@@ -13,10 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"tomo.dev/core/internal/localfile"
 	"tomo.dev/core/internal/model"
 )
 
-var ErrAgentNotFound = errors.New("agent not found")
+var (
+	ErrAgentNotFound = errors.New("agent not found")
+	ErrSave          = errors.New("could not save agent profiles")
+)
 
 // Store manages the user's self-created AI Agent roster in <dataDir>/agents.json.
 // Starts completely empty by design — no built-in agents are pre-created.
@@ -84,8 +88,9 @@ func (s *Store) Create(in model.AgentProfile) (model.AgentProfile, error) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	s.items = append(s.items, a)
-	s.saveLocked()
+	if err := s.saveLocked(append(s.items, a)); err != nil {
+		return model.AgentProfile{}, err
+	}
 	return a, nil
 }
 
@@ -94,25 +99,28 @@ func (s *Store) Update(id string, in model.AgentProfile) (model.AgentProfile, er
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].ID == id {
+			next := slices.Clone(s.items)
 			if n := strings.TrimSpace(in.Name); n != "" {
-				s.items[i].Name = n
+				next[i].Name = n
 			}
 			if in.Engine != "" {
-				s.items[i].Engine = in.Engine
+				next[i].Engine = in.Engine
 			}
-			s.items[i].EndpointID = strings.TrimSpace(in.EndpointID)
-			s.items[i].Model = strings.TrimSpace(in.Model)
-			s.items[i].Effort = strings.TrimSpace(in.Effort)
-			s.items[i].Soul = strings.TrimSpace(in.Soul)
+			next[i].EndpointID = strings.TrimSpace(in.EndpointID)
+			next[i].Model = strings.TrimSpace(in.Model)
+			next[i].Effort = strings.TrimSpace(in.Effort)
+			next[i].Soul = strings.TrimSpace(in.Soul)
 			if c := strings.TrimSpace(in.AvatarColor); c != "" {
-				s.items[i].AvatarColor = c
+				next[i].AvatarColor = c
 			}
 			if g := strings.TrimSpace(in.AvatarGlyph); g != "" {
-				s.items[i].AvatarGlyph = g
+				next[i].AvatarGlyph = g
 			}
-			s.items[i].UpdatedAt = time.Now()
-			s.saveLocked()
-			return s.items[i], nil
+			next[i].UpdatedAt = time.Now()
+			if err := s.saveLocked(next); err != nil {
+				return model.AgentProfile{}, err
+			}
+			return next[i], nil
 		}
 	}
 	return model.AgentProfile{}, ErrAgentNotFound
@@ -125,9 +133,7 @@ func (s *Store) Delete(id string) error {
 	if idx < 0 {
 		return ErrAgentNotFound
 	}
-	s.items = slices.Delete(s.items, idx, idx+1)
-	s.saveLocked()
-	return nil
+	return s.saveLocked(slices.Delete(slices.Clone(s.items), idx, idx+1))
 }
 
 func (s *Store) load() {
@@ -144,16 +150,12 @@ func (s *Store) load() {
 	}
 }
 
-func (s *Store) saveLocked() {
-	if s.dataDir == "" {
-		return
+func (s *Store) saveLocked(next []model.AgentProfile) error {
+	if err := localfile.WriteJSON(s.dataDir, "agents.json", next, "  "); err != nil {
+		return ErrSave
 	}
-	_ = os.MkdirAll(s.dataDir, 0o755)
-	raw, err := json.MarshalIndent(s.items, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(filepath.Join(s.dataDir, "agents.json"), raw, 0o600)
+	s.items = next
+	return nil
 }
 
 func newID() string {

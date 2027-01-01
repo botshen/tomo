@@ -1,5 +1,8 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { Dialog, Input } from "nsh/base";
+import { AlertDialog, Dialog, Input } from "nsh/base";
+import { Icon } from "../ui/Icon";
+import { ToolbarAction, hint } from "../ui/Actions";
+import { continuousSurface } from "../ui/glass";
 import { probeProviderModels } from "../api";
 import { tr } from "../i18n";
 import type { CLIStatus, LocalConfig, OpenAIEndpoint } from "../types";
@@ -12,227 +15,329 @@ interface SettingsDialogProps {
   onSaveConfig: (next: LocalConfig) => Promise<void>;
 }
 
+const defaultBase = "https://api.openai.com/v1";
+
 export function SettingsDialog(props: SettingsDialogProps) {
+  const adding = signal(false);
   const name = signal("");
-  const baseUrl = signal("https://api.openai.com/v1");
+  const baseUrl = signal(defaultBase);
   const apiKey = signal("");
   const modelsText = signal("");
   const probing = signal(false);
+  const saving = signal(false);
   const notice = signal("");
+  const failure = signal("");
+  const ready = () => !!baseUrl().trim() && !!apiKey().trim() && !saving() && !probing();
+  let probe = 0;
 
+  const reset = () => {
+    ++probe;
+    probing.set(false);
+    adding.set(false);
+    name.set("");
+    baseUrl.set(defaultBase);
+    apiKey.set("");
+    modelsText.set("");
+    notice.set("");
+    failure.set("");
+  };
+  const close = () => {
+    if (saving()) return;
+    reset();
+    props.onClose();
+  };
   const handleProbe = async () => {
     const url = baseUrl().trim();
-    if (!url || probing()) return;
+    if (!url || probing() || saving()) return;
+    const id = ++probe;
+    const key = apiKey().trim();
+    const original = modelsText();
     probing.set(true);
     notice.set("");
+    failure.set("");
     try {
-      const list = await probeProviderModels(url, apiKey().trim());
-      if (list.length > 0) {
-        modelsText.set(list.slice(0, 12).join(", "));
-        notice.set(`已探测到 ${list.length} 个模型`);
-      } else {
-        notice.set("连接成功，但未返回模型列表，请手动填写");
-      }
-    } catch (err) {
-      notice.set(`探测失败: ${String(err)}`);
+      const list = await probeProviderModels(url, key);
+      if (probe !== id || url !== baseUrl().trim() || key !== apiKey().trim() || modelsText() !== original)
+        return;
+      const models = [...new Set(list.map((s) => s.trim()).filter(Boolean))];
+      if (models.length) modelsText.set(models.join(", "));
+      notice.set(tr().modelsFound(models.length));
+    } catch {
+      if (probe === id && url === baseUrl().trim() && key === apiKey().trim()) failure.set(tr().probeFailed);
     } finally {
-      probing.set(false);
+      if (probe === id) probing.set(false);
     }
   };
 
-  const addEndpoint = async () => {
-    const url = baseUrl().trim();
-    const key = apiKey().trim();
-    if (!url || !key) return;
-    const models = modelsText()
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const save = async (endpoints: OpenAIEndpoint[]) => {
+    if (saving()) return;
+    saving.set(true);
+    failure.set("");
+    notice.set("");
+    try {
+      await props.onSaveConfig({ ...props.config(), openai_endpoints: endpoints });
+      reset();
+      notice.set(tr().savedHint);
+    } catch {
+      failure.set(tr().configFailed);
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const addEndpoint = () => {
+    if (!ready()) return;
+    const models = [
+      ...new Set(
+        modelsText()
+          .split(/[,，\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
     const ep: OpenAIEndpoint = {
       id: `ep_${Date.now()}`,
       name: name().trim() || "OpenAI API",
-      base_url: url,
-      api_key: key,
-      models: models.length > 0 ? models : ["gpt-4o-mini"],
+      base_url: baseUrl().trim(),
+      api_key: apiKey().trim(),
+      models: models.length ? models : ["gpt-4o-mini"],
     };
-    const next: LocalConfig = {
-      ...props.config(),
-      openai_endpoints: [...(props.config().openai_endpoints ?? []), ep],
-    };
-    await props.onSaveConfig(next);
-    name.set("");
-    apiKey.set("");
-    modelsText.set("");
-    notice.set(tr().savedHint);
+    void save([...(props.config().openai_endpoints ?? []), ep]);
   };
 
-  const removeEndpoint = async (id: string) => {
-    const next: LocalConfig = {
-      ...props.config(),
-      openai_endpoints: (props.config().openai_endpoints ?? []).filter((e) => e.id !== id),
-    };
-    await props.onSaveConfig(next);
-    notice.set(tr().savedHint);
+  const removeEndpoint = async (ep: OpenAIEndpoint) => {
+    if (saving()) return;
+    const result = await AlertDialog.show({
+      title: tr().removeEndpoint(ep.name),
+      description: tr().removeEndpointHint,
+      closeOnEscape: true,
+      actions: [
+        { id: "cancel", label: tr().cancel, role: "cancel" },
+        { id: "remove", label: tr().deleteBtn, role: "destructive" },
+      ],
+    });
+    if (result.action === "remove") {
+      await save((props.config().openai_endpoints ?? []).filter((item) => item.id !== ep.id));
+    }
   };
 
   return (
     <Dialog
       open={props.open()}
-      onCancel={props.onClose}
-      backdropClass="bg-black/35"
+      onCancel={close}
+      closeOnBackdropPress={!saving()}
+      closeOnEscape={!saving()}
+      backdropTestID="dialog-backdrop"
+      backdropClass="bg-black/30"
+      style={{ pointerEvents: "box-none" }}
       class="flex-1 w-full h-full items-center justify-center p-6"
     >
-      <View class="w-[620px] max-w-full h-[580px] max-h-full bg-background rounded-2xl border border-border overflow-hidden flex-col shadow-xl">
-        <View class="shrink-0 flex-row items-center justify-between px-5 pt-4 pb-3 border-b border-border/70">
-          <Text class="text-base font-semibold text-foreground">{tr().settingsTitle}</Text>
-          <View
-            role="button"
-            onPress={props.onClose}
-            class="w-7 h-7 rounded-lg items-center justify-center active:bg-muted"
-          >
-            <Text class="text-sm text-muted-foreground">✕</Text>
-          </View>
+      <View
+        style={{
+          ...continuousSurface(20),
+          height: adding()
+            ? 498
+            : Math.min(
+                600,
+                220 +
+                  Math.max(1, props.clis().length) * 53 +
+                  Math.max(1, props.config().openai_endpoints?.length || 0) * 56,
+              ),
+        }}
+        class="w-[580px] max-w-full max-h-full bg-card border border-border overflow-hidden shadow-xl"
+      >
+        <View class="shrink-0 flex-row items-center justify-between h-[52px] pl-5 pr-3 border-b border-border/70">
+          <Text class="flex-1 text-[15px] font-semibold text-foreground line-clamp-1">
+            {adding() ? tr().newEndpoint : tr().settingsTitle}
+          </Text>
+          <ToolbarAction label={tr().done} icon="close" onPress={close} />
         </View>
-
-        <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-5 py-4">
-          {/* Detected local CLIs */}
-          <View class="gap-2">
-            <Text class="text-xs font-semibold text-foreground">{tr().localClisTitle}</Text>
+        {adding() ? (
+          <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-3.5 py-4">
+            <Text class="text-xs text-muted-foreground">{tr().providerEmpty}</Text>
+            <View class="gap-1.5">
+              <Text class="text-[13px] font-medium text-foreground">{tr().endpointCaption}</Text>
+              <View
+                style={continuousSurface(10)}
+                class="bg-background px-3 h-9 justify-center border border-border"
+              >
+                <Input
+                  value={name()}
+                  accessibilityLabel={tr().endpointName}
+                  autoFocus
+                  placeholder={tr().endpointName}
+                  onChange={({ value }) => name.set(value)}
+                  class="text-[13px] text-foreground"
+                />
+              </View>
+            </View>
+            <View class="gap-1.5">
+              <Text class="text-[13px] font-medium text-foreground">Base URL</Text>
+              <View
+                style={continuousSurface(10)}
+                class="bg-background px-3 h-9 justify-center border border-border"
+              >
+                <Input
+                  value={baseUrl()}
+                  placeholder={tr().endpointUrl}
+                  onChange={({ value }) => {
+                    baseUrl.set(value);
+                    notice.set("");
+                  }}
+                  class="text-[13px] text-foreground"
+                />
+              </View>
+            </View>
+            <View class="gap-1.5">
+              <Text class="text-[13px] font-medium text-foreground">{tr().endpointKey}</Text>
+              <View
+                style={continuousSurface(10)}
+                class="bg-background px-3 h-9 justify-center border border-border"
+              >
+                <Input
+                  value={apiKey()}
+                  accessibilityLabel={tr().endpointKey}
+                  masked
+                  placeholder={tr().endpointKey}
+                  onChange={({ value }) => {
+                    apiKey.set(value);
+                    notice.set("");
+                  }}
+                  class="text-[13px] text-foreground"
+                />
+              </View>
+            </View>
+            <View class="gap-1.5">
+              <Text class="text-[13px] font-medium text-foreground">{tr().modelsCaption}</Text>
+              <View class="flex-row items-center gap-2">
+                <View
+                  style={continuousSurface(10)}
+                  class="flex-1 bg-background px-3 h-9 justify-center border border-border"
+                >
+                  <Input
+                    value={modelsText()}
+                    placeholder={tr().endpointModels}
+                    onChange={({ value }) => {
+                      modelsText.set(value);
+                      notice.set("");
+                    }}
+                    class="text-[13px] text-foreground"
+                  />
+                </View>
+                <ToolbarAction
+                  icon="refresh"
+                  label={tr().probeModels}
+                  text={probing() ? tr().probing : tr().probeModels}
+                  onPress={() => void handleProbe()}
+                />
+              </View>
+            </View>
+          </Scroll>
+        ) : (
+          <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-5 py-4">
             <View class="gap-2">
+              <View class="flex-row items-center gap-2">
+                <Icon name="terminal" size={16} tone="muted" />
+                <Text class="text-sm font-semibold text-foreground">{tr().localClisTitle}</Text>
+              </View>
+              <Text class="text-xs text-muted-foreground">
+                {props.clis().length ? tr().cliHint : tr().noCli}
+              </Text>
               {props.clis().map((c) => (
-                <View class="flex-row items-center justify-between px-3 py-2.5 rounded-xl bg-muted/55 border border-border/70">
-                  <View class="flex-1 gap-0.5">
-                    <Text class="text-sm font-medium text-foreground">{c.label}</Text>
+                <View class="flex-row items-center gap-2 h-[46px] border-b border-border/60">
+                  <View class="flex-1 min-w-0 gap-0.5">
+                    <Text class="text-[13px] font-medium text-foreground">{c.label}</Text>
+                    <Text class="text-xs text-muted-foreground line-clamp-1">{c.path || c.binary}</Text>
+                  </View>
+                  <View
+                    class={`h-1.5 w-1.5 rounded-full ${c.available ? "bg-emerald-500" : "bg-muted-foreground/45"}`}
+                  />
+                  <Text class="text-xs text-muted-foreground">
+                    {c.available ? tr().cliReady : tr().cliMissing}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            <View class="gap-2">
+              <View class="flex-row items-center gap-2">
+                <Icon name="globe" size={16} tone="muted" />
+                <Text class="flex-1 text-sm font-semibold text-foreground">{tr().openaiTitle}</Text>
+                <View
+                  role="button"
+                  accessibilityLabel={tr().newEndpoint}
+                  style={continuousSurface(9)}
+                  class="h-8 px-2.5 flex-row gap-1.5 items-center bg-primary active:bg-primary/80"
+                  onPress={() => {
+                    if (!saving()) {
+                      reset();
+                      adding.set(true);
+                    }
+                  }}
+                >
+                  <Icon name="plus" size={14} tone="primary-foreground" />
+                  <Text class="text-[13px] font-medium text-primary-foreground">{tr().newEndpoint}</Text>
+                </View>
+              </View>
+              <Text class="text-xs text-muted-foreground">{tr().providerEmpty}</Text>
+              {(props.config().openai_endpoints ?? []).map((ep) => (
+                <View class="flex-row items-center gap-2 h-[50px] border-b border-border/60">
+                  <View class="flex-1 min-w-0 gap-0.5">
+                    <Text class="text-[13px] font-medium text-foreground line-clamp-1">{ep.name}</Text>
                     <Text class="text-xs text-muted-foreground line-clamp-1">
-                      {c.path || c.binary}
+                      {ep.base_url} · {(ep.models || []).join(", ")}
                     </Text>
                   </View>
                   <View
-                    class={`px-2 py-0.5 rounded-full ${
-                      c.available ? "bg-emerald-500/15" : "bg-muted"
-                    }`}
+                    role="button"
+                    accessibilityLabel={tr().deleteBtn + " " + ep.name}
+                    tooltip={hint(tr().deleteBtn + " " + ep.name)}
+                    style={continuousSurface(9)}
+                    class="w-8 h-8 items-center justify-center hover:bg-destructive/10 active:bg-destructive/15"
+                    onPress={() => void removeEndpoint(ep)}
                   >
-                    <Text
-                      class={`text-xs font-medium ${
-                        c.available ? "text-emerald-600" : "text-muted-foreground"
-                      }`}
-                    >
-                      {c.available ? tr().cliReady : tr().cliMissing}
-                    </Text>
+                    <Icon name="trash" size={15} tone="muted" />
                   </View>
                 </View>
               ))}
             </View>
-          </View>
-
-          {/* Custom OpenAI-compatible APIs */}
-          <View class="gap-2.5">
-            <Text class="text-xs font-semibold text-foreground">{tr().openaiTitle}</Text>
-
-            {(props.config().openai_endpoints ?? []).length === 0 ? (
-              <Text class="text-xs text-muted-foreground">{tr().noEndpoints}</Text>
-            ) : (
-              <View class="gap-2">
-                {(props.config().openai_endpoints ?? []).map((ep) => (
-                  <View class="flex-row items-center justify-between px-3 py-2.5 rounded-xl bg-accent/60 border border-primary/25">
-                    <View class="flex-1 gap-0.5">
-                      <Text class="text-sm font-medium text-foreground">{ep.name}</Text>
-                      <Text class="text-xs text-muted-foreground line-clamp-1">
-                        {ep.base_url} · {ep.models.join(", ")}
-                      </Text>
-                    </View>
-                    <View
-                      role="button"
-                      onPress={() => void removeEndpoint(ep.id)}
-                      class="px-2.5 h-6 rounded-md bg-background border border-border items-center justify-center"
-                    >
-                      <Text class="text-xs text-destructive">{tr().deleteBtn}</Text>
-                    </View>
-                  </View>
-                ))}
-              </View>
-            )}
-
-            <View class="p-3.5 rounded-xl bg-muted/45 border border-border/70 gap-2.5">
-              <View class="bg-background rounded-lg px-3 h-9 justify-center border border-border">
-                <Input
-                  value={name()}
-                  placeholder={tr().endpointName}
-                  onChange={({ value }) => name.set(value)}
-                  class="text-sm text-foreground"
-                />
-              </View>
-              <View class="bg-background rounded-lg px-3 h-9 justify-center border border-border">
-                <Input
-                  value={baseUrl()}
-                  placeholder={tr().endpointUrl}
-                  onChange={({ value }) => baseUrl.set(value)}
-                  class="text-sm text-foreground"
-                />
-              </View>
-              <View class="bg-background rounded-lg px-3 h-9 justify-center border border-border">
-                <Input
-                  value={apiKey()}
-                  masked
-                  placeholder={tr().endpointKey}
-                  onChange={({ value }) => apiKey.set(value)}
-                  class="text-sm text-foreground"
-                />
-              </View>
-              <View class="flex-row items-center gap-2">
-                <View class="flex-1 bg-background rounded-lg px-3 h-9 justify-center border border-border">
-                  <Input
-                    value={modelsText()}
-                    placeholder={tr().endpointModels}
-                    onChange={({ value }) => modelsText.set(value)}
-                    class="text-sm text-foreground"
-                  />
-                </View>
+          </Scroll>
+        )}
+        {adding() || failure() || notice() ? (
+          <View class="shrink-0 px-5 py-3.5 flex-row items-center gap-2 border-t border-border/70">
+            <Text
+              class={`flex-1 text-xs line-clamp-3 ${failure() ? "text-destructive" : "text-muted-foreground"}`}
+            >
+              {failure() || notice()}
+            </Text>
+            {adding() ? (
+              <>
                 <View
                   role="button"
-                  onPress={() => void handleProbe()}
-                  class="px-3 h-9 rounded-lg bg-accent border border-primary/30 items-center justify-center"
+                  onPress={() => {
+                    if (!saving()) reset();
+                  }}
+                  style={continuousSurface(9)}
+                  class="px-3.5 h-8 justify-center hover:bg-muted active:bg-accent"
                 >
-                  <Text class="text-xs font-medium text-primary">
-                    {probing() ? tr().probing : tr().probeModels}
-                  </Text>
+                  <Text class="text-[13px] font-medium text-foreground">{tr().cancel}</Text>
                 </View>
-              </View>
-              <View class="flex-row items-center justify-between pt-1">
-                <Text class="flex-1 text-xs text-emerald-600 line-clamp-1">{notice()}</Text>
                 <View
                   role="button"
-                  onPress={() => void addEndpoint()}
-                  class={`px-3.5 h-8 rounded-lg items-center justify-center ${
-                    baseUrl().trim() && apiKey().trim()
-                      ? "bg-primary active:bg-primary/90"
-                      : "bg-muted opacity-60"
-                  }`}
+                  accessibilityState={{ disabled: !ready() }}
+                  onPress={addEndpoint}
+                  style={continuousSurface(9)}
+                  class={`px-3.5 h-8 justify-center ${ready() ? "bg-primary active:bg-primary/85" : "bg-muted"}`}
                 >
                   <Text
-                    class={`text-xs font-medium ${
-                      baseUrl().trim() && apiKey().trim()
-                        ? "text-primary-foreground"
-                        : "text-muted-foreground"
-                    }`}
+                    class={`text-[13px] font-medium ${ready() ? "text-primary-foreground" : "text-muted-foreground"}`}
                   >
-                    {tr().addEndpoint}
+                    {saving() ? "…" : tr().addEndpoint}
                   </Text>
                 </View>
-              </View>
-            </View>
+              </>
+            ) : null}
           </View>
-        </Scroll>
-
-        <View class="shrink-0 px-5 py-3 border-t border-border/70 flex-row justify-end">
-          <View
-            role="button"
-            onPress={props.onClose}
-            class="px-4 h-8 rounded-lg bg-primary items-center justify-center active:bg-primary/90"
-          >
-            <Text class="text-sm font-medium text-primary-foreground">{tr().done}</Text>
-          </View>
-        </View>
+        ) : null}
       </View>
     </Dialog>
   );

@@ -17,8 +17,11 @@ import type { Member, Message } from "./types";
 export type ChatPhase = "idle" | "submitting" | "waiting" | "streaming" | "error";
 
 export type ChatEvent =
+  | { type: "SNAPSHOT"; messages: Message[] }
+  | { type: "MESSAGE_UPSERT"; message: Message }
   | {
       type: "SEND_REQUEST";
+      interjection?: boolean;
       userMsg: Message;
       botPlaceholders: Message[];
     }
@@ -43,10 +46,11 @@ export type ChatEvent =
 export interface ChatRoomState {
   phase: ChatPhase;
   messages: Message[];
-  /** Structural hash of `messages` used to skip no-op renders & prevent scroll jitter. */
-  fingerprint: string;
   /** Optimistic message IDs currently awaiting server confirmation (phase === "submitting"). */
   optimisticIds: string[];
+  // The POST response may arrive after the first streamed reply.
+  pending?: Message[];
+  snapshot?: Message[];
   lastError?: string;
   lastTransition?: {
     from: ChatPhase;
@@ -62,51 +66,88 @@ export interface TransitionResult {
 }
 
 const ALLOWED_EVENTS: Record<ChatPhase, ReadonlyArray<ChatEvent["type"]>> = {
-  idle: ["SEND_REQUEST", "SERVER_SYNC"],
-  submitting: ["SEND_ACCEPTED", "SEND_FAILED"],
-  waiting: ["SERVER_SYNC"],
-  streaming: ["SERVER_SYNC"],
-  error: ["SEND_REQUEST", "SERVER_SYNC", "RESET_ERROR"],
+  idle: ["SNAPSHOT", "MESSAGE_UPSERT", "SEND_REQUEST", "SERVER_SYNC"],
+  submitting: ["SNAPSHOT", "MESSAGE_UPSERT", "SEND_ACCEPTED", "SEND_FAILED"],
+  waiting: ["SNAPSHOT", "MESSAGE_UPSERT", "SERVER_SYNC"],
+  streaming: ["SNAPSHOT", "MESSAGE_UPSERT", "SERVER_SYNC"],
+  error: ["SNAPSHOT", "MESSAGE_UPSERT", "SEND_REQUEST", "SERVER_SYNC", "RESET_ERROR"],
 };
 
-export function createInitialChatState(messages: Message[] = []): ChatRoomState {
-  return {
-    phase: derivePhaseFromMessages(messages),
-    messages,
-    fingerprint: fingerprintMessages(messages),
-    optimisticIds: [],
-  };
+// Messages are immutable JSON. Compare the whole wire value on reconnect so
+// same-length edits, new attachment IDs and task metadata are never lost.
+// Keep no second copy of history or concatenation of the message bodies.
+function equalValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key) || !equalValue(left[key], right[key])) return false;
+  }
+  return true;
 }
 
-/**
- * Pure fingerprint over rendered message fields.
- * If two polls produce the same fingerprint, the FSM returns `changed: false`
- * so the UI skips re-rendering the `<Scroll>` list (zero scroll bounce!).
- */
-export function fingerprintMessages(messages: Message[]): string {
-  if (messages.length === 0) return "0";
-  let out = `${messages.length}|`;
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    out += `${m.id}:${m.status}:${m.stage ?? ""}:${m.content.length}:${m.thinking?.length ?? 0}:${m.error ?? ""}:${m.subthread_status ?? ""}:${m.completion_tokens ?? 0};`;
+function reconcile(previous: Message[], incoming: Message[]) {
+  if (previous === incoming || (!previous.length && incoming.length)) return incoming;
+  let rows = previous.length === incoming.length ? previous : previous.slice(0, incoming.length);
+  for (let i = 0; i < incoming.length; i++) {
+    if (equalValue(previous[i], incoming[i])) continue;
+    if (rows === previous) rows = previous.slice();
+    rows[i] = incoming[i];
   }
-  return out;
+  return rows;
+}
+
+function upsert(messages: Message[], message: Message): Message[] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].id !== message.id) continue;
+    if (equalValue(messages[i], message)) return messages;
+    const result = messages.slice();
+    result[i] = message;
+    return result;
+  }
+  return [...messages, message];
+}
+
+export function createInitialChatState(messages: Message[] = []): ChatRoomState {
+  return { phase: derivePhaseFromMessages(messages), messages, optimisticIds: [] };
+}
+
+// The daemon owns the full history. Pin every visible pane plus a few recent
+// transcripts for fast back navigation. Never evict a POST in flight, local
+// demo messages or submission errors. Editor drafts live outside this cache.
+export function createHistoryCache(keep = 8) {
+  let recent: string[] = [];
+  return (states: Record<string, ChatRoomState>, visible: string[]) => {
+    const pins = new Set(visible.filter(Boolean));
+    recent = [...pins, ...recent.filter(id => !pins.has(id))].slice(0, pins.size + keep);
+    const retained = new Set(recent);
+    let next = states;
+    for (const id of Object.keys(states)) {
+      if (retained.has(id)) continue;
+      const s = states[id];
+      if (s.phase === "submitting" || s.lastError || s.messages.some(m => m.id.startsWith("opt_"))) continue;
+      if (next === states) next = { ...states };
+      delete next[id];
+    }
+    return next;
+  };
 }
 
 /** Derives the canonical FSM phase from server-authoritative messages. */
 export function derivePhaseFromMessages(messages: Message[]): ChatPhase {
   let hasWaiting = false;
-  let hasStreamingText = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.author_kind !== "bot") continue;
     if (m.status === "streaming" && m.content.length > 0) {
-      hasStreamingText = true;
+      return "streaming";
     } else if (m.status === "waiting" || m.status === "streaming") {
       hasWaiting = true;
     }
   }
-  if (hasStreamingText) return "streaming";
   if (hasWaiting) return "waiting";
   return "idle";
 }
@@ -133,11 +174,37 @@ export function transitionChatState(
   state: ChatRoomState,
   event: ChatEvent,
 ): TransitionResult {
-  if (!ALLOWED_EVENTS[state.phase].includes(event.type)) {
+  const canInterject = event.type === "SEND_REQUEST" && event.interjection &&
+    (state.phase === "waiting" || state.phase === "streaming");
+  if (!canInterject && !ALLOWED_EVENTS[state.phase].includes(event.type)) {
     return { state, changed: false, rejected: true };
   }
 
   switch (event.type) {
+    case "SNAPSHOT": {
+      if (state.phase === "submitting") {
+        return { changed: true, state: { ...state, snapshot: reconcile(state.snapshot ?? state.messages, event.messages), pending: [] } };
+      }
+      return transitionChatState(state, { type: "SERVER_SYNC", messages: event.messages });
+    }
+
+    case "MESSAGE_UPSERT": {
+      if (state.phase === "submitting") {
+        return { changed: true, state: { ...state, pending: upsert(state.pending ?? [], event.message) } };
+      }
+      const messages = upsert(state.messages, event.message);
+      if (messages === state.messages) return { state, changed: false };
+      const phase = derivePhaseFromMessages(messages);
+      return {
+        changed: true,
+        state: {
+          ...state, messages, phase,
+          lastError: undefined,
+          lastTransition: { from: state.phase, to: phase, event: event.type },
+        },
+      };
+    }
+
     case "SEND_REQUEST": {
       const nextMsgs = [...state.messages, event.userMsg, ...event.botPlaceholders];
       const optIds = [event.userMsg.id, ...event.botPlaceholders.map((m) => m.id)];
@@ -146,7 +213,6 @@ export function transitionChatState(
         state: {
           phase: "submitting",
           messages: nextMsgs,
-          fingerprint: fingerprintMessages(nextMsgs),
           optimisticIds: optIds,
           lastError: undefined,
           lastTransition: { from: state.phase, to: "submitting", event: event.type },
@@ -156,15 +222,16 @@ export function transitionChatState(
 
     case "SEND_ACCEPTED": {
       const optSet = new Set(state.optimisticIds);
-      const base = state.messages.filter((m) => !optSet.has(m.id));
-      const nextMsgs = [...base, event.userMsg, ...event.botMsgs];
+      const base = state.snapshot ?? state.messages.filter((m) => !optSet.has(m.id));
+      const confirmed = [event.userMsg, ...event.botMsgs];
+      const known = new Set(base.map((m) => m.id));
+      const nextMsgs = (state.pending ?? []).reduce(upsert, [...base, ...confirmed.filter((m) => !known.has(m.id))]);
       const nextPhase = derivePhaseFromMessages(nextMsgs);
       return {
         changed: true,
         state: {
           phase: nextPhase,
           messages: nextMsgs,
-          fingerprint: fingerprintMessages(nextMsgs),
           optimisticIds: [],
           lastError: undefined,
           lastTransition: { from: state.phase, to: nextPhase, event: event.type },
@@ -174,43 +241,33 @@ export function transitionChatState(
 
     case "SEND_FAILED": {
       const optSet = new Set(state.optimisticIds);
-      // Keep the user's message so they can see what failed, drop optimistic bot placeholders, append error notice
-      const userOnly = state.messages.filter(
-        (m) => !optSet.has(m.id) || m.author_kind === "user",
-      );
-      const nextMsgs = [...userOnly, event.errorMsg];
+      // The editor restores the draft. Only daemon-confirmed messages may look sent.
+      const base = state.snapshot ?? state.messages.filter((m) => !optSet.has(m.id));
+      const nextMsgs = (state.pending ?? []).reduce(upsert, [...base, event.errorMsg]);
+      const livePhase = derivePhaseFromMessages(nextMsgs);
+      const phase = livePhase === "idle" ? "error" : livePhase;
       return {
         changed: true,
         state: {
-          phase: "error",
+          phase,
           messages: nextMsgs,
-          fingerprint: fingerprintMessages(nextMsgs),
           optimisticIds: [],
           lastError: event.error,
-          lastTransition: { from: state.phase, to: "error", event: event.type },
+          lastTransition: { from: state.phase, to: phase, event: event.type },
         },
       };
     }
 
     case "SERVER_SYNC": {
-      const nextFp = fingerprintMessages(event.messages);
-      const nextPhase = derivePhaseFromMessages(event.messages);
-      // Preserve error phase if nothing changed since SEND_FAILED
-      if (state.phase === "error" && nextPhase === "idle") {
-        // Only overwrite if server has strictly newer/different messages
-        if (nextFp === state.fingerprint) {
-          return { state, changed: false };
-        }
-      }
-      if (nextFp === state.fingerprint && nextPhase === state.phase) {
-        return { state, changed: false };
-      }
+      const messages = reconcile(state.messages, event.messages);
+      // Preserve local failure information until the server actually changes.
+      if (messages === state.messages) return { state, changed: false };
+      const nextPhase = derivePhaseFromMessages(messages);
       return {
         changed: true,
         state: {
           phase: nextPhase,
-          messages: event.messages,
-          fingerprint: nextFp,
+          messages,
           optimisticIds: [],
           lastError: nextPhase === "idle" ? undefined : state.lastError,
           lastTransition:
@@ -242,6 +299,6 @@ export function resolveTurnRecipients(members: Member[], targetId: string): Memb
     const picked = members.find((m) => m.id === targetId);
     if (picked) return [picked];
   }
-  const steward = members.find((m) => m.is_steward) ?? members[0];
+  const steward = members.find((m) => m.is_steward) ?? (members.length === 1 ? members[0] : undefined);
   return steward ? [steward] : [];
 }

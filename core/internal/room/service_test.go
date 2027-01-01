@@ -154,3 +154,118 @@ func TestRoomBusyRejectsConcurrentSend(t *testing.T) {
 		t.Fatalf("SendMessage after idle failed: %v", err)
 	}
 }
+
+func TestRestartRecoversInterruptedTurns(t *testing.T) {
+	dir := t.TempDir()
+	runner := &runtime.MultiRunner{DemoDelay: time.Millisecond}
+	s := NewService(dir, runner)
+	parent := s.CreateRoom("parent", []model.Member{{Alias: "bot", Engine: model.EngineDemo}}, "")
+	child, _, err := s.SpawnSubthread(context.Background(), parent.ID, SpawnSubthreadRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Status = "working"
+	s.rooms[child.ID] = child
+	s.syncParentSubthreadCardLocked(child, "working", "partial")
+	s.messages[child.ID] = []model.Message{
+		{AuthorKind: "bot", Status: model.StatusDone, Content: "done"},
+		{AuthorKind: "bot", Status: model.StatusWaiting, Stage: "connecting"},
+		{AuthorKind: "bot", Status: model.StatusStreaming, Content: "partial", Thinking: "notes", Stage: "running"},
+	}
+	s.saveLocked()
+	for i := 0; i < 2; i++ {
+		s = NewService(dir, runner)
+		msgs, _ := s.ListMessages(child.ID)
+		if len(msgs) != 3 || msgs[0].Status != model.StatusDone || msgs[2].Content != "partial" || msgs[2].Thinking != "notes" {
+			t.Fatalf("lost history: %+v", msgs)
+		}
+		for _, m := range msgs[1:] {
+			if m.Status != model.StatusError || m.Error == "" || m.Stage != "" {
+				t.Fatalf("stale message: %+v", m)
+			}
+		}
+		cards, _ := s.ListMessages(parent.ID)
+		rm, _ := s.GetRoom(child.ID)
+		if rm.Status != "error" || cards[len(cards)-1].SubthreadStatus != "error" {
+			t.Fatal("stale room/card")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := s.SendMessage(ctx, child.ID, "retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WaitRoom(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRoomWorkspaceSwitchGuardsBusy(t *testing.T) {
+	dir := t.TempDir()
+	other := t.TempDir()
+	s := NewService("", nil)
+	rm := s.CreateRoom("team", []model.Member{{Alias: "codex", Engine: model.EngineCodex}}, dir)
+
+	s.active[rm.ID] = 1
+	if _, err := s.UpdateRoom(rm.ID, nil, nil, nil, &other, nil); !errors.Is(err, ErrRoomBusy) {
+		t.Fatal("busy workspace change accepted")
+	}
+	s.active[rm.ID] = 0
+	changed, err := s.UpdateRoom(rm.ID, nil, nil, nil, &other, nil)
+	if err != nil || changed.WorkDir != other {
+		t.Fatalf("expected workspace %q, got %q (err=%v)", other, changed.WorkDir, err)
+	}
+}
+
+func TestSlowViewReconnectsWithLatestSnapshot(t *testing.T) {
+	s := NewService("", nil)
+	rm := s.CreateRoom("A", nil, "")
+	ch, cancel := s.SubscribeView(rm.ID)
+	defer cancel()
+	for i := 0; i < cap(ch); i++ {
+		s.PostCrossAgentMessage(rm.ID, "bot", "update")
+	}
+	last, _ := s.PostCrossAgentMessage(rm.ID, "bot", "last")
+	for i := 0; i < cap(ch); i++ {
+		<-ch
+	}
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("slow stream not closed")
+		}
+	default:
+		t.Fatal("slow stream silently dropped updates")
+	}
+	fresh, stop := s.SubscribeView(rm.ID)
+	defer stop()
+	msgs := (<-fresh).Messages
+	if msgs[len(msgs)-1].ID != last.ID {
+		t.Fatal("missing final message")
+	}
+}
+
+func TestCodexScopeIsRoomAndDirectorySpecific(t *testing.T) {
+	s := NewService(t.TempDir(), nil)
+	dir := t.TempDir()
+	rm := s.CreateRoom("team", []model.Member{{Alias: "C", Engine: model.EngineCodex}}, dir)
+	if _, err := s.SetCodexSandbox(t.Context(), rm.ID, "workspace-write", t.TempDir()); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	updated, err := s.SetCodexSandbox(t.Context(), rm.ID, "workspace-write", dir)
+	if err != nil || updated.CodexSandbox != "workspace-write" {
+		t.Fatal(err)
+	}
+	child, _, err := s.SpawnSubthread(t.Context(), rm.ID, SpawnSubthreadRequest{MemberID: rm.StewardID})
+	if err != nil || child.CodexSandbox != "read-only" {
+		t.Fatal("inherited write access", err)
+	}
+	updated, err = s.UpdateRoom(rm.ID, nil, nil, nil, ptr(t.TempDir()), ptr(true))
+	if err != nil || updated.CodexSandbox != "read-only" || updated.CodexWrite {
+		t.Fatal("access moved with directory")
+	}
+	s.active[rm.ID] = 1
+	if _, err = s.SetCodexSandbox(t.Context(), rm.ID, "full", ""); !errors.Is(err, ErrRoomBusy) {
+		t.Fatal(err)
+	}
+}

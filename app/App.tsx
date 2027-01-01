@@ -1,18 +1,26 @@
-import { computed, effect, Image, mount, Scroll, signal, Text, View } from "nsh";
-import type { InputRef, ScrollEvent, ViewRef } from "nsh";
-import { Input, TextView } from "nsh/base";
+import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, View, windowSize } from "nsh";
 import tomoIcon from "./assets/icon.png";
+import type { InputRef, ListRef, ScrollEvent } from "nsh";
+import { Input, TextView, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { ChatReference, CitationButton, SourceButton, referenceTarget, type ChatActions } from "./src/components/ChatReference";
+import { CollaborationCard, chatTimeline, messageShape } from "./src/components/CollaborationCard";
+import { ConversationPicker } from "./src/components/ConversationPicker";
+import { conversationFrames, createPanelLayout, handleClass, thumbClass, type WindowFrame } from "./src/panelLayout";
+import { createTileBoard, initialPanes, taskPanes } from "./src/tileBoard";
+import { Window, isAvailable as desktopAvailable } from "nsh/desktop";
 import {
   createAgent,
   createRoom,
   deleteAgent,
+  replyQuestion,
+  setTeamMode,
   FALLBACK_CATALOG,
   fetchAgents,
   fetchCatalog,
   fetchConfig,
   fetchHealth,
-  fetchMessages,
-  fetchRooms,
+  retrySave,
+  subscribeRoom,
   inviteMembers,
   refreshCatalog,
   saveConfig,
@@ -20,40 +28,89 @@ import {
   spawnSubthread,
   updateAgent,
   updateMember,
+  updateWorkspace,
+  patchRoom,
 } from "./src/api";
 import {
   canSendInState,
+  createHistoryCache,
   createInitialChatState,
   isPhaseBusy,
-  resolveTurnRecipients,
   transitionChatState,
 } from "./src/chatFsm";
+import type { StorageIssue } from "./src/roomStream";
 import type { ChatEvent, ChatRoomState } from "./src/chatFsm";
+import type { BotMood } from "./src/botAppearance";
+import { Icon } from "./src/ui/Icon";
+import { windowMessages } from "./src/ui/motion";
+import { transcriptFrames } from "./src/ui/transcriptFrames";
+import { ActionMenu, ToolbarAction, hint } from "./src/ui/Actions";
+import { AgentFace } from "./src/components/AgentIdentity";
+import {
+  continuousSurface,
+  floatingGlass,
+  glassMainAction,
+  interactiveGlassPill,
+  isDarkAppearance,
+} from "./src/ui/glass";
+import { AgentDirectory } from "./src/components/AgentDirectory";
 import { AgentFormDialog } from "./src/components/AgentFormDialog";
-import { Avatar } from "./src/components/Avatar";
+import { Avatar, ConversationAvatar } from "./src/components/Avatar";
+import { FirstChat } from "./src/components/FirstChat";
 import { Drawer } from "./src/components/Drawer";
 import { MemberModal } from "./src/components/MemberModal";
+import { DeliveryReceipt } from "./src/components/DeliveryReceipt";
+import { PendingPill } from "./src/components/PendingPill";
 import { PickerDialog } from "./src/components/PickerDialog";
 import { SettingsDialog } from "./src/components/SettingsDialog";
+import { WorkspaceDialog } from "./src/components/WorkspaceDialog";
+import {
+  activity, attentionCount, needsAttention, addressedMembers, addressedRun,
+  conversationTitle, conversationTurn, composerHeight, plainPreview, type FocusTarget,
+  isBusy, mentionedMembers, relatedQuestion, taskHistoryId, selectedCard,
+  roomLabel, runHistory, shortTitle,
+} from "./src/collaboration";
+import { countLabel, failureText, statusDotClass, statusLabel, word } from "./src/collabText";
+import { ContextShelf, ProgressNote, RunControls } from "./src/components/RunControls";
+import { Switcher } from "./src/components/Switcher";
+import { terminalAPI, type LocalTerminal } from "./src/terminal";
+import { initialConversation, sidebarSections, sidebarTree } from "./src/sidebar";
+import { eventLabel } from "./src/activity";
+import { createInbox, InboxDialog } from "./src/components/InboxDialog";
+import { ChangesButton } from "./src/components/Changes";
+import { createMentionMenu, Recipients, MentionSuggestions } from "./src/components/Recipients";
+import { createDraftRouting } from "./src/draftRouting";
+import { createObserver, noteCommand } from "./src/observer";
+import { ObserverNote } from "./src/components/ObserverNote";
+import { createAttachmentDrafts, maxFile } from "./src/attachments";
+import { AttachButton, AttachmentViewer, createFileViewer, DraftAttachments, MessageAttachments } from "./src/components/Attachments";
+import { ThreadPanel } from "./src/components/ThreadPanel";
+import { createTerminalDeck, TerminalPanel } from "./src/components/TerminalPanel";
+import { TaskPanel } from "./src/components/TaskPanel";
 import { locale, tr } from "./src/i18n";
+import { engineName, memberSubtitle } from "./src/components/AgentIdentity";
 import type {
   AgentProfile,
   CatalogItem,
   CLIStatus,
   LocalConfig,
+  RunRecord,
+  Outcome,
+  RunSummary,
   Member,
   MemberPatch,
   Message,
   Room,
 } from "./src/types";
 
-function formatMeta(m: Message): string {
+function formatMeta(m: Message, full = false): string {
   const parts: string[] = [];
-  if (m.engine) parts.push(m.engine);
-  if (m.model) parts.push(m.model);
+  if (m.engine) parts.push(engineName(m.engine));
+  if (full && m.model && m.model !== m.engine) parts.push(m.model);
   if (m.elapsed_ms && m.elapsed_ms > 0) {
     parts.push(`${(m.elapsed_ms / 1000).toFixed(1)}s`);
   }
+  if (!full && parts.length) return parts.join(" · ");
   if (m.tps && m.tps > 0) {
     parts.push(m.tps >= 100 ? `${Math.round(m.tps)} tok/s` : `${m.tps.toFixed(1)} tok/s`);
   }
@@ -67,83 +124,194 @@ function formatMeta(m: Message): string {
   return parts.join(" · ");
 }
 
-function statusDotClass(status?: string): string {
-  switch (status) {
-    case "working":
-      return "bg-primary";
-    case "done":
-      return "bg-emerald-500";
-    case "error":
-      return "bg-destructive";
-    default:
-      return "bg-muted-foreground/45";
-  }
+function hasMarkdownSyntax(text: string): boolean {
+  if (text.includes("\n")) return true;
+  return /[*_`~#[\]|>]/.test(text);
 }
 
-function statusLabel(status?: string): string {
-  switch (status) {
-    case "working":
-      return tr().statusWorking;
-    case "done":
-      return tr().statusDone;
-    case "error":
-      return tr().statusError;
-    default:
-      return tr().statusIdle;
-  }
+function messageMood(msg: Message): BotMood {
+  if (msg.error || msg.status === "error") return "error";
+  if ((msg.status === "waiting" || msg.status === "streaming") && !msg.content) return "thinking";
+  if (msg.status === "streaming" && Boolean(msg.content)) return "speaking";
+  return "idle";
+}
+
+function shortWorkDir(dir?: string): string {
+  const s = (dir ?? "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
 export function App() {
   // Zero built-in agents & zero built-in rooms by design!
+  // Once the daemon has responded, keep the real client active even while
+  // reconnecting. Local previews must never accept changes in its place.
   const connected = signal(false);
+  const reconnecting = signal(false);
+  const storage = signal<StorageIssue>("");
+  const saving = signal(false);
+  const retryFailed = signal(false);
+  const retryHistory = async () => {
+    if (saving()) return;
+    saving.set(true);
+    retryFailed.set(false);
+    try {
+      await retrySave();
+      storage.set("");
+    } catch {
+      retryFailed.set(true);
+    } finally {
+      saving.set(false);
+    }
+  };
   const catalog = signal<CatalogItem[]>(FALLBACK_CATALOG);
   const clis = signal<CLIStatus[]>([]);
+  let loadedConfig = false;
   const localConfig = signal<LocalConfig>({ locale: "zh", openai_endpoints: [] });
   const agents = signal<AgentProfile[]>([]);
   const rooms = signal<Room[]>([]);
   const activeView = signal<"chat" | "agents">("chat");
   const activeRoomId = signal<string>("");
   const roomStates = signal<Record<string, ChatRoomState>>({});
+  const retainHistories = createHistoryCache();
+  // Keep the displayed chat intact until the new subscription has its
+  // first snapshot. A second click replaces the pending destination.
+  const pendingRoom = signal("");
+  const subscribedRoom = computed(() => pendingRoom() || activeRoomId());
+  const readingAt = new Map<string, string>();
 
-  const draft = signal("");
-  const target = signal(""); // "" = Steward, "all" = broadcast, or member_id
-  const agentSearch = signal("");
+  const drafts = signal<Record<string, string>>({});
+  const attachments = createAttachmentDrafts();
+  const fileViewer = createFileViewer();
+  const composerInset = signal(176);
+  const writeDraft = (id: string, text: string) => drafts.update((prev) => ({ ...prev, [id]: text }));
+  const draft = computed(() => drafts()[activeRoomId()] ?? "");
+  const routing = createDraftRouting();
+  const notes = createObserver((id, text) => {
+    quoteDraft(id,text);
+    if (activeRoomId()===id && !tiles().length) {
+      setTimeout(() => {
+        if (activeRoomId()===id) {
+          composerInputRef?.focus();
+          composerInputRef?.setSelection(draft().length);
+        }
+      }, 50);
+    } else {
+      quotedDraft.set(id);
+      setTimeout(() => { if (quotedDraft() === id) quotedDraft.set(""); }, 350);
+    }
+  });
+  const target = () => routing.read(activeRoomId()).target;
+  const choose = (to: string) => routing.choose(activeRoomId(), to);
+  const peekId = signal("");
+  const peekRun = signal("");
+  const sourceRun = signal("");
+  const detached = signal<string[]>([]);
+  const terminalOpen = signal(false);
+  const terminalTarget = signal("");
+  const panels = createPanelLayout();
+  const board = createTileBoard(rooms, activeRoomId, terminalOpen, panels.dock);
+  const choosePane = signal(false);
+  const tiles = board.ids;
+  const tileIds = board.visible;
+  const auxRooms = computed(() => {
+    const ids = [peekId(), ...detached(), ...tileIds()].filter((id) => id && id !== activeRoomId());
+    return [...new Set(ids)].sort().join(",");
+  });
+  const tasksOpen = signal(false);
+  const viewedTask = signal("");
+  const inboxOpen = signal(false);
+  const switcherOpen = signal(false);
+  const highlighted = signal("");
+  const focusTarget = signal<FocusTarget | null>(null);
+  const inbox = createInbox(rooms);
+  const activeTasks = computed(() => activity(rooms()));
+  const pendingTasks = computed(() => activeTasks().filter((entry) => needsAttention(entry.run)));
+  const pendingCount = computed(() => attentionCount(pendingTasks()));
+  const unreadResults = computed(() => inbox.unread().length);
+  // Only count roots as completed. Their nested jobs and issues appear on
+  // the same outcome card. Restoring the initial snapshot never marks old results new.
+  let previousRoots=new Map<string,string>();
+  effect(()=>{
+    const next=new Map<string,string>();
+    for (const {run} of activeTasks()) if(run.id===run.root_id)next.set(run.id,run.room_id);
+    const ended=[...previousRoots.keys()].filter(id=>!next.has(id));
+    if(ended.length){
+      const shown=new Set([...(activeView()==="chat"?(tiles().length?tileIds():[activeRoomId()]):[]),...detached(),peekId()]);
+      inbox.completed(ended,ended.filter(id=>!shown.has(previousRoots.get(id)??"")));
+    }
+    previousRoots=next;
+  });
+  const focusedRooms = signal(false);
+  const shellRooms = signal<string[]>([]);
+  const hasDraft = (id: string) => !!drafts()[id]?.trim() || attachments.has(id);
+  const filedOpen = signal(false);
+  const sidebar = computed(() => sidebarSections(rooms(), {
+    shown: [activeRoomId(), peekId(), ...detached(), ...tiles(), ...shellRooms(), ...attachments.rooms(), terminalOpen() ? terminalTarget() : ""],
+    drafts: drafts(),
+    focused: focusedRooms(),
+  }));
+  const topRooms = computed(() => sidebar().primary);
+  const groupExpanded = signal<Record<string, boolean>>({});
+  const toggleGroup = (rootId: string, currentlyExpanded: boolean) =>
+    groupExpanded.update((prev) => ({ ...prev, [rootId]: !currentlyExpanded }));
+  const sidebarGroups = computed(() => {
+    const pinned = new Set<string>();
+    if (activeRoomId()) pinned.add(activeRoomId());
+    if (peekId()) pinned.add(peekId());
+    for (const [id, text] of Object.entries(drafts())) {
+      if (text?.trim()) pinned.add(id);
+    }
+    for (const id of attachments.rooms()) {
+      if (id) pinned.add(id);
+    }
+    return sidebarTree(topRooms(), rooms(), {
+      focused: focusedRooms(),
+      expandedMap: groupExpanded(),
+      pinnedIds: pinned,
+    });
+  });
+  const warning = signal("");
+  const sourceMessage = signal("");
+  const citation = signal<Message | null>(null);
   const drawerOpen = signal(false);
   const pickerOpen = signal(false);
+  let pickCreatedAgent: ((id: string) => void) | undefined;
   const pickerMode = signal<"create" | "invite">("create");
   const settingsOpen = signal(false);
+  const workspaceOpen = signal(false);
   const agentFormOpen = signal(false);
+  const agentFormTab = signal<"basic" | "look">("basic");
   const editingAgent = signal<AgentProfile | null>(null);
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
   const pinnedToBottom = signal(true);
-  const pulseTick = signal(0);
-  const nowTick = signal(Date.now());
 
-  let bottomAnchorRef: ViewRef | null = null;
+  let chatListRef: ListRef | null = null;
   let composerInputRef: InputRef | null = null;
-  let lastRoomsFp = "";
+
 
   const getRoomState = (roomId: string): ChatRoomState =>
     roomStates()[roomId] ?? createInitialChatState();
 
   const dispatchRoom = (roomId: string, event: ChatEvent) => {
-    const cur = getRoomState(roomId);
+    const existing = roomStates()[roomId];
+    const cur = existing ?? createInitialChatState();
     const res = transitionChatState(cur, event);
-    if (!res.changed) return res;
+    // Even a confirmed empty history is a cache hit.
+    const confirmed = event.type === "SNAPSHOT" || event.type === "SERVER_SYNC";
+    if (!res.changed && (existing || !confirmed)) return res;
     roomStates.update((prev) => ({ ...prev, [roomId]: res.state }));
     return res;
   };
 
-  const roomsFingerprint = (list: Room[]) =>
-    list
-      .map((r) => `${r.id}:${r.status}:${r.title}:${r.members.length}:${r.last_preview ?? ""}:${r.updated_at}`)
-      .join("|");
+  const upsertRoom = (room: Room) => {
+    rooms.update((list) => [room, ...list.filter((r) => r.id !== room.id)]);
+  };
 
   const scrollToBottom = (animated: boolean) => {
-    setTimeout(() => {
-      bottomAnchorRef?.reveal({ vertical: "end", animated });
-    }, 16);
+    chatListRef?.scrollToEnd({ animated });
   };
 
   const handleChatScroll = (e: ScrollEvent) => {
@@ -154,231 +322,642 @@ export function App() {
     }
   };
 
-  const topRooms = computed(() => rooms().filter((r) => !r.parent_id));
   const activeRoom = computed(() => rooms().find((r) => r.id === activeRoomId()));
+  const mentions = createMentionMenu({
+    room: activeRoom, target, draft,
+    onPick: (text) => {
+      choose("");
+      writeDraft(activeRoomId(), text);
+      composerInputRef?.focus();
+      composerInputRef?.setSelection(text.length);
+    },
+  });
+  // Keep the task history and its open rows mounted as room summaries stream in.
+  const showTaskHistory = computed(() => activeView() === "chat" && tasksOpen() && !!activeRoom());
   const activeRoomState = computed(() => {
     const rm = activeRoom();
     return rm ? getRoomState(rm.id) : createInitialChatState();
   });
+  const loadingMessages = computed(() => connected() && !roomStates()[activeRoomId()]);
   const activePhase = computed(() => activeRoomState().phase);
-  const roomBusy = computed(() => isPhaseBusy(activePhase()));
-  const canSendNow = computed(() => canSendInState(activeRoomState(), draft()));
-  const primaryMember = computed(() => {
-    const rm = activeRoom();
-    if (!rm || rm.members.length === 0) return undefined;
-    return rm.members.find((m) => m.is_steward) ?? rm.members[0];
-  });
-  const parentRoom = computed(() => {
-    const pid = activeRoom()?.parent_id;
+  const peekRoom = computed(() => rooms().find((r) => r.id === peekId()));
+  const peekMessages = computed(() => getRoomState(peekId()).messages);
+  const peekDraft = computed(() => drafts()[peekId()] ?? "");
+  const roomBusy = computed(() => isBusy(activeRoom()) || isPhaseBusy(activePhase()));
+  const audience = computed(() => addressedMembers(activeRoom(),target(),draft()));
+  const currentRun = computed(() => addressedRun(activeRoom(), target(), draft()));
+  const chooseMember = (id: string, toggle = true) => {
+    const room = activeRoom();
+    if (!room) return;
+    const member = room.members.find(m => m.id === id);
+    if (!member) return;
+    const names = mentionedMembers(room.members, draft());
+    if (names.length) {
+      if (!names.some(m => m.id === id)) writeDraft(room.id, draft().trimEnd() + " @" + member.alias + " ");
+      choose("");
+    } else {
+      choose(toggle && target() === id ? "" : id);
+    }
+    composerInputRef?.focus();
+    composerInputRef?.setSelection(draft().length);
+  };
+  const roomQuestion = computed(() => activeRoom()?.active_runs?.find((r) => r.status === "waiting_input" && r.id !== currentRun()?.id));
+  const waiting = computed(() => relatedQuestion(rooms(), activeRoom()));
+  const canSendNow = computed(() => !pendingRoom() && !loadingMessages() && (noteCommand(draft()) ? !notes.read(activeRoomId()).pending :
+    !!audience().length && currentRun()?.status !== "stopping" &&
+    attachments.ready(activeRoomId()) && (connected()
+      ? activePhase() !== "submitting" && hasDraft(activeRoomId())
+      : !attachments.has(activeRoomId()) && canSendInState(activeRoomState(), draft()))));
+  const paneOpen = computed(() => !!peekId() || tasksOpen() || drawerOpen());
+  const hideSidebar = computed(() => activeView() === "chat" && (tiles().length > 0 || terminalOpen() && windowSize().width < 1430 || paneOpen() && windowSize().width < 1100));
+  const windowWidth = () => windowSize().width;
+  const terminalOverlay = () => tiles().length ? !board.dockWidth() : windowWidth() < 910;
+  const panelShown = () => activeView() === "chat" && (terminalOpen() ? !terminalOverlay() : paneOpen());
+  const rightPanel = () => terminalOpen() ? tiles().length ? "dock" : "terminal" : drawerOpen() ? "settings" : tasksOpen() ? "tasks" : "preview";
+  const rightWidth = () => rightPanel() === "dock" ? board.dockWidth() : panels.size(rightPanel());
+  const chatWidth = signal(windowWidth());
+  const compact = computed(() => chatWidth() < 690);
+  const boardHeight = signal(0);
+  const draftTextHeight = signal(0);
+  const draftTextWidth = signal(0);
+  const roomSubtitle = (room?: Room) => {
+    if (!room) return "";
+    const names = room.members.map(m => m.alias).join("、");
+    const detail = room.members.length === 1 ? memberSubtitle(room.members[0]) : names;
+    return detail === conversationTitle(room) ? tr().membersCount(room.members.length) : detail;
+  };
+  const primaryMember = computed(() => audience().length === 1 ? audience()[0] : undefined);
+  const activeMessages = windowMessages(activeRoomId, () => activeRoomState().messages);
+  const turn = computed(() => conversationTurn(activeRoom(), activeMessages(), currentRun()?.id));
+  const originRoom = computed(() => {
+    const pid = turn().source || activeRoom()?.parent_id;
     return pid ? rooms().find((r) => r.id === pid) : undefined;
   });
-  const activeSubthreads = computed(() => {
+  const relatedRooms = computed(() => {
     const rm = activeRoom();
     if (!rm) return [];
-    return rooms().filter((r) => r.parent_id === rm.id);
+    return rooms().filter((r) => r.parent_id === rm.id || rm.linked_room_ids?.includes(r.id));
   });
-  const activeMessages = computed(() => activeRoomState().messages);
+  const timeline = computed(() => chatTimeline(activeMessages(), sourceMessage() || highlighted(), activeRoom()));
+  const memberLiveMood = (memberId: string): BotMood => {
+    const list = activeMessages();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m.author_kind === "bot" && m.member_id === memberId) {
+        return messageMood(m);
+      }
+    }
+    return "idle";
+  };
   const existingAgentIds = computed(() => {
     const rm = activeRoom();
     return rm ? rm.members.map((m) => m.agent_id || m.id) : [];
   });
-  const filteredRoster = computed(() => {
-    const q = agentSearch().trim().toLowerCase();
-    return agents().filter((a) => {
-      if (!q) return true;
-      return `${a.name} ${a.engine} ${a.model} ${a.soul ?? ""}`.toLowerCase().includes(q);
-    });
-  });
-
-  const refreshActiveMessages = async (roomId: string) => {
-    if (!connected() || !roomId) return;
-    try {
-      const list = await fetchMessages(roomId);
-      dispatchRoom(roomId, { type: "SERVER_SYNC", messages: list });
-    } catch {
-      // Keep local view intact if daemon restarts
-    }
-  };
-
-  const refreshRoomsAndActive = async () => {
-    if (!connected()) return;
-    try {
-      const rm = activeRoom();
-      const [rms, msgs] = await Promise.all([
-        fetchRooms(),
-        rm ? fetchMessages(rm.id) : Promise.resolve(null),
-      ]);
-      const nextFp = roomsFingerprint(rms);
-      if (nextFp !== lastRoomsFp) {
-        lastRoomsFp = nextFp;
-        rooms.set(rms);
-      }
-      if (msgs && rm) {
-        // FSM rejects SERVER_SYNC while submitting & skips no-op polls (zero scroll bounce!)
-        dispatchRoom(rm.id, { type: "SERVER_SYNC", messages: msgs });
-      }
-    } catch {
-      // Ignore transient poll error
-    }
-  };
-
   // Initial sync with tomod (never injects ghost rooms!)
   effect(() => {
     let alive = true;
-    (async () => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const initialize = async () => {
       const ok = await fetchHealth();
-      if (!alive || !ok) return;
+      if (!alive) return;
+      if (!ok) {
+        retry = setTimeout(() => void initialize(), 5000);
+        return;
+      }
       connected.set(true);
       try {
-        const [cat, ags, rms, cfgRes] = await Promise.all([
+        const [cat, ags, cfgRes] = await Promise.all([
           fetchCatalog(),
           fetchAgents(),
-          fetchRooms(),
           fetchConfig(),
         ]);
         if (!alive) return;
         catalog.set(cat);
         agents.set(ags);
-        rooms.set(rms);
         if (cfgRes.clis) clis.set(cfgRes.clis);
         if (cfgRes.config) {
           localConfig.set(cfgRes.config);
+          loadedConfig = true;
           if (cfgRes.config.locale === "en" || cfgRes.config.locale === "zh") {
             locale.set(cfgRes.config.locale);
           }
         }
-        if (rms.length > 0) {
-          const firstTop = rms.find((r) => !r.parent_id) ?? rms[0];
-          lastRoomsFp = roomsFingerprint(rms);
-          activeRoomId.set(firstTop.id);
-          const msgs = await fetchMessages(firstTop.id);
-          if (alive) {
-            dispatchRoom(firstTop.id, { type: "SERVER_SYNC", messages: msgs });
-            scrollToBottom(false);
-          }
-        }
       } catch {
-        // Ignore transient startup failure
+        if (alive) retry = setTimeout(() => void initialize(), 5000);
       }
-    })();
+    };
+    void initialize();
     return () => {
+      clearTimeout(retry);
       alive = false;
     };
   });
 
-  // Live poll driven directly by FSM state (110ms when busy, 2400ms when idle)
+  // A single subscription owns the sidebar and the selected room's history.
   effect(() => {
     if (!connected()) return;
-    const anyWorking =
-      roomBusy() ||
-      rooms().some((r) => r.status === "working") ||
-      activeMessages().some((m) => m.subthread_status === "working");
-    const interval = anyWorking ? 110 : 2400;
-    const timer = setInterval(() => {
-      void refreshRoomsAndActive();
-    }, interval);
-    return () => clearInterval(timer);
+    const id = subscribedRoom();
+    const extras = auxRooms().split(",").filter(Boolean);
+    const frames = transcriptFrames((event) => {
+      if (subscribedRoom() !== id) return;
+      if (event.type === "observer_changed") {
+        void notes.refresh(event.room_id);
+      } else if (event.type === "storage_changed") {
+        storage.set(event.storage ?? "");
+        retryFailed.set(false);
+      } else if (event.type === "snapshot") {
+        roomStates.update(prev => retainHistories(prev, [id, ...extras]));
+        notes.snapshot([id,...extras],event.observer_rooms);
+        if ("storage" in event) storage.set(event.storage ?? "");
+        terminals.refresh();
+        const list = event.rooms ?? [];
+        batch(() => {
+          rooms.set(list);
+          for (const other of extras) {
+            if (event.histories && other in event.histories) {
+              dispatchRoom(other, { type: "SNAPSHOT", messages: event.histories[other] ?? [] });
+            }
+          }
+          if (id && list.some((r) => r.id === id)) {
+            dispatchRoom(id, { type: "SNAPSHOT", messages: event.messages ?? [] });
+            if (pendingRoom() === id) selectRoom(id);
+          } else {
+            pendingRoom.set("");
+            activeRoomId.set(initialConversation(list));
+          }
+        });
+      } else if (event.type === "room_updated") {
+        upsertRoom(event.room);
+        if (!id) activeRoomId.set(event.room.id);
+      } else if (event.type === "message_upsert" && (event.room_id === id || extras.includes(event.room_id))) {
+        dispatchRoom(event.room_id, { type: "MESSAGE_UPSERT", message: event.message });
+      } else if (event.type === "terminal_changed") {
+        void terminals.changed(event.room_id, event.terminal_id, event.view);
+      } else if (event.type === "open_rooms") {
+        if (event.view === "tiles") openTiles(event.room_id, event.room_ids);
+        else {
+          const first = event.view === "side" ? 1 : 0;
+          if (first && event.room_ids[0]) openPeek(event.room_ids[0]);
+          const ids = event.room_ids.slice(first);
+          const area = desktopAvailable ? Window.get("main")?.state()?.display?.visibleBounds : undefined;
+          const frames = conversationFrames(area, ids.length);
+          ids.forEach((id, index) => detachRoom(id, frames[index]));
+        }
+      } else if (event.type === "open_room") {
+        visitRoom(event.room_id, event.view, event.message_id);
+      }
+    });
+    const stop = subscribeRoom(id, frames.receive, extras, (online) => {
+      if (!online) frames.flush();
+      reconnecting.set(!online);
+      // A healthy SSE snapshot includes the latest storage state.
+      if (online) {
+        storage.set("");
+        retryFailed.set(false);
+      }
+    });
+    return () => {
+      frames.discard();
+      stop();
+    };
   });
 
-  // Animated 3-dot pulse + live elapsed timer ONLY while FSM is busy
   effect(() => {
-    if (!roomBusy()) return;
-    nowTick.set(Date.now());
-    const timer = setInterval(() => {
-      pulseTick.update((n) => (n + 1) % 3);
-      nowTick.set(Date.now());
-    }, 320);
-    return () => clearInterval(timer);
+    const msg = sourceMessage() || (sourceRun() && runHistory(activeMessages(), sourceRun())[0]?.id);
+    if (!msg) return;
+    const index = timeline().findIndex((m) => m.id === msg || m.assignments?.some(a => a.id === msg));
+    if (index === -1) return;
+    const timer = setTimeout(() => {
+      chatListRef?.scrollToIndex({ index, viewPosition: 0.35, animated: false });
+      highlighted.set(msg);
+      sourceMessage.set("");
+      sourceRun.set("");
+    }, 60);
+    return () => clearTimeout(timer);
   });
 
-  // Auto-follow bottom ONLY when message fingerprint actually changes and user is pinned to bottom
   effect(() => {
-    const rmId = activeRoomId();
-    const fp = activeRoomState().fingerprint;
-    if (activeView() !== "chat" || !rmId || fp === "0") return;
-    if (!pinnedToBottom()) return;
-    scrollToBottom(false);
+    if (!highlighted()) return;
+    const timer = setTimeout(() => highlighted.set(""), 3000);
+    return () => clearTimeout(timer);
   });
 
-  const selectRoom = (roomId: string) => {
+  // Initial list measurement and animated jumps can briefly report an
+  // offset away from the end. Keep reading anchors live, delay only the UI.
+  const backToBottomRoom = signal("");
+  effect(() => {
+    const room = activeRoomId();
+    backToBottomRoom.set("");
+    if (!room || pinnedToBottom() || loadingMessages()) return;
+    const timer = setTimeout(() => backToBottomRoom.set(room), 180);
+    return () => clearTimeout(timer);
+  });
+
+  const selectRoom = (roomId: string, messageId = "", runId = "") => batch(() => {
+    if (!roomId) return;
+    terminalOpen.set(false);
+    board.close();
+    choosePane.set(false);
+    peekId.set("");
+    tasksOpen.set(false);
+    warning.set("");
+    drawerOpen.set(false);
     activeView.set("chat");
+    if (roomId !== activeRoomId()) chatListRef = null;
+    if (messageId || runId) readingAt.delete(roomId);
     activeRoomId.set(roomId);
-    target.set("");
-    pinnedToBottom.set(true);
-    void refreshActiveMessages(roomId).then(() => scrollToBottom(false));
+    pendingRoom.set("");
+    pinnedToBottom.set(!messageId && !runId && !readingAt.has(roomId));
+    highlighted.set("");
+    focusTarget.set(null);
+    sourceRun.set(runId);
+    sourceMessage.set(messageId);
+  });
+
+  const switchChat = (id: string) => {
+    if (!connected() || roomStates()[id] || id === activeRoomId() || activeView() !== "chat" ||
+        tiles().length || panelShown()) {
+      selectRoom(id);
+    } else {
+      pendingRoom.set(id);
+    }
+  };
+  effect(() => {
+    const id = pendingRoom();
+    if (!id) return;
+    // Don't hold the previous chat on a slow or disconnected service.
+    const timeout = setTimeout(() => {
+      if (pendingRoom() === id) selectRoom(id);
+    }, 200);
+    return () => clearTimeout(timeout);
+  });
+
+  // An active card points to one run, even if the same room has other
+  // people working. Never repoint a draft someone is already composing.
+  const followTask = (id: string, runId = "") => {
+    const room = rooms().find((r) => r.id === id);
+    const run = room?.active_runs?.find((r) => r.id === runId);
+    if (room && run && room.members.length > 1 && !hasDraft(id)) {
+      routing.choose(id, run.member_id);
+    }
+    return taskHistoryId(room, runId);
+  };
+  const openPeek = (id: string, runId = "") => {
+    terminalOpen.set(false);
+    board.close();
+    activeView.set("chat");
+    const historical = followTask(id, runId);
+    if (id === activeRoomId() || !connected() || windowSize().width < 790) {
+      selectRoom(id, "", historical);
+      return;
+    }
+    peekRun.set(historical);
+    tasksOpen.set(false);
+    drawerOpen.set(false);
+    peekId.set(id);
   };
 
-  const toggleLocale = async () => {
-    const nextLocale = locale() === "zh" ? "en" : "zh";
-    locale.set(nextLocale);
-    const nextCfg: LocalConfig = { ...localConfig(), locale: nextLocale };
-    localConfig.set(nextCfg);
-    if (connected()) {
-      try {
-        await saveConfig(nextCfg);
-      } catch {
-        // ignore
-      }
+  const openAssignment = (m: Message) => {
+    if (!m.subthread_id) return;
+    const here = activeRoomId();
+    const readingHistory = !pinnedToBottom();
+    openPeek(m.subthread_id, m.run_id);
+    // A narrower main column reflows long reports. Keep the tapped card in
+    // sight in history, without breaking bottom-follow on an active chat.
+    if (readingHistory && here === activeRoomId() && peekId() === m.subthread_id) {
+      sourceMessage.set(m.id);
     }
   };
 
+  const closePreview = async () => {
+    const roomId = activeRoomId();
+    const preview = peekId();
+    const list = chatListRef;
+    if (!list || pinnedToBottom()) {
+      peekId.set("");
+      return;
+    }
+    // Remember what the reader actually scrolled to in the meantime, even
+    // if they moved past the assignment that opened the preview.
+    const position = await list.measureScrollPosition().catch(() => null);
+    if (activeRoomId() !== roomId || peekId() !== preview) return;
+    const anchor = position && timeline()[position.index]?.id;
+    peekId.set("");
+    if (!position || !anchor) return;
+    setTimeout(() => {
+      if (activeRoomId() !== roomId || panelShown() || tiles().length || activeView() !== "chat") return;
+      const index = timeline().findIndex((row) => row.id === anchor);
+      if (index >= 0) chatListRef?.scrollToIndex({index, viewOffset: -position.offset, animated: false});
+    }, 60);
+  };
+
+  const visitRun = (run: RunSummary) => {
+    inboxOpen.set(false);
+    selectRoom(run.room_id);
+    followTask(run.room_id, run.id);
+    if (desktopAvailable) Window.get("main")?.focus();
+    setTimeout(() => composerInputRef?.focus(), 60);
+  };
+
+  const showInbox = () => {
+    if (desktopAvailable) Window.get("main")?.focus();
+    switcherOpen.set(false);
+    inboxOpen.update((v) => !v);
+  };
+  const anotherDialog = () => !!fileViewer.current() || !!citation() || settingsOpen() || workspaceOpen() ||
+    pickerOpen() || agentFormOpen() || !!editingMember();
+  const switchView = () => {
+    if (!connected() || anotherDialog()) return;
+    if (desktopAvailable) Window.get("main")?.focus();
+    inboxOpen.set(false);
+    switcherOpen.update(v => !v);
+  };
+  keymap.bind("mod+k", switchView);
+  keymap.bind("mod+shift+i", () => { if (!anotherDialog()) showInbox(); });
+  keymap.bind("mod+shift+u", () => {
+    if (anotherDialog()) return;
+    switcherOpen.set(false);
+    const first = pendingTasks()[0];
+    if (first?.run.approval_count) {
+      if (!inboxOpen()) showInbox();
+      else inbox.attention.update(n=>n+1);
+    } else if (first) visitRun(first.run);
+    else if (!inboxOpen()) showInbox();
+  });
+
+  const openTiles = (id: string, picked?: string[], remember = false) => {
+    const item = rooms().find((r) => r.id === id);
+    if (!item) return;
+    const initial = picked ? [id, ...picked] : initialPanes(item, rooms(), getRoomState(id).messages);
+    const restoreDock = terminalOpen() && terminalTarget() === id;
+    selectRoom(id);
+    board.open(id, initial, remember);
+    if (remember && tiles().length === 1 && rooms().length > 1) choosePane.set(true);
+    if (restoreDock) terminalOpen.set(true);
+  };
+  const openTaskTiles = (runs: RunRecord[]) => {
+    const {ids,history} = taskPanes(runs);
+    if (!ids.length) return;
+    selectRoom(ids[0]);
+    board.open(ids[0],ids,false,history);
+  };
+  const toggleTile = board.toggle;
+
+  const detachRoom = (id: string, frame?: WindowFrame) => {
+    const room = () => rooms().find((r) => r.id === id);
+    if (!room()) return;
+    try {
+      if (!desktopAvailable) throw new Error("desktop unavailable");
+      const key = "conversation-" + id;
+      const previous = Window.get(key);
+      if (previous) { previous.focus(); return; }
+      const view = Window.open(() => (
+        <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="window" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={room} label={() => roomLabel(room(), rooms())}
+          messages={() => getRoomState(id).messages} draft={() => drafts()[id] ?? ""}
+          submitting={() => getRoomState(id).phase === "submitting"}
+          onDraft={(s) => writeDraft(id, s)}
+          routing={routing} onSend={() => sendInRoom(room())}
+          onClose={() => Window.get(key)?.close()}
+          onOpen={(next, msg) => { selectRoom(next, msg); Window.get("main")?.focus(); }}
+          onPeek={(next, runId) => {
+            if (followTask(next, runId)) {
+              openPeek(next, runId);
+              Window.get("main")?.focus();
+            } else detachRoom(next);
+          }} />
+      ), {
+        id: key, kind: "normal", title: `Tomo · ${roomLabel(room(), rooms())}`,
+        defaultSize: frame?.size ?? { width: 510, height: 680 }, defaultPosition: frame?.origin,
+        minSize: { width: 350, height: frame ? 350 : 400 },
+        restoreBounds: true, resizable: true,
+      });
+      detached.update((ids) => [...new Set([...ids, id])]);
+      view.on("close", () => detached.update((ids) => ids.filter((k) => k !== id)));
+      if (peekId() === id) void closePreview();
+    } catch {
+      openPeek(id);
+      warning.set(word("windowFailed"));
+    }
+  };
+
+  const visitRoom = (id: string, mode: "main" | FocusTarget["view"], message = "") => {
+    if (mode === "main") return selectRoom(id, message);
+    if (mode === "window") {
+      detachRoom(id);
+      if (!detached().includes(id)) mode = "side";
+    } else if (mode === "tiles") openTiles(id);
+    else openPeek(id);
+    if (mode === "side" && peekId() !== id && message) return selectRoom(id, message);
+    focusTarget.set(message ? {room:id, view:mode, message} : null);
+  };
+  effect(() => {
+    if (!focusTarget()) return;
+    const timer = setTimeout(() => focusTarget.set(null), 4000);
+    return () => clearTimeout(timer);
+  });
+
+  const terminalRoom = computed(() => rooms().find((r) => r.id === terminalTarget()));
+  const showTerminal = (id: string) => {
+    const onBoard = tileIds().includes(id);
+    if (!onBoard && (activeRoomId() !== id || activeView() !== "chat")) selectRoom(id);
+    tasksOpen.set(false);
+    drawerOpen.set(false);
+    peekId.set("");
+    terminalTarget.set(id);
+    terminalOpen.set(true);
+  };
+  const toggleDock = (id: string) => {
+    if (terminalOpen() && terminalTarget() === id) terminalOpen.set(false);
+    else showTerminal(id);
+  };
+  effect(() => {
+    if (terminalOpen() && !tiles().length && activeRoomId() !== terminalTarget()) {
+      terminalOpen.set(false);
+    }
+  });
+  const quoteDraft=(id:string,text:string)=>{
+    if(!rooms().some(r=>r.id===id))throw new Error(word("unavailable"));
+    const prior = drafts()[id] ?? "";
+    const next = prior ? prior.trimEnd() + "\n\n" + text : text;
+    if (Array.from(next).length > 24000) throw new Error(word("excerptLong"));
+    writeDraft(id,next);
+  };
+  // Keep a comparison open when the referenced message or draft is
+  // already visible. Never replace a different team's panel implicitly.
+  const quotedDraft = signal("");
+  const chatActions: ChatActions = {
+    focusDraft: quotedDraft,
+    sourceName: (id) => roomLabel(rooms().find((rm) => rm.id === id), rooms()),
+    cite: (message) => {
+      citation.set(message);
+      if (desktopAvailable) Window.get("main")?.focus();
+    },
+    source: (message) => {
+      const dest = referenceTarget(message);
+      if (!dest.room || !rooms().some((r) => r.id === dest.room)) return;
+      if (desktopAvailable) Window.get("main")?.focus();
+      if (tileIds().includes(dest.room) && dest.message) {
+        const history = board.history()[dest.room];
+        if (history && !runHistory(getRoomState(dest.room).messages, history).some((m) => m.id === dest.message)) {
+          board.latest(dest.room);
+        }
+        focusTarget.set({ room: dest.room, view: "tiles", message: dest.message });
+      } else if (peekId() === dest.room && dest.message) {
+        peekRun.set("");
+        focusTarget.set({ room: dest.room, view: "side", message: dest.message });
+      } else {
+        selectRoom(dest.room, dest.message, dest.message ? "" : message.source_run_id);
+      }
+    },
+  };
+  const citeInChat = (id: string, quote: string) => {
+    quoteDraft(id, quote);
+    if (tileIds().includes(id)) {
+      board.latest(id);
+    } else if (peekId() === id) {
+      peekRun.set("");
+    } else if (tiles().length || activeRoomId() !== id) {
+      selectRoom(id);
+    }
+    if (!tiles().length && activeRoomId() === id) {
+      setTimeout(() => {
+        composerInputRef?.focus();
+        composerInputRef?.setSelection(draft().length);
+      }, 80);
+    } else {
+      quotedDraft.set(id);
+      setTimeout(() => { if (quotedDraft() === id) quotedDraft.set(""); }, 350);
+    }
+  };
+  const addDiff=(id:string,text:string)=>{
+    quoteDraft(id,text);
+    inboxOpen.set(false);
+    switcherOpen.set(false);
+    selectRoom(id);
+    if(desktopAvailable) Window.get("main")?.focus();
+    setTimeout(()=>composerInputRef?.focus(),80);
+  };
+  const terminals = createTerminalDeck(showTerminal, (text) => warning.set(text), (id, text) => {
+    quoteDraft(id,text);
+    showTerminal(id);
+    if (desktopAvailable) Window.get("main")?.focus();
+    if (tiles().length) {
+      board.latest(id);
+      quotedDraft.set(id);
+      setTimeout(() => quotedDraft.set(""), 350);
+    } else setTimeout(() => composerInputRef?.focus(), 80);
+  });
+
+  effect(() => {
+    if (!connected()) {
+      shellRooms.set([]);
+      return;
+    }
+    terminals.revision();
+    let alive = true;
+    void terminalAPI.list("").then(({ terminals }) => {
+      if (alive) shellRooms.set([...new Set((terminals ?? []).filter((t) => !t.ended).map((t) => t.room_id))]);
+    }).catch(() => {});
+    return () => { alive = false; };
+  });
+
+  const visitTerminal = (term: LocalTerminal, separate: boolean) => {
+    if (separate) terminals.detach(term);
+    else {
+      if (desktopAvailable) Window.get("pty-" + term.id)?.close();
+      showTerminal(term.room_id);
+      terminals.choose(term.room_id, term.id);
+    }
+  };
+
+  const visitOutcome = (row:Outcome,details:boolean) => {
+    inboxOpen.set(false);
+    selectRoom(row.room_id,row.message_id??"",row.message_id?"":row.id);
+    if(details){viewedTask.set(row.id); tasksOpen.set(true);}
+  };
+  const openTaskPanel = () => {
+    viewedTask.set("");
+    terminalOpen.set(false);
+    peekId.set("");
+    drawerOpen.set(false);
+    tasksOpen.update((v) => !v);
+  };
+
+  const toggleRoomInfo = () => {
+    terminalOpen.set(false);
+    peekId.set("");
+    tasksOpen.set(false);
+    drawerOpen.update(v => !v);
+  };
+  const toggleTerminal = () => terminalOpen() ? terminalOpen.set(false) : showTerminal(activeRoomId());
+  const newAgent = () => {
+    editingAgent.set(null);
+    agentFormTab.set("basic");
+    agentFormOpen.set(true);
+  };
+  const newChat = () => {
+    pickerMode.set("create");
+    pickerOpen.set(true);
+  };
+  const savingConfig = signal(false);
   const handleSaveConfig = async (next: LocalConfig) => {
-    localConfig.set(next);
-    if (connected()) {
+    if (!connected()) {
+      localConfig.set(next);
+      return;
+    }
+    // Never replace an unseen configuration with the preview defaults.
+    if (!loadedConfig || savingConfig()) throw new Error(tr().configUnavailable);
+    savingConfig.set(true);
+    try {
       const res = await saveConfig(next);
       localConfig.set(res.config);
-      catalog.set(res.items);
+      catalog.set(res.items ?? []);
+    } finally {
+      savingConfig.set(false);
+    }
+  };
+
+  const toggleLocale = async () => {
+    if (savingConfig()) return;
+    const nextLocale = locale() === "zh" ? "en" : "zh";
+    locale.set(nextLocale);
+    try {
+      await handleSaveConfig({ ...localConfig(), locale: nextLocale });
+    } catch {
+      warning.set(tr().localeNotSaved);
     }
   };
 
   const handleRefreshCatalog = async () => {
-    if (!connected()) return;
-    try {
-      const items = await refreshCatalog();
-      catalog.set(items);
-    } catch {
-      // ignore
-    }
+    if (connected()) catalog.set(await refreshCatalog());
   };
 
   const handleSaveAgent = async (
     data: Omit<AgentProfile, "id" | "created_at" | "updated_at">,
     editId?: string,
   ) => {
-    if (editId) {
-      if (connected()) {
-        try {
-          const updated = await updateAgent(editId, data);
-          agents.update((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
-          return;
-        } catch {
-          // fall through
-        }
+    if (connected()) {
+      if (editId) {
+        const updated = await updateAgent(editId, data);
+        agents.update((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      } else {
+        const created = await createAgent(data);
+        agents.update((prev) => [created, ...prev]);
+        pickCreatedAgent?.(created.id);
       }
+      return;
+    }
+    if (editId) {
       agents.update((prev) => prev.map((a) => (a.id === editId ? { ...a, ...data } : a)));
     } else {
-      if (connected()) {
-        try {
-          const created = await createAgent(data);
-          agents.update((prev) => [created, ...prev]);
-          return;
-        } catch {
-          // fall through
-        }
-      }
       const localAg: AgentProfile = { ...data, id: `agt_${Date.now()}_${Math.random()}` };
       agents.update((prev) => [localAg, ...prev]);
+      pickCreatedAgent?.(localAg.id);
     }
   };
 
   const handleDeleteAgent = async (id: string) => {
-    if (connected()) {
-      try {
-        await deleteAgent(id);
-      } catch {
-        // ignore
-      }
-    }
+    if (connected()) await deleteAgent(id);
     agents.update((prev) => prev.filter((a) => a.id !== id));
   };
 
@@ -399,15 +978,11 @@ export function App() {
 
     if (pickerMode() === "create") {
       if (connected()) {
-        try {
-          const rm = await createRoom(title, agentIds);
-          rooms.update((prev) => [rm, ...prev]);
-          dispatchRoom(rm.id, { type: "SERVER_SYNC", messages: [] });
-          selectRoom(rm.id);
-          return;
-        } catch {
-          // fall through to offline test mode
-        }
+        const rm = await createRoom(title, agentIds);
+        upsertRoom(rm);
+        dispatchRoom(rm.id, { type: "SERVER_SYNC", messages: [] });
+        selectRoom(rm.id);
+        return;
       }
       const localId = `room_${Date.now()}`;
       const localMembers = membersPayload.map((m, i) => ({ ...m, id: `mem_${Date.now()}_${i}` }));
@@ -428,13 +1003,8 @@ export function App() {
       const rm = activeRoom();
       if (!rm) return;
       if (connected()) {
-        try {
-          const updated = await inviteMembers(rm.id, agentIds);
-          rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-          return;
-        } catch {
-          // fall through
-        }
+        upsertRoom(await inviteMembers(rm.id, agentIds));
+        return;
       }
       const added = membersPayload.map((m, i) => ({
         ...m,
@@ -451,18 +1021,13 @@ export function App() {
     const rm = activeRoom();
     if (!rm) return;
     if (connected()) {
-      try {
-        const updated = await updateMember(rm.id, memberId, patch);
-        rooms.update((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        return;
-      } catch {
-        // fall through
-      }
+      upsertRoom(await updateMember(rm.id, memberId, patch));
+      return;
     }
     rooms.update((prev) =>
       prev.map((r) => {
         if (r.id !== rm.id) return r;
-        const nextSteward = patch.is_steward ? memberId : r.steward_id;
+        const nextSteward = patch.is_steward ? memberId : patch.is_steward === false && r.steward_id === memberId ? "" : r.steward_id;
         return {
           ...r,
           steward_id: nextSteward,
@@ -487,104 +1052,63 @@ export function App() {
     );
   };
 
-  const handleSpawnSubthread = async (member?: Member) => {
+  // A message fork is a snapshot only. It never consumes a draft, starts a
+  // model, or creates a callback to someone the user did not choose.
+  const branching = signal(false);
+  const forkConversation = async (checkpoint: Message) => {
     const rm = activeRoom();
-    if (!rm) return;
-    const chosen =
-      member ??
-      rm.members.find((m) => m.id === target()) ??
-      rm.members.find((m) => !m.is_steward) ??
-      rm.members[0];
-    if (!chosen) return;
-
-    const initialPrompt = draft().trim();
-    if (initialPrompt) draft.set("");
-
-    if (connected()) {
-      try {
-        const res = await spawnSubthread(rm.id, {
-          member_id: chosen.id,
-          alias: chosen.alias,
-          prompt: initialPrompt,
-        });
-        rooms.update((prev) => [res.subthread, ...prev]);
-        dispatchRoom(rm.id, {
-          type: "SERVER_SYNC",
-          messages: [...getRoomState(rm.id).messages, res.card],
-        });
-        if (!initialPrompt) {
-          selectRoom(res.subthread.id);
-        }
-        return;
-      } catch {
-        // fall through
+    const author = rm?.members.find((m) => m.id === checkpoint.member_id);
+    if (!rm || !author || branching()) return;
+    branching.set(true);
+    warning.set("");
+    try {
+      const res = await spawnSubthread(rm.id, {
+        member_id: author.id,
+        context: "snapshot",
+        cutoff: checkpoint.id,
+        title: word("branch") + " · " + shortTitle(checkpoint.content),
+      });
+      if (!rooms().some((r) => r.id === res.subthread.id)) upsertRoom(res.subthread);
+      if (!getRoomState(rm.id).messages.some((m) => m.id === res.card.id)) {
+        dispatchRoom(rm.id, { type: "MESSAGE_UPSERT", message: res.card });
       }
+      if (activeRoomId() === rm.id) openPeek(res.subthread.id);
+    } catch (err) {
+      warning.set(String(err));
+    } finally {
+      branching.set(false);
     }
-
-    const now = new Date().toISOString();
-    const subId = `sub_${Date.now()}`;
-    const childMember: Member = { ...chosen, id: `mem_sub_${Date.now()}`, is_steward: true };
-    const subRoom: Room = {
-      id: subId,
-      kind: "subthread",
-      parent_id: rm.id,
-      owner_member_id: childMember.id,
-      title: `${chosen.alias} ${tr().subthreadBadge}`,
-      members: [childMember],
-      steward_id: childMember.id,
-      handoff_budget: 0,
-      status: "idle",
-      last_preview: initialPrompt || tr().openSubthread,
-      updated_at: now,
-    };
-    const card: Message = {
-      id: `msg_sub_${Date.now()}`,
-      room_id: rm.id,
-      author_kind: "subthread",
-      member_id: childMember.id,
-      author_name: chosen.alias,
-      avatar_color: chosen.avatar_color,
-      avatar_glyph: chosen.avatar_glyph,
-      engine: chosen.engine,
-      model: chosen.model,
-      content: initialPrompt || `${chosen.alias} ${tr().subthreadBadge}`,
-      status: "done",
-      subthread_id: subId,
-      subthread_title: subRoom.title,
-      subthread_status: "idle",
-      created_at: now,
-    };
-    rooms.update((prev) => [subRoom, ...prev]);
-    dispatchRoom(rm.id, {
-      type: "SERVER_SYNC",
-      messages: [...getRoomState(rm.id).messages, card],
-    });
-    dispatchRoom(subId, {
-      type: "SERVER_SYNC",
-      messages: [
-        {
-          id: `msg_sys_${Date.now()}`,
-          room_id: subId,
-          author_kind: "system",
-          author_name: "Tomo",
-          content: `${rm.title} · ${chosen.alias}`,
-          status: "done",
-          created_at: now,
-        },
-      ],
-    });
   };
 
-  const handleSend = async () => {
-    const rm = activeRoom();
-    composerInputRef?.commitComposition();
-    const content = draft().trim();
-    if (!rm) return;
-
-    // Strict FSM guard: blocks duplicate sends while submitting / waiting / streaming!
-    if (!canSendInState(getRoomState(rm.id), content)) return;
-
-    const chosenTarget = target();
+  const sendInRoom = async (rm: Room | undefined): Promise<boolean> => {
+    if (!rm) return false;
+    const selection = routing.read(rm.id);
+    const chosenTarget = selection.target;
+    const content = (drafts()[rm.id] ?? "").trim();
+    const note = noteCommand(content);
+    if (note) {
+      if (notes.read(rm.id).pending) return false;
+      writeDraft(rm.id,"");
+      await notes.act(rm.id,note.action,note.every);
+      return true;
+    }
+    const files = attachments.read(rm.id).files;
+    if (!attachments.ready(rm.id) || (files.length && !connected())) return false;
+    const state = getRoomState(rm.id);
+    const active = addressedRun(rm, chosenTarget, content);
+    const busy = isBusy(rm) || isPhaseBusy(state.phase);
+    if ((!content && !files.length) || state.phase === "submitting" || active?.status === "stopping") return false;
+    const resolved = addressedMembers(rm, chosenTarget, content);
+    if (!resolved.length) {
+      warning.set(word("needRecipient"));
+      return false;
+    }
+    notes.closeHint(rm.id);
+    // Freeze the visible idle recipient for this send. A concurrent completion
+    // or an update from another window must not silently change the address.
+    const route = mentionedMembers(rm.members, content).length ? ""
+      : chosenTarget || (!active && resolved.length === 1 ? resolved[0].id : "");
+    warning.set("");
     const now = new Date().toISOString();
     const optUserMsg: Message = {
       id: `opt_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -592,22 +1116,24 @@ export function App() {
       author_kind: "user",
       author_name: "You",
       content,
+      attachments: files.length ? files : undefined,
       status: "done",
       created_at: now,
     };
 
     if (!connected()) {
-      draft.set("");
+      writeDraft(rm.id, "");
       pinnedToBottom.set(true);
       dispatchRoom(rm.id, {
         type: "SERVER_SYNC",
         messages: [...getRoomState(rm.id).messages, optUserMsg],
       });
+      routing.sent(rm.id, selection);
       scrollToBottom(true);
-      return;
+      return true;
     }
 
-    const recipients = resolveTurnRecipients(rm.members, chosenTarget);
+    const recipients = busy ? [] : resolved;
     const botPlaceholders: Message[] = recipients.map((m, idx) => ({
       id: `opt_b_${Date.now()}_${idx}`,
       room_id: rm.id,
@@ -625,29 +1151,39 @@ export function App() {
       created_at: now,
     }));
 
-    // FSM transition: idle | error -> submitting (0ms optimistic user + loading bubble)
+    // Serialize HTTP acknowledgments, while allowing a new note on a live turn.
     const reqRes = dispatchRoom(rm.id, {
       type: "SEND_REQUEST",
+      interjection: busy,
       userMsg: optUserMsg,
       botPlaceholders,
     });
-    if (reqRes.rejected) return;
+    if (reqRes.rejected) return false;
 
-    draft.set("");
-    pinnedToBottom.set(true);
-    scrollToBottom(true);
+    attachments.take(rm.id);
+    writeDraft(rm.id, "");
+    if (rm.id === activeRoomId()) {
+      pinnedToBottom.set(true);
+      scrollToBottom(true);
+    }
 
     try {
-      const res = await sendMessage(rm.id, content, chosenTarget);
+      const uploads = files.map(f => f.file);
+      const res = active?.status === "waiting_input"
+        ? await replyQuestion(active.id, active.step, content, uploads)
+        : await sendMessage(rm.id, content, route, "steer", active?.id, uploads);
       // FSM transition: submitting -> waiting | streaming | idle
       dispatchRoom(rm.id, {
         type: "SEND_ACCEPTED",
         userMsg: res.user_message,
         botMsgs: res.bot_messages,
       });
-      setTimeout(() => void refreshRoomsAndActive(), 90);
+      routing.sent(rm.id, selection);
+      return true;
     } catch (err) {
-      // FSM transition: submitting -> error
+      const next = drafts()[rm.id] ?? "";
+      attachments.restore(rm.id, files);
+      if (content && next !== content) writeDraft(rm.id, next ? content + "\n" + next : content);
       dispatchRoom(rm.id, {
         type: "SEND_FAILED",
         error: String(err),
@@ -656,577 +1192,749 @@ export function App() {
           room_id: rm.id,
           author_kind: "system",
           author_name: "Tomo",
-          content: `发送失败：${String(err)}`,
+          content: `${word("failedDelivery")} · ${String(err)}`,
           status: "error",
           created_at: new Date().toISOString(),
         },
       });
-      scrollToBottom(true);
+      if (rm.id === activeRoomId()) scrollToBottom(true);
+      return false;
     }
   };
 
+  const handleSend = async () => {
+    composerInputRef?.commitComposition();
+    if (canSendNow()) await sendInRoom(activeRoom());
+  };
+
+  const terminalView = (overlay: boolean) => (
+      <Each of={activeView() === "chat" && terminalOpen() && terminalRoom() && terminalOverlay() === overlay ? [terminalTarget()] : []} key={(id) => id}>
+        {(id) => {
+          const room = () => rooms().find((r) => r.id === id());
+          return <TerminalPanel deck={terminals} room={room}
+            title={() => tiles().length ? roomLabel(room(), rooms()) : word("terminals")}
+            narrow={() => overlay}
+            onClose={() => terminalOpen.set(false)} />;
+        }}
+      </Each>
+
+  );
+
   return (
-    <View class="flex-1 flex-row bg-background">
-      {/* Left Sidebar: Agents + Providers + Unified Room/Sub-thread Tree */}
-      <View class="w-[264px] h-full border-r border-border/80 bg-muted/35 flex-col pt-11">
-        <View class="shrink-0 px-4 pb-3 flex-row items-center justify-between">
-          <View class="flex-row items-center gap-2">
-            <Image src={tomoIcon} class="w-7 h-7 rounded-lg" />
-            <Text class="text-base font-bold text-foreground">Tomo</Text>
+    <View class="flex-1 bg-sidebar">
+    <View class="flex-1 flex-row bg-sidebar">
+      <ResizablePanelGroup handleAccessibilityLabel={word("resizeSidebar")} handleClass={handleClass} handleThumbClass={thumbClass}>
+      <ResizablePanel fixed visible={!hideSidebar()} size={panels.size("sidebar")} minSize={218}
+        maxSize={Math.max(218, Math.min(450, windowWidth() - (panelShown() ? 740 : 460)))}
+        onResize={({size}) => panels.resize("sidebar",size)}>
+      <View class="flex-1 w-full bg-sidebar flex-col pt-11">
+        <View class="shrink-0 px-3.5 pb-3 flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2.5">
             <View
-              class={`w-2 h-2 rounded-full ${connected() ? "bg-emerald-500" : "bg-amber-400"}`}
-            />
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 9,
+                borderCurve: "continuous",
+                overflow: "hidden",
+                boxShadow: "0 0 0 0.5px rgba(0,0,0,0.16), 0 1px 3px rgba(0,0,0,0.14)",
+              }}
+            >
+              <Image src={tomoIcon} style={{ width: 30, height: 30 }} class="object-cover" />
+            </View>
+            <Text class="text-base font-semibold text-foreground">Tomo</Text>
           </View>
+          {reconnecting() || !connected() || roomBusy() ? (
+            <View class="shrink min-w-0 flex-row items-center gap-1.5 px-1">
+              <View class={`w-1.5 h-1.5 rounded-full ${reconnecting() || !connected() ? "bg-amber-500" : "bg-sky-500"}`} />
+              <Text class="shrink text-xs text-muted-foreground line-clamp-1">
+                {reconnecting() ? word("reconnect") : !connected() ? word("offline") : tr().statusWorking}
+              </Text>
+            </View>
+          ) : null}
         </View>
 
-        {/* Primary Nav: Agents & Providers */}
-        <View class="shrink-0 px-2.5 pb-3 gap-1">
+        <View class="shrink-0 px-2.5 pb-2 gap-0.5">
+          {connected() ? (
+            <View
+              role="button"
+              accessibilityLabel={word("quick")}
+              onPress={switchView}
+              style={continuousSurface(10)}
+              class="flex-row h-[34px] px-2.5 mb-1.5 items-center gap-2 border border-sidebar-border bg-background/80 hover:bg-background active:bg-sidebar-accent"
+            >
+              <Icon name="search" size={15} tone="muted" />
+              <Text class="flex-1 text-[13px] text-muted-foreground">{word("quick")}</Text>
+              <Text class="text-[11px] font-mono text-muted-foreground">{keymap.label("mod+k")}</Text>
+            </View>
+          ) : null}
+          {connected() ? (
+            <View
+              role="button"
+              accessibilityLabel={word("inbox")}
+              onPress={showInbox}
+              style={continuousSurface(10)}
+              class={`flex-row items-center justify-between h-[34px] px-2.5 ${
+                pendingCount() ? "bg-amber-500/12" : "hover:bg-sidebar-accent/70 active:bg-sidebar-accent"
+              }`}
+            >
+              <View class="flex-row items-center gap-2">
+                <Icon name="inbox" size={16} tone={pendingCount() ? "amber" : "muted"} />
+                <Text class="text-[13px] font-medium text-foreground">{word("inbox")}</Text>
+              </View>
+              {unreadResults() && !pendingCount() ? (
+                <View class="px-1.5 py-0.5 rounded-md bg-emerald-500/12">
+                  <Text class="text-[11px] font-medium text-emerald-600">{word("resultNew")} {unreadResults()}</Text>
+                </View>
+              ) : activeTasks().length ? (
+                <View class={`px-1.5 py-0.5 rounded-md ${pendingCount() ? "bg-amber-500/15" : "bg-sidebar-accent"}`}>
+                  <Text class="text-[11px] font-medium text-foreground">
+                    {pendingCount() ? word("attention") + " " + pendingCount() : word("active") + " " + activeTasks().length}
+                  </Text>
+                </View>
+              ) : <Text class="text-[11px] font-mono text-muted-foreground">{keymap.label("mod+shift+i")}</Text>}
+            </View>
+          ) : null}
           <View
             role="button"
             accessibilityLabel={tr().agentsNav}
-            onPress={() => activeView.set("agents")}
-            class={`flex-row items-center justify-between px-3 h-9 rounded-xl border ${
+            onPress={() => { pendingRoom.set(""); activeView.set("agents"); }}
+            style={continuousSurface(10)}
+            class={`flex-row items-center justify-between px-2.5 h-[34px] ${
               activeView() === "agents"
-                ? "bg-[#E9EEF6] border-border/80"
-                : "border-transparent active:bg-muted/80"
+                ? "bg-sidebar-accent"
+                : "hover:bg-sidebar-accent/70 active:bg-sidebar-accent"
             }`}
           >
             <View class="flex-row items-center gap-2">
-              <Text class="text-sm text-primary">◈</Text>
-              <Text class="text-sm font-medium text-foreground">{tr().agentsNav}</Text>
+              <Icon name="agents" size={16} tone={activeView() === "agents" ? "foreground" : "muted"} />
+              <Text class="text-[13px] font-medium text-foreground">{tr().agentsNav}</Text>
             </View>
-            <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
-              <Text class="text-xs text-muted-foreground">{agents().length}</Text>
+            <View class="flex-row items-center gap-0.5">
+              <Each of={agents().slice(0, 3)} key={(a) => a.id}>
+                {(agent) => <AgentFace agent={agent} size={20} />}
+              </Each>
+              {agents().length > 3 ? <Text class="ml-0.5 text-[11px] text-muted-foreground">+{agents().length - 3}</Text> : null}
             </View>
           </View>
+        </View>
 
+        <View class="shrink-0 mx-3 pt-3 pb-2 mt-1 border-t border-sidebar-border/80 flex-row items-center justify-between gap-1">
+          <Text class="flex-1 pl-1 text-xs font-medium text-muted-foreground line-clamp-1">{tr().roomsSection}</Text>
+          <View role="button" accessibilityLabel={word(focusedRooms() ? "focusOff" : "focusOn")}
+            accessibilityState={{ selected: focusedRooms() }} tooltip={hint(word(focusedRooms() ? "focusOff" : "focusOn"))}
+            onPress={() => focusedRooms.update((on) => !on)} style={continuousSurface(8)}
+            class={`h-7 flex-row items-center gap-1 px-2 ${
+              focusedRooms() ? "bg-sidebar-accent active:bg-foreground/10" : "hover:bg-sidebar-accent active:bg-foreground/10"
+            }`}>
+            {focusedRooms() ? <Icon name="check" size={12} tone="foreground" /> : null}
+            <Text class={`text-xs font-medium ${focusedRooms() ? "text-foreground" : "text-muted-foreground"}`}>
+              {word("focusChats")}
+            </Text>
+          </View>
+          <View role="button" accessibilityLabel={tr().newGroupTitle}
+            onPress={newChat} style={continuousSurface(9)}
+            class="h-7 px-2 flex-row gap-1 bg-primary items-center justify-center hover:bg-primary/90 active:bg-primary/80">
+            <Icon name="plus" size={13} tone="primary-foreground" strokeWidth={2.1} />
+            <Text class="text-xs font-medium text-primary-foreground">{tr().newGroup}</Text>
+          </View>
+        </View>
+
+        <Scroll class="flex-1 overflow-hidden px-2" contentClass="gap-0.5 pb-4">
+          <Each of={sidebarGroups()} key={(g) => g.root.id}>
+            {(group) => {
+              const rm = () => group().root;
+              const selected = () => activeView() === "chat" && rm().id === activeRoom()?.id;
+              const needsReply = () => rm().active_runs?.some(needsAttention);
+              const isWorking = () => isBusy(rm()) || (selected() && roomBusy());
+              const hasKids = () => group().children.length > 0;
+              return (
+                <View class="gap-0.5">
+                  <View
+                    role="button"
+                    accessibilityLabel={roomLabel(rm(), rooms())}
+                    onPress={() => switchChat(rm().id)}
+                    style={continuousSurface(10)}
+                    class={`flex-row items-center gap-2.5 px-2 py-2 ${
+                      selected()
+                        ? "bg-sidebar-accent"
+                        : "hover:bg-sidebar-accent/55 active:bg-sidebar-accent"
+                    }`}
+                  >
+                    <ConversationAvatar room={rm} busy={isWorking} />
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <View class="flex-row items-center justify-between gap-1.5">
+                        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">
+                          {roomLabel(rm(), rooms())}
+                        </Text>
+                        {hasKids() ? (
+                          <View
+                            role="button"
+                            accessibilityLabel={`${roomLabel(rm(), rooms())} ${group().expanded ? word("minimize") : word("expand")}`}
+                            onPress={() => toggleGroup(rm().id, group().expanded)}
+                            style={continuousSurface(7)}
+                            class={`shrink-0 h-5 px-1.5 flex-row items-center gap-1 ${
+                              !group().expanded && group().attentionCount > 0
+                                ? "bg-amber-500/15"
+                                : "hover:bg-foreground/5 active:bg-foreground/10"
+                            }`}
+                          >
+                            {!group().expanded && group().attentionCount > 0 ? (
+                              <View class="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                            ) : !group().expanded && group().activeCount > 0 ? (
+                              <View class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            ) : null}
+                            <Text class="text-[11px] font-medium text-muted-foreground">
+                              {group().children.length}
+                            </Text>
+                            <Icon name={group().expanded ? "chevron-down" : "chevron-right"} size={10} tone="muted" />
+                          </View>
+                        ) : needsReply() || hasDraft(rm().id) || isWorking() || rm().members.length > 1 ? (
+                          <Text class={`shrink-0 text-[11px] font-medium ${needsReply() ? "text-amber-600" : isWorking() ? "text-emerald-600" : "text-muted-foreground"}`}>
+                            {needsReply() ? word("attention") : hasDraft(rm().id) ? word("draftBadge") : isWorking() ? statusLabel(rm().status) : tr().membersCount(rm().members.length)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text class="text-xs text-muted-foreground line-clamp-1">
+                        {group().parentTitle && focusedRooms()
+                          ? `${group().parentTitle} · `
+                          : ""}
+                        {rm().resolution ? eventLabel(rm().resolution!) :
+                          plainPreview((rm().status === "error" ? failureText(rm().last_preview) : rm().last_preview ?? "").replace(/^\[子区\] /, "")) || rm().members.map((m) => m.alias).join("、")}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {/* Nested compact subchat rows under this root */}
+                  {group().visibleChildren.length > 0 || group().hiddenCount > 0 ? (
+                    <View class="ml-[19px] pl-2.5 border-l border-sidebar-border/90 gap-0.5 mb-1">
+                      <Each of={group().visibleChildren} key={(c) => c.id}>
+                        {(child) => {
+                          const cSelected = () => activeView() === "chat" && child().id === activeRoom()?.id;
+                          const cNeedsReply = () => child().active_runs?.some(needsAttention);
+                          const cWorking = () => isBusy(child()) || (cSelected() && roomBusy());
+                          const cDraft = () => hasDraft(child().id);
+                          const lead = () => child().members[0];
+                          return (
+                            <View
+                              role="button"
+                              accessibilityLabel={roomLabel(child(), rooms())}
+                              onPress={() => switchChat(child().id)}
+                              style={continuousSurface(8)}
+                              class={`h-8 px-2 flex-row items-center gap-2 ${
+                                cSelected()
+                                  ? "bg-sidebar-accent"
+                                  : "hover:bg-sidebar-accent/55 active:bg-sidebar-accent"
+                              }`}
+                            >
+                              <Avatar
+                                color={() => lead()?.avatar_color}
+                                glyph={() => lead()?.avatar_glyph}
+                                seedHint={() => lead()?.alias || child().title}
+                                mood={() => (cWorking() ? "thinking" : "idle")}
+                                size={22}
+                                animate={false}
+                              />
+                              <Text class="flex-1 text-[13px] text-foreground line-clamp-1">
+                                {roomLabel(child(), rooms())}
+                              </Text>
+                              {cNeedsReply() ? (
+                                <View class="flex-row items-center gap-1 shrink-0">
+                                  <View class="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                                  <Text class="text-[10px] font-medium text-amber-600">{word("attention")}</Text>
+                                </View>
+                              ) : cWorking() ? (
+                                <View class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                              ) : cDraft() ? (
+                                <Text class="text-[10px] text-muted-foreground shrink-0">{word("draftBadge")}</Text>
+                              ) : child().resolution ? (
+                                <Text class="text-[10px] text-muted-foreground shrink-0">{eventLabel(child().resolution!)}</Text>
+                              ) : null}
+                            </View>
+                          );
+                        }}
+                      </Each>
+                      {group().hiddenCount > 0 ? (
+                        <View
+                          role="button"
+                          accessibilityLabel={`${roomLabel(rm(), rooms())} +${group().hiddenCount}`}
+                          onPress={() => toggleGroup(rm().id, false)}
+                          style={continuousSurface(8)}
+                          class="h-6 px-2 flex-row items-center gap-1.5 active:bg-sidebar-accent/65"
+                        >
+                          <Icon name="chevron-right" size={10} tone="muted" />
+                          <Text class="text-[11px] text-muted-foreground">
+                            {locale() === "zh"
+                              ? `展开其余 ${group().hiddenCount} 个关联会话`
+                              : `Show ${group().hiddenCount} more`}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            }}
+          </Each>
+        </Scroll>
+
+        {sidebar().filed.length ? (
+          <View class="shrink-0 px-2 py-1 border-t border-sidebar-border/60">
+            <View role="button" accessibilityLabel={word("filedTasks")} accessibilityState={{ expanded: filedOpen() }}
+              onPress={() => filedOpen.update((value) => !value)}
+              style={continuousSurface(8)}
+              class="h-8 px-2.5 gap-1.5 flex-row items-center active:bg-sidebar-accent/65">
+              <Icon name={filedOpen() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
+              <Text class="flex-1 text-xs font-medium text-muted-foreground">{word("filedTasks")}</Text>
+              <Text class="text-xs font-mono text-muted-foreground">{sidebar().filed.length}</Text>
+            </View>
+            {filedOpen() ? (
+              <Scroll class="shrink-0 overflow-hidden" contentClass="gap-0.5"
+                style={{ height: Math.min(sidebar().filed.length * 56, Math.floor(windowSize().height * 0.3)) }}>
+                <Each of={sidebar().filed} key={(r) => r.id}>
+                  {(r) => (
+                    <View role="button" accessibilityLabel={roomLabel(r(), rooms())}
+                      onPress={() => { filedOpen.set(false); switchChat(r().id); }} style={continuousSurface(8)}
+                      class="flex-row items-center px-2.5 py-2 gap-2 active:bg-sidebar-accent/65">
+                      <ConversationAvatar room={r} busy={() => false} />
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <Text class="text-[13px] text-foreground line-clamp-1">{roomLabel(r(), rooms())}</Text>
+                        <Text class="text-xs text-muted-foreground line-clamp-1">
+                          {r().resolution ? eventLabel(r().resolution!) : statusLabel(r().status)} · {r().members.map((m) => m.alias).join("、")}
+                        </Text>
+                      </View>
+                    </View>
+                  )}
+                </Each>
+              </Scroll>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Sidebar Footer: Compact Providers Settings + Language Switch */}
+        <View class="shrink-0 px-2.5 py-2 border-t border-sidebar-border/80 flex-row items-center justify-between gap-1.5">
           <View
             role="button"
             accessibilityLabel={tr().providersNav}
             onPress={() => settingsOpen.set(true)}
-            class="flex-row items-center justify-between px-3 h-9 rounded-xl border border-transparent active:bg-muted/80"
+            style={continuousSurface(8)}
+            class="flex-row items-center gap-2 h-8 px-2 hover:bg-sidebar-accent active:bg-foreground/10"
           >
-            <View class="flex-row items-center gap-2">
-              <Text class="text-sm text-muted-foreground">⚙</Text>
-              <Text class="text-sm font-medium text-foreground">{tr().providersNav}</Text>
-            </View>
-            <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
-              <Text class="text-xs text-muted-foreground">{catalog().length}</Text>
-            </View>
+            <Icon name="settings" size={16} tone="muted" />
+            <Text class="text-[13px] font-medium text-foreground">{tr().providersNav}</Text>
+            {catalog().length ? <Text class="text-xs text-muted-foreground">{catalog().length}</Text> : null}
           </View>
-        </View>
-
-        {/* Chats & Groups Section Header */}
-        <View class="shrink-0 px-4 pt-1 pb-2 flex-row items-center justify-between">
-          <Text class="text-xs font-semibold text-muted-foreground">{tr().roomsSection}</Text>
-          <View
-            role="button"
-            accessibilityLabel={tr().newGroupTitle}
-            onPress={() => {
-              pickerMode.set("create");
-              pickerOpen.set(true);
-            }}
-            class="px-2 h-6 rounded-md bg-background border border-border/80 items-center justify-center active:bg-muted"
-          >
-            <Text class="text-xs font-medium text-foreground">{tr().newGroup}</Text>
-          </View>
-        </View>
-
-        {/* Rooms + Indented Sub-threads */}
-        <Scroll class="flex-1 overflow-hidden px-2.5" contentClass="gap-1 pb-4">
-          {topRooms().map((rm) => {
-            const selected = activeView() === "chat" && rm.id === activeRoom()?.id;
-            const first = rm.members[0];
-            const children = rooms().filter((c) => c.parent_id === rm.id);
-            return (
-              <View class="gap-0.5">
-                <View
-                  role="button"
-                  onPress={() => selectRoom(rm.id)}
-                  class={`flex-row items-center gap-2.5 px-2.5 py-2.5 rounded-xl border ${
-                    selected
-                      ? "bg-[#E9EEF6] border-border/80"
-                      : "border-transparent active:bg-muted/80"
-                  }`}
-                >
-                  <Avatar
-                    color={first?.avatar_color ?? "#2563EB"}
-                    glyph={first?.avatar_glyph ?? "◉"}
-                    size={34}
-                  />
-                  <View class="flex-1 min-w-0 gap-0.5">
-                    <View class="flex-row items-center justify-between gap-1">
-                      <Text class="text-sm font-medium text-foreground line-clamp-1">
-                        {rm.title}
-                      </Text>
-                      <View class="flex-row items-center gap-1">
-                        {rm.status === "working" ? (
-                          <View class="w-2 h-2 rounded-full bg-primary" />
-                        ) : null}
-                        <View class="px-1.5 py-0.5 rounded bg-background/85 border border-border/60">
-                          <Text class="text-xs text-muted-foreground">
-                            {rm.members.length > 1 ? `群·${rm.members.length}` : "AI"}
-                          </Text>
-                        </View>
-                      </View>
-                    </View>
-                    <Text class="text-xs text-muted-foreground line-clamp-1">
-                      {rm.last_preview || rm.members.map((m) => m.alias).join("、")}
-                    </Text>
-                  </View>
-                </View>
-
-                {children.length > 0 ? (
-                  <View class="pl-4 ml-3.5 border-l border-border/80 gap-0.5 py-0.5">
-                    {children.map((sub) => {
-                      const subSel = activeView() === "chat" && sub.id === activeRoom()?.id;
-                      const owner = sub.members[0];
-                      return (
-                        <View
-                          role="button"
-                          accessibilityLabel={sub.title}
-                          onPress={() => selectRoom(sub.id)}
-                          class={`flex-row items-center gap-2 px-2 py-1.5 rounded-lg border ${
-                            subSel
-                              ? "bg-accent border-primary/30"
-                              : "border-transparent active:bg-muted/70"
-                          }`}
-                        >
-                          <Avatar
-                            color={owner?.avatar_color ?? "#6366F1"}
-                            glyph={owner?.avatar_glyph ?? "◈"}
-                            size={20}
-                          />
-                          <Text class="flex-1 text-xs font-medium text-foreground line-clamp-1">
-                            {sub.title}
-                          </Text>
-                          <View class={`w-1.5 h-1.5 rounded-full ${statusDotClass(sub.status)}`} />
-                        </View>
-                      );
-                    })}
-                  </View>
-                ) : null}
-              </View>
-            );
-          })}
-        </Scroll>
-
-        {/* Sidebar Footer */}
-        <View class="shrink-0 px-3 py-2.5 border-t border-border/70 flex-row items-center justify-between gap-2">
-          <Text class="text-xs text-muted-foreground">v0.4 · NSH + Go</Text>
           <View
             role="button"
             accessibilityLabel="Switch Language"
             onPress={() => void toggleLocale()}
-            class="px-2.5 h-7 rounded-lg bg-background border border-border/80 items-center justify-center active:bg-muted"
+            class="px-2 h-8 rounded-lg flex-row gap-1.5 items-center justify-center hover:bg-sidebar-accent active:bg-foreground/10"
           >
-            <Text class="text-xs font-semibold text-primary">
+            <Icon name="globe" size={14} tone="muted" />
+            <Text class="text-xs font-medium text-muted-foreground">
               {locale() === "zh" ? "EN" : "中文"}
             </Text>
           </View>
         </View>
       </View>
 
-      {/* Main Content Area: Agents Roster Page OR Active Chat OR Clean Empty Onboarding */}
+      </ResizablePanel>
+      <ResizablePanel minSize={panelShown() ? 712 : 420}>
+        <ResizablePanelGroup handleAccessibilityLabel={word("resizePanel")} handleClass={handleClass} handleThumbClass={thumbClass}>
+          <ResizablePanel minSize={tiles().length ? 710 : 395} onLayout={({bounds}) => chatWidth.set(bounds.size.width)}>
       {activeView() === "agents" ? (
-        <View class="flex-1 h-full flex-col bg-background">
-          <View class="shrink-0 px-8 pt-10 pb-5 border-b border-border/60 flex-row items-center justify-between gap-4">
-            <View class="flex-1 gap-1">
-              <Text class="text-xl font-bold text-foreground">{tr().agentsPageTitle}</Text>
-              <Text class="text-xs text-muted-foreground">{tr().agentsPageDesc}</Text>
-            </View>
-            <View
-              role="button"
-              accessibilityLabel={tr().createAgentBtn}
-              onPress={() => {
-                editingAgent.set(null);
-                agentFormOpen.set(true);
-              }}
-              class="px-4 h-9 rounded-xl bg-primary items-center justify-center active:bg-primary/90"
-            >
-              <Text class="text-sm font-medium text-primary-foreground">{tr().createAgentBtn}</Text>
-            </View>
-          </View>
-
-          <Scroll class="flex-1 overflow-hidden px-8" contentClass="gap-4 py-6 max-w-[760px]">
-            <View class="flex-row items-center justify-between">
-              <Text class="text-xs font-semibold text-muted-foreground">
-                {tr().agentsRosterHeader(agents().length)}
-              </Text>
-              <Text class="text-xs text-muted-foreground">
-                {tr().detectedModelsHint(catalog().length)}
-              </Text>
-            </View>
-
-            <View class="bg-muted/60 rounded-xl px-3.5 h-9 justify-center border border-border/75">
-              <Input
-                value={agentSearch()}
-                placeholder={tr().searchAgentsPlaceholder}
-                onChange={({ value }) => agentSearch.set(value)}
-                class="text-sm text-foreground"
-              />
-            </View>
-
-            {agents().length === 0 ? (
-              <View class="p-8 rounded-2xl bg-muted/40 border border-dashed border-border items-center gap-3">
-                <Image src={tomoIcon} class="w-12 h-12 rounded-2xl" />
-                <Text class="text-base font-semibold text-foreground">{tr().noAgentsTitle}</Text>
-                <Text class="text-xs text-muted-foreground text-center">{tr().noAgentsDesc}</Text>
-                <View
-                  role="button"
-                  onPress={() => {
-                    editingAgent.set(null);
-                    agentFormOpen.set(true);
-                  }}
-                  class="mt-1 px-4 h-9 rounded-xl bg-primary items-center justify-center"
-                >
-                  <Text class="text-sm font-medium text-primary-foreground">
-                    {tr().createAgentBtn}
-                  </Text>
-                </View>
-              </View>
-            ) : (
-              <View class="rounded-2xl bg-muted/35 border border-border/75 overflow-hidden">
-                {filteredRoster().map((ag) => (
-                  <View class="px-4 py-3 flex-row items-center gap-3 border-b border-border/50">
-                    <Avatar color={ag.avatar_color} glyph={ag.avatar_glyph} size={36} />
-                    <View class="flex-1 min-w-0 gap-0.5">
-                      <Text class="text-sm font-semibold text-foreground line-clamp-1">
-                        {ag.name}
-                      </Text>
-                      <Text class="text-xs text-muted-foreground line-clamp-1">
-                        {ag.engine} · {ag.model || "default"}
-                        {ag.effort ? ` · ${tr().thinkingShort(ag.effort)}` : ""}
-                      </Text>
-                    </View>
-                    <View class="flex-row items-center gap-2">
-                      <View
-                        role="button"
-                        onPress={() => {
-                          pickerMode.set("create");
-                          void handleConfirmPicker(ag.name, [ag]);
-                        }}
-                        class="px-2.5 h-7 rounded-lg bg-accent border border-primary/25 items-center justify-center"
-                      >
-                        <Text class="text-xs font-medium text-primary">{tr().startDirectChat}</Text>
-                      </View>
-                      <View
-                        role="button"
-                        onPress={() => {
-                          editingAgent.set(ag);
-                          agentFormOpen.set(true);
-                        }}
-                        class="px-2.5 h-7 rounded-lg bg-background border border-border items-center justify-center"
-                      >
-                        <Text class="text-xs text-foreground">{tr().editBtn}</Text>
-                      </View>
-                      <View
-                        role="button"
-                        onPress={() => void handleDeleteAgent(ag.id)}
-                        class="w-7 h-7 rounded-lg items-center justify-center active:bg-muted"
-                      >
-                        <Text class="text-xs text-muted-foreground">✕</Text>
-                      </View>
-                    </View>
+        <AgentDirectory agents={agents}
+          onCreate={newAgent}
+          onEdit={(agent, tab) => {
+            editingAgent.set(agent);
+            agentFormTab.set(tab);
+            agentFormOpen.set(true);
+          }}
+          onDirect={(agent) => {
+            pickerMode.set("create");
+            return handleConfirmPicker(agent.name, [agent]);
+          }}
+          onDelete={handleDeleteAgent}
+        />
+      ) : tileIds().length > 0 && activeRoom() ? (
+        <View class="flex-1 h-full bg-sidebar px-1 pb-1">
+          <View class="shrink-0 flex-row items-center gap-2 h-[48px] pl-[78px] pr-2.5">
+            <ToolbarAction label={word("back")} icon="chevron-left" text={word("back")} onPress={board.close} />
+            <ToolbarAction label={word("inbox")} icon="inbox" onPress={showInbox}
+              text={pendingCount() ? word("attention") + " " + pendingCount() :
+                unreadResults() ? word("resultNew") + " " + unreadResults() : undefined}
+              busy={!!pendingCount()} />
+            <View class="w-px h-4 bg-foreground/10" />
+            <Text class="shrink-0 px-1 text-[13px] font-medium text-muted-foreground">
+              {tileIds().length > 1 ? tileIds().length + " " + word("paneCount") : word("tiles")}
+            </Text>
+            <Scroll horizontal class="flex-1 h-10 overflow-hidden" contentClass="flex-row gap-1 items-center">
+              <Each of={board.tabs().filter((rm) => !tileIds().includes(rm.id))} key={(rm) => rm.id}>
+                {(rm) => (
+                  <View role="button" accessibilityLabel={word("changePane") + " " + roomLabel(rm(), rooms())}
+                    tooltip={hint(word("tileAny") + " · " + roomLabel(rm(), rooms()))}
+                    onPress={() => toggleTile(rm().id)} style={continuousSurface(9)}
+                    class="max-w-[186px] h-7 pl-2 pr-2.5 flex-row items-center gap-1.5 bg-sidebar-accent/85 hover:bg-foreground/10">
+                    {isBusy(rm()) ? <View class={`w-1.5 h-1.5 rounded-full ${statusDotClass(rm().status)}`} /> : null}
+                    <Icon name="plus" size={12} tone="muted" />
+                    <Text class="shrink min-w-0 text-xs text-foreground line-clamp-1">{shortTitle(roomLabel(rm(), rooms()), 18)}</Text>
                   </View>
-                ))}
-              </View>
-            )}
-          </Scroll>
+                )}
+              </Each>
+            </Scroll>
+            {board.issue() ? <Text class="text-xs text-destructive">{board.issue()}</Text> : null}
+            <ToolbarAction label={word("tileAny")} icon="plus" onPress={() => choosePane.set(true)} />
+            {board.wide() && tiles().length >= 3 && !board.forcedGrid() ? (
+              <ToolbarAction label={word(board.useGrid() ? "columnView" : "gridView")}
+                onPress={() => board.grid.set(!board.useGrid())} icon={board.useGrid() ? "columns" : "grid"} />
+            ) : null}
+            {board.canPin() || board.pending() ? (
+              <ToolbarAction label={word(board.matches() ? "unpinLayout" : board.saved() ? "replaceLayout" : "pinLayout")}
+                onPress={() => void board.pin()} icon={board.matches() ? "check" : "pin"}
+                active={board.matches()}
+                text={board.pending() ? "…" : word(board.matches() ? "unpinLayout" : board.saved() ? "replaceLayout" : "pinLayout")} />
+            ) : null}
+          </View>
+          <ResizablePanelGroup axis="vertical" class="flex-1 w-full" handleClass={handleClass} handleThumbClass={thumbClass}
+            handleAccessibilityLabel={word("resizeRow")}
+            onLayout={({bounds}) => boardHeight.set(bounds.size.height)}
+            onResize={({sizes}) => panels.proportions("row",sizes)}>
+            <Each of={board.rows()} key={row => String(row.row)}>
+              {row => (
+                <ResizablePanel minSize={235} size={panels.share("row",board.rows().length,row().row,boardHeight())}>
+                  <ResizablePanelGroup handleAccessibilityLabel={word("resizeColumn")} handleClass={handleClass}
+                    handleThumbClass={thumbClass} onResize={({sizes}) => panels.proportions("col", sizes)}>
+                    <Each of={row().ids} key={id => id}>
+                      {id => {
+                        const r = () => rooms().find(room => room.id === id());
+                        const share = () => panels.share("col",row().ids.length,row().ids.indexOf(id()),chatWidth());
+                        return (
+                          <ResizablePanel minSize={310} size={share()}>
+                            <View class="flex-1 min-w-0 min-h-0 w-full p-[3px]">
+                            <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="tile" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={r}
+                              small={board.useGrid} historyId={()=>board.history()[id()]??""} onLatest={()=>board.latest(id())} label={() => roomLabel(r(), rooms())} messages={() => getRoomState(id()).messages}
+                              draft={() => drafts()[id()] ?? ""}
+                              submitting={() => getRoomState(id()).phase === "submitting"}
+                              onDraft={(s) => writeDraft(id(), s)}
+                              routing={routing} onSend={() => sendInRoom(r())}
+                              onDetach={() => detachRoom(id())}
+                              onTerminal={() => toggleDock(id())}
+                              hasTerminal={() => terminalOpen() && terminalTarget() === id()}
+                              onClose={() => toggleTile(id())}
+                              onOpen={selectRoom}
+                              onPeek={(next, runId) => {
+                                board.reveal(next, followTask(next, runId));
+                              }} />
+                            </View>
+                          </ResizablePanel>
+                        );
+                      }}
+                    </Each>
+                  </ResizablePanelGroup>
+                </ResizablePanel>
+              )}
+            </Each>
+          </ResizablePanelGroup>
         </View>
       ) : !activeRoom() ? (
-        /* Clean Zero-Builtin Onboarding Canvas */
-        <View class="flex-1 h-full items-center justify-center p-8 bg-background">
-          <View class="w-[460px] max-w-full p-7 rounded-3xl bg-muted/35 border border-border/80 items-center gap-4">
-            <Image src={tomoIcon} class="w-16 h-16 rounded-2xl" />
-            <Text class="text-xl font-bold text-foreground">{tr().noRoomsTitle}</Text>
-            <Text class="text-xs text-muted-foreground text-center">{tr().noRoomsDesc}</Text>
-            <View class="px-3 py-1 rounded-full bg-accent border border-primary/25">
-              <Text class="text-xs font-medium text-primary">
-                {tr().detectedModelsHint(catalog().length)}
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-3 pt-2">
-              <View
-                role="button"
-                accessibilityLabel={tr().step1CreateAgent}
-                onPress={() => {
-                  editingAgent.set(null);
-                  agentFormOpen.set(true);
-                }}
-                class="px-4 h-9 rounded-xl bg-primary items-center justify-center active:bg-primary/90"
-              >
-                <Text class="text-sm font-medium text-primary-foreground">
-                  {tr().step1CreateAgent}
-                </Text>
-              </View>
-              <View
-                role="button"
-                accessibilityLabel={tr().step2CreateRoom}
-                onPress={() => {
-                  pickerMode.set("create");
-                  pickerOpen.set(true);
-                }}
-                class="px-4 h-9 rounded-xl bg-background border border-border items-center justify-center active:bg-muted"
-              >
-                <Text class="text-sm font-medium text-foreground">{tr().step2CreateRoom}</Text>
-              </View>
-            </View>
-          </View>
-        </View>
+        <FirstChat agents={agents} onCreate={newAgent} onPick={newChat} />
       ) : (
-        /* Active Chat Stage */
-        <View class="flex-1 h-full flex-col bg-background">
-          {/* Clean centered floating pill header */}
-          <View class="shrink-0 h-14 px-5 pt-2 flex-row items-center justify-between">
-            <View class="min-w-[100px] flex-row items-center">
-              {parentRoom() ? (
-                <View
-                  role="button"
-                  accessibilityLabel={tr().backToParent}
-                  onPress={() => selectRoom(parentRoom()!.id)}
-                  class="px-2.5 h-7 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
-                >
-                  <Text class="text-xs font-medium text-primary">{tr().backToParent}</Text>
-                </View>
-              ) : null}
-            </View>
-
-            <View class="flex-row items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-muted/65 border border-border/65">
-              <View class="flex-row items-center gap-1">
-                {(activeRoom()?.members ?? []).slice(0, 3).map((m) => (
-                  <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={22} />
-                ))}
-              </View>
-              <View>
-                <View class="flex-row items-center gap-1.5">
-                  {activeRoom()?.parent_id ? (
-                    <View class="px-1.5 py-0.5 rounded bg-accent">
-                      <Text class="text-xs font-medium text-primary">{tr().subthreadBadge}</Text>
+        /* Keep the header, list and composer inside one resizable chat pane. */
+        <View class={`flex-1 min-w-0 h-full py-1.5 pr-1.5 ${hideSidebar() ? "pl-1.5" : ""}`}>
+        <View style={continuousSurface(14)} class="flex-1 min-w-0 h-full flex-col bg-background border border-border/75 overflow-hidden">
+          <View class={`shrink-0 h-[52px] px-4 gap-2 flex-row items-center justify-between border-b border-border/60 ${hideSidebar() ? "pt-3" : ""}`}>
+            {hideSidebar() ? <View class="w-[64px]" /> : null}
+            {originRoom() ? (
+              <ToolbarAction icon="chevron-left" label={turn().source ? word("goToCaller") : tr().backToParent}
+                text={compact() ? undefined : word("source")} onPress={() => selectRoom(originRoom()!.id)} />
+            ) : null}
+            <View class="flex-1 min-w-0 flex-row items-center gap-1">
+              <View class="flex-row items-center">
+                <Each of={(activeRoom()?.members ?? []).slice(0, 3)} key={(m) => m.id}>
+                  {(m) => (
+                    <View role="button" accessibilityLabel={word("addressAvatar")+" "+m().alias}
+                      tooltip={hint(word("addressAvatar")+" "+m().alias)} onPress={()=> chooseMember(m().id)}
+                      accessibilityState={{selected: target()===m().id}}
+                      style={continuousSurface(12)}
+                      class={`p-0.5 border ${target() === m().id ? "border-foreground/65 bg-accent" : "border-transparent hover:bg-muted active:bg-accent"}`}>
+                      <Avatar color={() => m().avatar_color} glyph={() => m().avatar_glyph}
+                        seedHint={() => m().alias} mood={() => memberLiveMood(m().id)} size={compact() ? 26 : 32} />
                     </View>
-                  ) : null}
-                  <Text class="text-sm font-semibold text-foreground line-clamp-1">
-                    {activeRoom()?.title ?? "Tomo"}
+                  )}
+                </Each>
+              </View>
+              <View role="button" accessibilityLabel={tr().roomInfo} onPress={toggleRoomInfo}
+                tooltip={hint((conversationTitle(activeRoom()) || "Tomo") + " · " + tr().roomInfo)}
+                style={continuousSurface(8)}
+                class="flex-1 min-w-0 gap-0.5 py-1 px-1.5 hover:bg-muted active:bg-accent">
+                <View class="flex-row items-center gap-1.5">
+                  <Text class="shrink text-[15px] font-semibold text-foreground line-clamp-1">
+                    {conversationTitle(activeRoom()) || "Tomo"}
                   </Text>
+                  <Icon name={drawerOpen() ? "chevron-up" : "chevron-down"} size={12} tone="muted" />
                 </View>
                 <Text class="text-xs text-muted-foreground line-clamp-1">
-                  {parentRoom()
-                    ? `${parentRoom()!.title} · ${(activeRoom()?.members ?? []).map((m) => m.alias).join("、")}`
-                    : activeRoom()?.members.length === 1
-                      ? activeRoom()!.members[0].model || activeRoom()!.members[0].alias
-                      : (activeRoom()?.members ?? []).map((m) => m.alias).join("、")}
+                  {originRoom()
+                    ? (turn().caller ? word("lead") + " " + turn().caller + " · " : "") + conversationTitle(originRoom())
+                    : roomSubtitle(activeRoom())}
                 </Text>
               </View>
             </View>
 
-            <View class="min-w-[100px] flex-row justify-end">
-              <View
-                role="button"
-                accessibilityLabel={tr().roomInfo}
-                onPress={() => drawerOpen.update((v) => !v)}
-                class="w-8 h-8 rounded-lg items-center justify-center active:bg-muted"
-              >
-                <Text class="text-sm text-muted-foreground">◫</Text>
-              </View>
+            <View class="shrink-0 flex-row justify-end items-center gap-1">
+              {hideSidebar() && connected() ? (
+                <View role="button" accessibilityLabel={word("inbox")} onPress={showInbox}
+                  style={continuousSurface(10)}
+                  class={`h-8 px-2 flex-row gap-1 items-center justify-center active:bg-accent ${pendingCount() ? "bg-amber-500/12" : ""}`}>
+                  <Icon name="inbox" size={15} tone={pendingCount() ? "amber" : "muted"} />
+                  {pendingCount() ? <Text class="text-xs font-medium text-foreground">{pendingCount()}</Text> : null}
+                </View>
+              ) : null}
+              {connected() && rooms().length > 1 && windowSize().width >= 790 && !tasksOpen() ? (
+                <ToolbarAction label={word("tileView")} icon="grid" text={compact() ? undefined : word("layoutView")}
+                  onPress={() => openTiles(activeRoomId(), undefined, true)} />
+              ) : null}
+              {connected() && activeRoom()?.members.length ? (
+                <ToolbarAction label={word("history")} icon="layers" active={tasksOpen()} busy={roomBusy()}
+                  text={compact() ? undefined : word("workspaceTasks")} onPress={openTaskPanel} />
+              ) : null}
+              <ActionMenu label={word("roomActions")} active={drawerOpen() || terminalOpen()} items={[
+                ...(connected() ? [{
+                  label: word(terminalOpen() ? "hideTerminal" : "terminals"), icon: "terminal" as const, run: toggleTerminal,
+                }] : []),
+                ...(desktopAvailable && connected() ? [{
+                  label: word("detach"), icon: "window" as const, run: () => detachRoom(activeRoomId()),
+                }] : []),
+                {label: tr().roomInfo, icon: "settings", run: toggleRoomInfo},
+              ]} />
             </View>
           </View>
 
-          {/* Message timeline */}
-          <Scroll
-            onScroll={handleChatScroll}
-            scrollEventThrottle={60}
-            class="flex-1 overflow-hidden px-6"
-            contentClass="gap-4 py-4"
-          >
-            {activeMessages().map((msg) => {
-              if (msg.author_kind === "system") {
-                return (
-                  <View class="items-center py-1">
-                    <View class="px-3.5 py-1.5 rounded-full bg-muted/70 border border-border/55">
-                      <Text class="text-xs text-muted-foreground">{msg.content}</Text>
-                    </View>
-                  </View>
-                );
-              }
+          {activeRoom()?.context_count ? <ContextShelf room={activeRoom} onSource={selectRoom} /> : null}
 
-              if (msg.author_kind === "subthread" && msg.subthread_id) {
-                const targetSubId = msg.subthread_id;
-                return (
-                  <View class="flex-row items-start gap-2.5">
-                    <View class="pt-1">
-                      <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
-                    </View>
-                    <View
-                      role="button"
-                      accessibilityLabel={msg.subthread_title || msg.author_name}
-                      onPress={() => selectRoom(targetSubId)}
-                      class="w-[460px] max-w-[78%] p-3.5 rounded-2xl bg-accent/55 border border-primary/30 gap-2 active:bg-accent"
-                    >
-                      <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-1.5 flex-1">
-                          <View class="px-1.5 py-0.5 rounded bg-primary/15">
-                            <Text class="text-xs font-semibold text-primary">
-                              {tr().subthreadBadge}
-                            </Text>
-                          </View>
-                          <Text class="text-sm font-semibold text-foreground line-clamp-1">
-                            {msg.subthread_title || msg.author_name}
-                          </Text>
-                        </View>
-                        <View class="flex-row items-center gap-1.5">
-                          <View
-                            class={`w-2 h-2 rounded-full ${statusDotClass(msg.subthread_status)}`}
-                          />
-                          <Text class="text-xs text-muted-foreground">
-                            {statusLabel(msg.subthread_status)}
-                          </Text>
-                        </View>
+          {/* Main scrollable stream + soft scroll fade + floating slim Liquid Glass composer */}
+          <View class="flex-1 min-h-0 relative">
+            {/* Soft top & bottom gradient mask so messages dissolve smoothly behind the floating glass composer */}
+            <View
+              class="flex-1 min-h-0"
+              style={{
+                maskImage:
+                  "linear-gradient(to bottom, transparent 0%, #000 2.5%, #000 84%, rgba(0,0,0,0.22) 95%, transparent 100%)",
+              }}
+            >
+            {loadingMessages() ? (
+              <View class="flex-1 items-center justify-center">
+                <Text class="text-xs text-muted-foreground">{word("loadingMessages")}</Text>
+              </View>
+            ) : (
+            <Each of={[activeRoomId()]} key={(id) => id}>
+              {(id) => {
+                // Set the viewport before the first frame. A deferred scroll
+                // from the previous list could otherwise move this one.
+                const saved = readingAt.get(id());
+                const start = saved ? timeline().findIndex(row => row.id === saved) : -1;
+                let first = "";
+                return <List
+              testID="chat-transcript"
+              ref={(el) => {
+                if (id() === activeRoomId()) chatListRef = el;
+              }}
+              each={timeline()}
+              empty={() => (
+                <View class="items-center justify-center gap-3.5 py-24 px-6">
+                  <View class="flex-row gap-3 items-center">
+                    {(activeRoom()?.members ?? []).slice(0, 5).map((m) => (
+                      <View role="button" accessibilityLabel={word("chatWith")+" "+m.alias}
+                        onPress={()=>chooseMember(m.id)} class="rounded-2xl p-1 active:bg-muted">
+                        <Avatar color={m.avatar_color} glyph={m.avatar_glyph} seedHint={m.alias} size={48} />
                       </View>
-
-                      <Text class="text-xs text-muted-foreground line-clamp-2">{msg.content}</Text>
-
-                      <View class="flex-row items-center justify-between pt-0.5">
-                        <Text class="text-xs text-muted-foreground">
-                          {msg.author_name} · {msg.engine}
-                        </Text>
-                        <Text class="text-xs font-medium text-primary">{tr().openSubthread}</Text>
+                    ))}
+                  </View>
+                  <Text class="text-base font-semibold text-foreground">{word("emptyTitle")}</Text>
+                  <Text class="text-[13px] text-muted-foreground">{word((activeRoom()?.members.length ?? 0) > 1 ? "emptyBody" : "emptySolo")}</Text>
+                </View>
+              )}
+              keyExtractor={(m) => m.id}
+              initialScrollAtEnd={start < 0}
+              initialScrollIndex={start < 0 ? undefined : start}
+              maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
+              estimatedItemSize={108}
+              onViewableItemsChange={({ viewableItems }) => {
+                if (id() !== activeRoomId() || !viewableItems.length) return;
+                first = viewableItems[0].item.id;
+                if (!pinnedToBottom()) readingAt.set(id(), first);
+              }}
+              onScroll={(e) => {
+                if (id() !== activeRoomId()) return;
+                handleChatScroll(e);
+                if (pinnedToBottom()) readingAt.delete(id());
+                else if (first) readingAt.set(id(), first);
+              }}
+              scrollEventThrottle={60}
+              class="flex-1 overflow-hidden"
+              contentStyle={{ paddingHorizontal: compact() ? 16 : 24, paddingTop: 24, gap: 20, paddingBottom: composerInset() }}
+            >
+              {(msg) => {
+                const shape = messageShape(msg);
+                const markdown = computed(() => hasMarkdownSyntax(msg().content));
+                return <View class={`w-full max-w-[740px] self-center ${highlighted() === msg().id ? "rounded-2xl bg-amber-500/12 px-2 py-1" : ""}`}>
+                  {shape.kind() === "system" ? (
+                    <View class="items-center py-1">
+                      <View class="px-3 py-1 rounded-full bg-muted/70">
+                        <Text class={`text-xs ${shape.status() === "error" ? "text-destructive" : "text-muted-foreground"}`}>{msg().content}</Text>
                       </View>
                     </View>
-                  </View>
-                );
-              }
-
-              if (msg.author_kind === "user") {
-                return (
-                  <View class="flex-row justify-end">
-                    <View class="max-w-[72%] px-3.5 py-2.5 rounded-2xl bg-[#E8F0FE] border border-[#D4E3FC]">
-                      <Text class="text-sm text-foreground">{msg.content}</Text>
+                  ) : shape.kind() === "subthread" && shape.assignment() ? (
+                    <CollaborationCard message={msg} compact={compact()}
+                      selected={(m) => selectedCard(m, peekRoom(), peekRun())}
+                      open={openAssignment}
+                      canTile={() => connected() && !tasksOpen() && windowSize().width >= 790}
+                      tile={(items) => {
+                        const id = activeRoomId();
+                        const history: Record<string,string> = {};
+                        for (const item of items) {
+                          const task = followTask(item.subthread_id!, item.run_id);
+                          if (task) history[item.subthread_id!] = task;
+                        }
+                        selectRoom(id);
+                        board.open(id,[id,...items.map((m) => m.subthread_id!)],false,history);
+                      }}
+                    />
+                  ) : shape.kind() === "relay" ? (
+                    <View class="max-w-[92%] border-l-2 border-emerald-500/55 pl-3.5 py-1 gap-1.5">
+                      <View class="flex-row gap-2 items-center">
+                        <Text class="text-xs font-medium text-foreground">{msg().author_name}</Text>
+                        <Text class="text-xs text-emerald-600">{word(msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
+                        <SourceButton message={msg} actions={chatActions} />
+                        <CitationButton message={msg} actions={chatActions} />
+                        {msg().delivery === "queued" ? <Text class="text-xs text-muted-foreground">{word("queuedNote")}</Text> : null}
+                      </View>
+                      <MessageAttachments message={msg} viewer={fileViewer} />
+                      <Text class="text-[15px] text-foreground">{msg().content}</Text>
                     </View>
-                  </View>
-                );
-              }
-
-              const isPendingReply =
-                (msg.status === "waiting" || msg.status === "streaming") && !msg.content;
-              const isStreamingText = msg.status === "streaming" && Boolean(msg.content);
-              const showThinking = Boolean(expandedThinking()[msg.id]);
-              const meta = formatMeta(msg);
-              const tick = pulseTick();
-              const startedAt = Date.parse(msg.created_at);
-              const liveSec =
-                isPendingReply && Number.isFinite(startedAt)
-                  ? Math.max(0.1, (nowTick() - startedAt) / 1000).toFixed(1)
-                  : "";
-
-              return (
-                <View class="flex-row items-start gap-2.5">
-                  <View class="pt-5">
-                    <Avatar color={msg.avatar_color} glyph={msg.avatar_glyph} size={30} />
-                  </View>
-                  <View class="max-w-[76%] gap-1">
-                    <View class="flex-row items-center gap-1.5">
-                      <Text class="text-xs font-medium text-muted-foreground">
-                        {msg.author_name}
-                      </Text>
-                      {msg.is_steward && (activeRoom()?.members.length ?? 0) > 1 ? (
-                        <View class="px-1.5 py-0.5 rounded bg-emerald-500/15">
-                          <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
-                        </View>
-                      ) : (
-                        <View class="px-1.5 py-0.5 rounded bg-accent">
-                          <Text class="text-xs font-medium text-primary">{tr().botBadge}</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    <View class="px-3.5 py-2.5 rounded-2xl bg-[#F4F5F7] border border-[#E7E9EE] gap-1.5">
-                      {isPendingReply ? (
-                        <View class="flex-row items-center gap-2 py-0.5">
-                          <View class="flex-row items-center gap-1">
-                            <View
-                              class={`w-1.5 h-1.5 rounded-full ${
-                                tick === 0 ? "bg-primary" : "bg-primary/30"
-                              }`}
-                            />
-                            <View
-                              class={`w-1.5 h-1.5 rounded-full ${
-                                tick === 1 ? "bg-primary" : "bg-primary/30"
-                              }`}
-                            />
-                            <View
-                              class={`w-1.5 h-1.5 rounded-full ${
-                                tick === 2 ? "bg-primary" : "bg-primary/30"
-                              }`}
-                            />
-                          </View>
-                          <Text class="text-xs text-muted-foreground">
-                            {msg.stage || tr().waitingDefault}
-                            {liveSec ? ` · ${liveSec}s` : ""}
-                          </Text>
+                  ) : shape.kind() === "user" ? (
+                    <View class="items-end gap-1">
+                      {msg().caller_alias ? (
+                        <View class="flex-row gap-2 items-center">
+                          <Text class="text-xs text-muted-foreground">{word("lead")} · {msg().caller_alias}</Text>
+                          <SourceButton message={msg} actions={chatActions} />
                         </View>
                       ) : null}
-
-                      {msg.thinking ? (
-                        <View class="gap-1">
-                          <View
-                            role="button"
-                            onPress={() =>
-                              expandedThinking.update((prev) => ({
-                                ...prev,
-                                [msg.id]: !prev[msg.id],
-                              }))
-                            }
-                            class="self-start px-2 py-0.5 rounded-md bg-background/85 border border-border/50"
-                          >
-                            <Text class="text-xs text-muted-foreground">
-                              {tr().thinking} {showThinking ? "▾" : "▸"}
-                            </Text>
-                          </View>
-                          {showThinking ? (
-                            <Text class="text-xs text-muted-foreground">{msg.thinking}</Text>
+                      <MessageAttachments message={msg} viewer={fileViewer} />
+                      {shape.content() ? <View style={continuousSurface(18)} class="max-w-[76%] px-4 py-2.5 bg-primary">
+                        <Text class="text-sm text-primary-foreground">{msg().content}</Text>
+                      </View> : null}
+                      {msg().delivery || msg().deliveries ? <DeliveryReceipt message={msg} /> : null}
+                    </View>
+                  ) : (
+                    <View class="flex-row items-start gap-3">
+                      <View class="pt-0.5">
+                        <Avatar
+                          color={() => msg().avatar_color}
+                          glyph={() => msg().avatar_glyph}
+                          seedHint={() => msg().author_name}
+                          mood={() => messageMood(msg())}
+                          size={36}
+                        />
+                      </View>
+                      <View class="flex-1 min-w-0 items-start gap-1.5">
+                        <View class="flex-row items-center gap-2">
+                          <Text class="shrink text-sm font-semibold text-foreground line-clamp-1">
+                            {msg().author_name}
+                          </Text>
+                          {(msg().step ?? 0) > 1 ? (
+                            <View class="flex-row items-center gap-1">
+                              <Icon name="branch" size={13} tone="muted" />
+                              <Text class="text-xs text-muted-foreground">{word("resumed")} · {msg().step}</Text>
+                            </View>
                           ) : null}
                         </View>
-                      ) : null}
 
-                      {msg.content ? (
-                        <TextView
-                          markdown={msg.content}
-                          options={{ streaming: msg.status !== "done" }}
-                          selectable
-                        />
-                      ) : null}
+                        <View class="self-stretch min-w-0 gap-2">
+                          {(shape.status() === "waiting" || shape.status() === "streaming") &&
+                          !shape.content() ? (
+                            <PendingPill
+                              stage={() => msg().stage || tr().waitingDefault}
+                              createdAt={() => msg().created_at}
+                            />
+                          ) : null}
 
-                      {msg.error ? (
-                        <Text class="text-xs text-destructive">{msg.error}</Text>
-                      ) : null}
-                    </View>
+                          {shape.progress() ? <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} /> : null}
+                          {shape.thinking() ? (
+                            <View class="gap-1.5">
+                              <View
+                                role="button"
+                                onPress={() =>
+                                  expandedThinking.update((prev) => ({
+                                    ...prev,
+                                    [msg().id]: !prev[msg().id],
+                                  }))
+                                }
+                                style={continuousSurface(8)}
+                                class="self-start flex-row items-center gap-1 py-0.5 hover:bg-muted active:bg-accent"
+                              >
+                                <Text class="text-xs text-muted-foreground">{tr().thinking}</Text>
+                                <Icon name={expandedThinking()[msg().id] ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
+                              </View>
+                              {expandedThinking()[msg().id] ? (
+                                <View style={continuousSurface(12)} class="px-3 py-2 bg-muted/50 border-l-2 border-border">
+                                  <Text class="text-xs text-muted-foreground">{msg().thinking}</Text>
+                                </View>
+                              ) : null}
+                            </View>
+                          ) : null}
 
-                    {isStreamingText ? (
-                      <View class="flex-row items-center gap-1.5 pl-1">
-                        <View class="w-1.5 h-1.5 rounded-full bg-primary" />
-                        <Text class="text-xs text-muted-foreground">{tr().streamingHint}</Text>
+                          {shape.content() ? (
+                            markdown() ? (
+                              <TextView
+                                class="max-w-full min-w-0"
+                                markdown={msg().content}
+                                options={{ streaming: shape.status() !== "done" }}
+                                selectable
+                              />
+                            ) : (
+                              <Text class="text-[15px] text-foreground">{msg().content}</Text>
+                            )
+                          ) : null}
+
+                          {shape.status() === "cancelled" ? <Text class="text-xs text-muted-foreground">{msg().stage || word("cancelled")}</Text> : null}
+                          {msg().error ? (
+                            <Text class="text-xs text-destructive">{failureText(msg().error)}</Text>
+                          ) : null}
+                        </View>
+
+                        {shape.writing() ? (
+                          <View class="flex-row items-center gap-1.5">
+                            <View class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            <Text class="text-[11px] text-muted-foreground">{tr().streamingHint}</Text>
+                          </View>
+                        ) : null}
+
+                        {shape.status() === "done" || (msg().error && msg().run_id) ? (
+                          <View class="flex-row items-center gap-2">
+                            <CitationButton message={msg} actions={chatActions} />
+                            {formatMeta(msg()) ? (
+                              <View tooltip={hint(formatMeta(msg(), true))} accessibilityLabel={formatMeta(msg(), true)}
+                                class="shrink min-w-0 py-1">
+                                <Text class="text-xs text-muted-foreground line-clamp-1">{formatMeta(msg())}</Text>
+                              </View>
+                            ) : null}
+                          </View>
+                        ) : null}
                       </View>
-                    ) : null}
-
-                    {msg.status === "done" && meta ? (
-                      <Text class="text-xs text-muted-foreground pl-1">{meta}</Text>
-                    ) : null}
-                  </View>
-                </View>
-              );
-            })}
-            <View
-              ref={(el) => {
-                bottomAnchorRef = el;
+                    </View>
+                  )}
+                </View>;
               }}
-              class="h-2"
-            />
-          </Scroll>
+            </List>;
+              }}
+            </Each>
+            )}
+            </View>
 
-          {/* Bottom recipient bar + pill composer + micro-toolbar */}
-          <View class="shrink-0 px-6 pb-3.5 pt-1 gap-2">
-            {!pinnedToBottom() && activeMessages().length > 0 ? (
-              <View class="items-center">
+            {/* Keep the jump button out of the measured inset to avoid scroll feedback. */}
+            {backToBottomRoom() === activeRoomId() && !pinnedToBottom() && activeMessages().length > 0 ? (
+              <View style={{ position: "absolute", left: 0, right: 0, bottom: composerInset() - 4, pointerEvents: "box-none" }} class="items-center">
                 <View
                   role="button"
                   accessibilityLabel={tr().backToBottom}
@@ -1234,186 +1942,317 @@ export function App() {
                     pinnedToBottom.set(true);
                     scrollToBottom(true);
                   }}
-                  class="px-3 h-7 rounded-full bg-background border border-border shadow-sm items-center justify-center active:bg-muted"
+                  style={interactiveGlassPill(isDarkAppearance())}
+                  class="px-3 h-7 flex-row gap-1.5 items-center justify-center"
                 >
-                  <Text class="text-xs font-medium text-primary">{tr().backToBottom}</Text>
-                </View>
-              </View>
-            ) : null}
-            {(activeRoom()?.members.length ?? 0) > 1 ? (
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Text class="text-xs text-muted-foreground">{tr().sendTo}</Text>
-                  <View
-                    role="button"
-                    onPress={() => target.set(target() === "all" ? "" : "all")}
-                    class={`px-2.5 h-6 rounded-full border items-center justify-center ${
-                      target() === "all"
-                        ? "bg-accent border-primary/45"
-                        : "bg-background border-border"
-                    }`}
-                  >
-                    <Text
-                      class={`text-xs font-medium ${
-                        target() === "all" ? "text-primary" : "text-foreground"
-                      }`}
-                    >
-                      {tr().everyone}
-                    </Text>
-                  </View>
-                  {(activeRoom()?.members ?? []).map((m) => {
-                    const on = target() === m.id || (target() === "" && m.is_steward);
-                    return (
-                      <View
-                        role="button"
-                        onPress={() => target.set(target() === m.id ? "" : m.id)}
-                        class={`flex-row items-center gap-1.5 pl-1 pr-2.5 h-6 rounded-full border ${
-                          on ? "bg-accent border-primary/45" : "bg-background border-border"
-                        }`}
-                      >
-                        <Avatar color={m.avatar_color} glyph={m.avatar_glyph} size={16} />
-                        <Text class="text-xs text-foreground">{m.alias}</Text>
-                        {m.is_steward ? (
-                          <Text class="text-xs font-medium text-emerald-600">{tr().steward}</Text>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-
-                <View
-                  role="button"
-                  accessibilityLabel={tr().spawnSubthread}
-                  onPress={() => void handleSpawnSubthread()}
-                  class="px-2.5 h-6 rounded-full bg-accent border border-primary/30 items-center justify-center active:bg-primary/15"
-                >
-                  <Text class="text-xs font-medium text-primary">{tr().spawnSubthread}</Text>
+                  <Icon name="arrow-down" size={12} tone="foreground" />
+                  <Text class="text-xs font-medium text-foreground">{tr().backToBottom}</Text>
                 </View>
               </View>
             ) : null}
 
+            {/* Floating Liquid Glass Composer & Overlays anchored over scrolling content */}
             <View
-              class={`flex-row items-center gap-2 pl-4 pr-2 py-2 rounded-full border shadow-sm ${
-                roomBusy()
-                  ? "bg-muted/50 border-border/70"
-                  : "bg-background border-border"
-              }`}
+              style={{ position: "absolute", left: 0, right: 0, bottom: 0, pointerEvents: "box-none" }}
+              testID="chat-composer-overlay"
+              onLayout={({ bounds }) => composerInset.set(Math.max(120, Math.ceil(bounds.size.height) + 12))}
+              class={`pb-3 pt-2 items-center ${compact() ? "px-3.5" : "px-6"}`}
             >
-              <View class="flex-1">
-                <Input
-                  ref={(el) => {
-                    composerInputRef = el;
-                  }}
-                  value={draft()}
-                  placeholder={
-                    roomBusy()
-                      ? tr().composerBusy
-                      : tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")
-                  }
-                  submitBehavior="submit"
-                  onChange={({ value }) => draft.set(value)}
-                  onSubmit={() => void handleSend()}
-                  class="text-sm text-foreground"
-                />
-              </View>
-              <View
-                role="button"
-                accessibilityLabel="Send"
-                accessibilityState={{ disabled: !canSendNow() }}
-                onPress={() => void handleSend()}
-                class={`w-8 h-8 rounded-full items-center justify-center ${
-                  canSendNow() ? "bg-primary active:bg-primary/90" : "bg-muted"
-                }`}
-              >
-                <Text
-                  class={`text-sm font-bold ${
-                    canSendNow() ? "text-primary-foreground" : "text-muted-foreground"
-                  }`}
-                >
-                  {roomBusy() ? "…" : "↑"}
-                </Text>
-              </View>
-            </View>
-
-            <View class="flex-row items-center justify-between px-1">
-              <Text class="text-xs text-muted-foreground">
-                📂 {activeRoom()?.work_dir || tr().blankWorkspace}
-              </Text>
-              {primaryMember() ? (
+              <View style={{ pointerEvents: "box-none" }} class="w-full max-w-[784px] gap-1.5">
+                {warning() ? (
+                  <View role="button" onPress={() => warning.set("")} style={continuousSurface(12)} class="py-2 px-3 bg-destructive/10">
+                    <Text class="text-xs text-destructive line-clamp-3">{warning()}</Text>
+                  </View>
+                ) : null}
+                {waiting() && (waiting()?.room.id !== peekId() || (peekRun() && peekRun() !== waiting()?.run.id)) ? (
+                  <View role="button" accessibilityLabel={word("reply")} onPress={() => openPeek(waiting()!.room.id, waiting()!.run.id)}
+                    style={continuousSurface(14)}
+                    class="flex-row gap-2 items-center border border-amber-500/30 bg-amber-500/12 px-3 py-2">
+                    <View class="w-2 h-2 rounded-full bg-amber-500" />
+                    <Text class="text-xs font-medium text-foreground">{word("waiting_input")}</Text>
+                    <Text class="flex-1 text-xs text-foreground line-clamp-2">
+                      {waiting()?.run.alias} · {waiting()?.run.question || waiting()?.room.title}
+                    </Text>
+                    <Text class="text-xs font-medium text-foreground">{word("reply")}</Text>
+                    <Icon name="chevron-right" size={12} tone="foreground" />
+                  </View>
+                ) : null}
+                {roomQuestion() && !currentRun()?.question ? (
+                  <View role="button" accessibilityLabel={word("reply") + " " + roomQuestion()?.alias}
+                    onPress={() => { choose(roomQuestion()!.member_id); }}
+                    style={continuousSurface(14)}
+                    class="flex-row gap-2 items-center border border-amber-500/30 bg-amber-500/12 px-3 py-2">
+                    <Text class="text-xs font-medium text-foreground">{roomQuestion()?.alias}</Text>
+                    <Text class="flex-1 text-xs text-foreground line-clamp-1">{roomQuestion()?.question}</Text>
+                    <Text class="text-xs font-medium text-foreground">{word("reply")}</Text>
+                    <Icon name="chevron-right" size={12} tone="foreground" />
+                  </View>
+                ) : null}
+                {currentRun() ? (
+                  <View style={floatingGlass(14, isDarkAppearance(), "menu")} class="px-3 py-1.5">
+                    <RunControls messages={activeMessages} onReview={showInbox} run={currentRun} onError={(s) => warning.set(s)} onOpenTasks={openTaskPanel} />
+                  </View>
+                ) : null}
+                <ObserverNote id={activeRoomId} notes={notes} source={message => {
+                  pinnedToBottom.set(false);
+                  highlighted.set("");
+                  sourceRun.set("");
+                  sourceMessage.set(message);
+                }} />
+                <MentionSuggestions menu={mentions} />
                 <View
-                  role="button"
-                  accessibilityLabel={tr().engineModelLabel}
-                  onPress={() => editingMember.set(primaryMember()!)}
-                  class="flex-row items-center gap-1.5 px-2 h-6 rounded-md active:bg-muted"
+                  style={floatingGlass(23, isDarkAppearance(), hasDraft(activeRoomId()) ? "composerActive" : "composer")}
+                  onFileDrop={({uris}) => attachments.drop(activeRoomId(), uris)}
+                  class="gap-1.5 py-2.5 pl-3 pr-2.5"
                 >
-                  <Avatar
-                    color={primaryMember()!.avatar_color}
-                    glyph={primaryMember()!.avatar_glyph}
-                    size={15}
-                  />
-                  <Text class="text-xs font-medium text-foreground">
-                    {(activeRoom()?.members.length ?? 0) > 1
-                      ? `${tr().steward} · ${primaryMember()!.alias}`
-                      : primaryMember()!.alias}
-                  </Text>
-                  <Text class="text-xs font-medium text-primary">
-                    {tr().thinkingShort(primaryMember()!.effort ?? "")}
-                  </Text>
+                  <DraftAttachments id={activeRoomId} drafts={attachments} viewer={fileViewer} />
+                  <View class="flex-row items-end gap-2">
+                    <AttachButton id={activeRoomId} drafts={attachments} focus={() => composerInputRef?.focus()} />
+                    <View class="flex-1 pb-1">
+                      <Input
+                        ref={(el) => {
+                          composerInputRef = el;
+                        }}
+                        value={draft()} multiline
+                        pasteBehavior="report" pasteMaxSize={maxFile}
+                        onPaste={event => attachments.paste(activeRoomId(), event, composerInputRef)}
+                        onContentSizeChange={({size}) => draftTextHeight.set(size.height)}
+                        onLayout={({bounds}) => draftTextWidth.set(bounds.size.width)}
+                        style={{height:composerHeight(draftTextHeight(), "main", draft(), draftTextWidth())}}
+                        accessibilityLabel={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
+                        placeholder={
+                          currentRun()?.question ? word("awaitingHint") : currentRun() ? word("feedbackHint")
+                            : !audience().length ? word("needRecipient") : (activeRoom()?.members.length ?? 0) > 1 ? word("mentionHint") : tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")
+                        }
+                        submitBehavior="submit"
+                        onFocus={mentions.focus}
+                        onBlur={mentions.blur}
+                        onSelectionChange={mentions.selection}
+                        onCompositionChange={mentions.composition}
+                        onChange={({ value }) => {
+                          mentions.reset();
+                          routing.typed(activeRoom(), value);
+                          writeDraft(activeRoomId(), value);
+                        }}
+                        onSubmit={() => { if (!mentions.submit()) void handleSend(); }}
+                        class="text-sm text-foreground"
+                      />
+                    </View>
+                    <View
+                      role="button"
+                      accessibilityLabel="Send"
+                      accessibilityState={{ disabled: !canSendNow() }}
+                      onPress={() => void handleSend()}
+                      style={glassMainAction(isDarkAppearance(), !canSendNow(), "opaque")}
+                      class="w-8 h-8 items-center justify-center"
+                    >
+                      {activePhase() === "submitting" ? (
+                        <Text class={`text-xs font-medium ${canSendNow() ? "text-primary-foreground" : "text-muted-foreground"}`}>…</Text>
+                      ) : (
+                        <Icon
+                          name="arrow-up"
+                          size={17}
+                          strokeWidth={2.2}
+                          tone={canSendNow() ? "primary-foreground" : "muted"}
+                        />
+                      )}
+                    </View>
+                  </View>
                 </View>
-              ) : null}
+
+                <View class="flex-row items-center justify-between gap-2 px-2">
+                  {(activeRoom()?.members.length ?? 0) > 1 ? (
+                    <Recipients room={activeRoom} target={target} draft={draft} compact={compact}
+                      onTarget={(id) => {choose(id); composerInputRef?.focus();}} />
+                  ) : (
+                    <View class="flex-1 min-w-0">
+                      <View role="button" accessibilityLabel={tr().engineModelLabel}
+                        onPress={() => { const m = primaryMember(); if (m) editingMember.set(m); }}
+                        style={continuousSurface(8)}
+                        class="flex-row items-center gap-1.5 px-1.5 h-7 self-start hover:bg-muted active:bg-foreground/10">
+                        <Text class="shrink text-xs text-muted-foreground line-clamp-1">
+                          {primaryMember()?.alias} · {activeRoom()?.copy_base ? word("copyMode") : activeRoom()?.delegated && !activeRoom()?.shared_tools ? word("readOnly") : tr().thinkingShort(primaryMember()?.effort ?? "")}
+                        </Text>
+                      </View>
+                    </View>
+                  )}
+                  {activeRoom()?.copy_base ? <ChangesButton onQuote={addDiff} room={activeRoom} /> : (
+                    <View
+                      role="button"
+                      accessibilityLabel={tr().workDirLabel}
+                      tooltip={hint(activeRoom()?.work_dir || tr().workDirLabel)}
+                      onPress={() => workspaceOpen.set(true)}
+                      style={continuousSurface(8)}
+                      class="max-w-[44%] flex-row items-center gap-1.5 px-2 h-7 hover:bg-muted active:bg-foreground/10"
+                    >
+                      <Icon name="folder" size={14} tone="muted" />
+                      <Text class="shrink text-xs font-medium text-muted-foreground line-clamp-1">
+                        {activeRoom()?.work_dir
+                          ? shortWorkDir(activeRoom()?.work_dir)
+                          : tr().blankWorkspace}
+                      </Text>
+                      <Icon name="chevron-down" size={11} tone="muted" />
+                    </View>
+                  )}
+                </View>
+              </View>
             </View>
           </View>
         </View>
+        </View>
       )}
+
+          </ResizablePanel>
+          <ResizablePanel fixed visible={panelShown()} size={rightWidth()}
+            minSize={terminalOpen() ? 380 : 318}
+            maxSize={Math.max(318,windowWidth() - (hideSidebar() ? 0 : panels.size("sidebar")) - (tiles().length ? 710 : 395))}
+            onResize={({size}) => panels.resize(rightPanel(),size)}>
+      <View class="flex-1 h-full py-1.5 pr-1.5">
+      <View style={continuousSurface(14)} class="flex-1 h-full bg-background border border-border/75 overflow-hidden">
+      {activeView() === "chat" && peekRoom() ? (
+        <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={peekRoom} messages={peekMessages} draft={peekDraft}
+          label={() => roomLabel(peekRoom(), rooms())} historyId={peekRun} onLatest={() => peekRun.set("")}
+          submitting={() => getRoomState(peekId()).phase === "submitting"}
+          onDraft={(s) => writeDraft(peekId(), s)}
+          routing={routing} onSend={() => sendInRoom(peekRoom())}
+          onDetach={() => detachRoom(peekId())}
+          onClose={() => void closePreview()} onOpen={selectRoom} onPeek={openPeek} />
+      ) : null}
+
+      {terminalView(false)}
+
+      {showTaskHistory() ? (
+        <TaskPanel onQuote={addDiff} initialRun={viewedTask} onTile={openTaskTiles} onReview={showInbox} room={activeRoom} rooms={rooms} terminalRevision={terminals.revision}
+          onTerminal={(t) => visitTerminal(t,false)} onPeek={openPeek} onDetach={detachRoom} onClose={() => tasksOpen.set(false)} />
+      ) : null}
 
       {/* Right Room Settings Drawer */}
       {activeView() === "chat" && drawerOpen() && activeRoom() ? (
         <Drawer
+          onQuote={addDiff}
           room={activeRoom}
-          subthreads={activeSubthreads}
+          onDetach={() => detachRoom(activeRoomId())}
+          onUpdate={upsertRoom}
+          onPatch={async (id, patch) => {
+            const rm = rooms().find((r) => r.id === id);
+            if (!rm) return;
+            if (connected()) upsertRoom(await patchRoom(id, patch));
+            else upsertRoom({
+              ...rm, ...patch,
+              members: patch.steward_id === undefined ? rm.members :
+                rm.members.map((m) => ({ ...m, is_steward: m.id === patch.steward_id })),
+            });
+          }}
+          onChangeTeam={async (mode) => {
+            const rm = activeRoom();
+            if (!rm) return;
+            if (connected()) upsertRoom(await setTeamMode(rm.id, mode));
+            else upsertRoom({ ...rm, team_mode: mode });
+          }}
+          memberMood={memberLiveMood}
+          onSaveWorkspace={async (id, dir) => {
+            const updated = await updateWorkspace(id, dir);
+            rooms.update((list) => list.map((r) => (r.id === id ? updated : r)));
+          }}
+          rooms={rooms} relatedRooms={relatedRooms}
           onClose={() => drawerOpen.set(false)}
           onInvite={() => {
             pickerMode.set("invite");
             pickerOpen.set(true);
           }}
           onEditMember={(m) => editingMember.set(m)}
-          onOpenSubthread={(id) => selectRoom(id)}
-          onSpawnSubthread={(m) => void handleSpawnSubthread(m)}
+          onOpenRoom={(id) => selectRoom(id)}
+          onAddress={(m) => { drawerOpen.set(false); chooseMember(m.id, false); }}
         />
+      ) : null}
+      </View>
+      </View>
+
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </ResizablePanel>
+      </ResizablePanelGroup>
+      {terminalView(true)}
+      <AttachmentViewer viewer={fileViewer} />
+      {choosePane() && tiles().length ? <ConversationPicker mode="tile" room={activeRoom} rooms={rooms}
+        selected={tileIds} onChoose={(id) => toggleTile(id)} onClose={() => choosePane.set(false)} /> : null}
+
+      {citation() ? (
+        <ChatReference message={citation()!} rooms={rooms()} shown={tileIds()}
+          fork={connected() && citation()?.room_id === activeRoomId() && citation()?.author_kind === "bot" ? forkConversation : undefined}
+          add={citeInChat} close={() => citation.set(null)} />
+      ) : null}
+
+      {switcherOpen() ? (
+        <Switcher rooms={rooms} current={activeRoom} revision={terminals.revision}
+          close={() => switcherOpen.set(false)} inbox={showInbox} answer={(r)=>r.approval_count?showInbox():visitRun(r)} terminal={visitTerminal}
+          visit={visitRoom}
+          check={id => {
+            if (activeView() !== "chat" || (tiles().length && !tileIds().includes(id))) selectRoom(id);
+            else if (tileIds().includes(id)) board.latest(id);
+            void notes.act(id, "check");
+          }}
+          history={() => { selectRoom(activeRoomId()); openTaskPanel(); }}
+          shells={() => showTerminal(activeRoomId())} />
+      ) : null}
+      {inboxOpen() ? (
+        <InboxDialog onQuote={addDiff} rooms={rooms} inbox={inbox} onOutcome={visitOutcome}
+          terminalRevision={terminals.revision}
+          onTerminal={visitTerminal}
+          onClose={() => inboxOpen.set(false)} onVisit={visitRun}
+          onPeek={openPeek} onDetach={detachRoom} />
       ) : null}
 
       {/* Create / Edit Reusable Agent Modal */}
       <AgentFormDialog
         open={agentFormOpen}
         editing={editingAgent}
+        initialTab={agentFormTab}
         catalog={catalog}
-        onClose={() => agentFormOpen.set(false)}
-        onRefreshCatalog={() => void handleRefreshCatalog()}
-        onSubmit={(data, id) => void handleSaveAgent(data, id)}
-        onDelete={(id) => void handleDeleteAgent(id)}
+        onClose={() => {
+          agentFormTab.set("basic");
+          pickCreatedAgent = undefined;
+          agentFormOpen.set(false);
+        }}
+        onRefreshCatalog={handleRefreshCatalog}
+        onSubmit={handleSaveAgent}
       />
 
-      {/* Centered 2-column Picker over USER-CREATED Agents */}
       <PickerDialog
-        open={pickerOpen}
+        open={() => pickerOpen() && !agentFormOpen()}
         mode={pickerMode}
         agents={agents}
         existingAgentIds={existingAgentIds}
         onClose={() => pickerOpen.set(false)}
-        onCreateAgent={() => {
+        onCreateAgent={(pick) => {
+          pickCreatedAgent = pick;
           editingAgent.set(null);
+          agentFormTab.set("basic");
           agentFormOpen.set(true);
         }}
-        onConfirm={(title, picked) => void handleConfirmPicker(title, picked)}
+        onConfirm={handleConfirmPicker}
       />
 
       {/* Centered Member Profile Modal */}
       <MemberModal
         member={editingMember}
-        canMakeSteward={() => (activeRoom()?.members.length ?? 0) > 1 && !activeRoom()?.parent_id}
+        onRefreshCatalog={handleRefreshCatalog}
+        canMakeSteward={() => (activeRoom()?.members.length ?? 0) > 1}
         catalog={catalog}
         onClose={() => editingMember.set(null)}
-        onSave={(mid, patch) => void handleSaveMemberPatch(mid, patch)}
+        onSave={handleSaveMemberPatch}
+      />
+
+      {/* Centered Workspace Directory Picker Modal */}
+      <WorkspaceDialog
+        open={workspaceOpen}
+        room={activeRoom}
+        connected={connected}
+        onClose={() => workspaceOpen.set(false)}
+        onSave={async (id, dir) => {
+          const updated = await updateWorkspace(id, dir);
+          rooms.update((list) => list.map((r) => (r.id === id ? updated : r)));
+        }}
       />
 
       {/* Centered Model Providers & Local CLI Settings Modal */}
@@ -1424,6 +2263,21 @@ export function App() {
         onClose={() => settingsOpen.set(false)}
         onSaveConfig={handleSaveConfig}
       />
+    </View>
+    {storage() || (reconnecting() && hideSidebar()) ? (
+      <View class="shrink-0 flex-row items-center px-5 py-2 gap-3 bg-amber-500/15 border-t border-amber-500/40">
+        <Text class="text-xs font-medium flex-1 text-foreground">
+          {storage() === "unreadable" ? word("readFailure") : storage() === "pending"
+            ? word(retryFailed() ? "saveFailed" : "unsaved") : word("reconnect")}
+        </Text>
+        {storage() === "pending" ? (
+          <View role="button" onPress={() => void retryHistory()} accessibilityLabel={word("retrySave")}
+            class="px-3 py-1.5 rounded-lg bg-primary active:bg-primary/80">
+            <Text class="text-xs font-medium text-primary-foreground">{saving() ? "…" : word("retrySave")}</Text>
+          </View>
+        ) : null}
+      </View>
+    ) : null}
     </View>
   );
 }

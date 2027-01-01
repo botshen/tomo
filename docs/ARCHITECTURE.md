@@ -1,40 +1,119 @@
-# Tomo Architecture (v0.2)
+# Tomo 0.6 架构
 
-Tomo unifies **direct chats**, **multi-bot groups**, and **agent-spawned sub-threads** into a single **Session Tree** owned by a lightweight Go daemon (`tomod`), rendered by a pure-TSX Native Shell (`nsh v0.12`) client, and controllable from any agent or shell via the `tomo` CLI.
+Tomo 由 NSH 原生桌面应用、`tomo` 命令行和 Go 服务 `tomod` 组成。会话和执行状态由服务持有。窗口可以随开随关，也能同时查看一棵任务树的不同部分。
 
 ```text
-+------------------------------------------------------------------+
-|  Tomo Client (app/ · Pure TSX + Tailwind on NSH v0.12)           |
-|  Left Session Tree (Groups + Indented Child Sub-threads)         |
-|  Center IM Timeline (Bubbles + Live Sub-thread Cards + tok/s)    |
-+-------------------------------+----------------------------------+
-                                | HTTP JSON + SSE Events
-                                v
-+------------------------------------------------------------------+
-|  tomod Daemon (core/ · Single Go Binary)                         |
-|  ├── Unified Session Tree : Direct / Group / Child Sub-thread    |
-|  ├── Parallel Fan-Out     : @all / @mention concurrent waves     |
-|  ├── Cross-Agent Control  : `tomo` CLI (ls/spawn/send/wait/read) |
-|  ├── Pluggable Runners    : Codex / Claude / Pi / Agy / OpenAI   |
-|  └── Local Config & State : ~/.tomo/{config,state}.json          |
-+------------------------------------------------------------------+
+ 原生应用 (app/)                     tomo CLI / stdio MCP
+ 聊天、任务树、协作中心、PTY             用户命令或当前步骤授权
+        │ HTTP + SSE                       │ HTTP
+        └──────────────┬───────────────────┘
+                 tomod (core/)
+         ┌─────────────┼───────────────┐
+      room.Service   terminal.Manager   drafts
+       │      │          PTY            Git 副本与 diff
+   state.json │
+         runtime.MultiRunner
+    Codex · Pi · Claude · ACP · OpenAI · Ollama
 ```
 
-## Unified Session Tree (Group + Sub-threads = Nested Direct Chats)
+## 双层关系
 
-- Every conversation in Tomo is a `Room` (`kind`: `direct` | `group` | `subthread`) with an optional `parent_id`.
-- A **Group Chat** belongs to its **Steward** (main coordinator) on the primary timeline.
-- Whenever the Steward (via `tomo spawn`) or the user (via `⚡ Spawn Thread`) delegates work to another Agent, Tomo creates a **child sub-thread** (`parent_id = <group_id>`)—an independent single-agent direct chat with its own context, thinking trace, and Soul—and embeds a live **Sub-thread Card** into the parent group.
-- Users can click any Sub-thread Card or indented sidebar row to inspect or chime into that Agent's direct chat, then jump right back to the parent group without cluttering the main timeline.
+`internal/model/types.go` 定义持久化对话。`Room.ParentID` 记录会话的创建来源，用于定位、复用和查找可邀请的成员。会话地位相同。`Temporary` 标记新建的临时分工，`sidebarSections` 在任务结束且没有待办、草稿、打开的窗口、终端、关联或编程副本时将其折叠。从旧存档迁移时只标记来源明确的分工。`StewardID` 兼容现有存档，仅表示可选的默认收件人，没有额外工具权限。`Message.ID` 保持每条消息的身份。`Reference` 保存源会话 ID、消息 ID、作者和截取文字，在分支建立时冻结。引用不含工具凭据、隐藏思考、未送达输入或流式草稿。详见 `internal/room/context.go`。
 
-## Cross-Agent Wake CLI (`tomo`)
+`internal/model/collaboration.go` 描述一次执行。`Run.RootID` 把同一任务的所有分支关联起来，`ParentID` 指向发起任务，`Children` 记录历次分工。`Dependencies` 按任务 ID 表达结果依赖。`CallerRoomID` 和 `CallerAlias` 保存本轮实际发起会话与成员。每项分工都以 `RunID` 匹配发起会话里的一条卡片消息，同一批的相邻卡片在界面上合并。复用会话或切换默认成员不会改写其他轮次的卡片。
 
-When `tomod` invokes a local CLI agent (`codex`, `claude`, `pi`, `agy`), it injects `TOMO_API_URL`, `TOMO_SESSION_ID`, `TOMO_PARENT_ID`, and places `tomo` on `PATH`:
+一个 `Run` 可经历多次 `Step`。每次模型调用对应独立的机器人消息。`RunSummary` 是侧栏和协作中心需要的活动摘要。`execution` 只存在于内存，持有当前模型取消函数、消息队列、工具授权和正在等待的子任务集合。`TerminalJob` 持久化 ID、标题、状态和退出码，不保存命令或原始终端屏幕。
+
+## 调度
+
+1. 桌面端优先解析正文点名，有效时清除单次选择。服务端 `Submit` 优先按指定任务路由，其余按正文点名、显式收件人、唯一活动成员、最近一次单独交谈的成员、默认接话人依次选择。`FollowMemberID` 和 `FollowRunID` 只在用户消息被接收或对应任务换人时更新。冷启动时，在有界历史内保留前一轮的可见问答。单成员会话可直接发送。多人会话未能确定收件人时返回错误。桌面端使用 `steer` 直接发给对应成员。空闲成员启动任务，运行中的成员接收补充。CLI 和 API 仍支持 `queue`。多目标消息的 `Deliveries` 分别记录每个目标。`Reply` 按任务 ID 和步骤校验，避免旧窗口回答下一轮问题。
+2. 同一会话内不同成员可各自发起分工。`prepareLocked` 在任何会话被创建之前验证整批成员范围、工作目录、复用条件、上下文、限额和依赖环。`dispatchLocked` 创建或复用会话，建立卡片并启动没有前置依赖的分工。`review` 允许先独立分析，再带着同伴结果进行第二次复核。
+3. `scheduleLocked` 在写入占位消息前冻结本次输入。`execute` 在锁外申请全局执行位，单次模型步骤在五分钟无输出和工具活动或累计三十分钟时超时。`stepContext` 分开处理这两种原因以及主动取消。默认最多八个模型调用同时运行。模型流、PTY 和 Git 命令分别由对应适配器处理。
+4. `finishStep` 检查任务和消息 ID，拒绝过期输出。`advanceLocked` 依次检查人工答复、待批准命令、当前批次、终端作业和任务依赖。等待不会占用模型执行位。即使分工在发起者交还本轮前就结束，也要等发起者结束本轮才会接续。
+5. `completeLocked` 在同一把锁内通知父任务和依赖方。自动接续会携带原目标、阶段进展、消息、更改要求以及每个分支的成功或失败结果。`auto_resume: false` 在本批结束后保留结果，除非用户补充或有明确的同伴问答需要交付。`Stop` 取消当前任务与其后代，`Resume` 创建带 `ResumedFrom` 的新记录，不重放命令。未回答的问题可直接重新挂起等待用户。
+
+同一批分工尚未返回时，`assignmentKey` 标记已接受的任务。中途补充要求后，模型再次提交相同任务会拿到原有任务编号。改变标题或展示方式不会再扣额度。结果交还后释放记录，后续可重新发起。`attachNotesLocked` 在分配到执行位后确认补充消息。排队时收到的修正加入同一步，已嵌入本轮提示的消息不再重复拼进历史。中断时仅传递公开进度和已输出的正文。
+
+## 交接与恢复
+
+- `handoff.go` 在原任务上切换执行者，只有活动会话里的成员和新分工获准邀请的同伴可接手。先结束原执行步骤并撤销授权，再把目标、公开进度、已送达的补充和已有返回结果交给新成员。正在等待用户、审批、命令、同伴答复或复核的任务不能换人。
+- `activity.go` 把每个任务最近 64 条公开事件放入同一个持久化快照，列表只同步摘要和序号。`tomo trace` 可查记录。执行记录不保存工具参数和终端正文。活跃任务两分钟没有新进度时，由桌面端显示提示，不因此自动中止。
+- `recovery.go` 区分同一任务内部的有限补试和显式恢复。前者只允许符合条件的只读步骤，后者创建带 `retry_of` 的只读任务并保留成功项。切换执行者或重试都不会扩大项目授权。进程内记录已收命令用于交接去重，跨进程不重放命令。
+- `verify.go` 给复核者独立的只读上下文。每一轮都检查引用，必要时将证据交回作者修订，默认一次，最多两次。复验会建立新上下文，完成前发起者保留等待状态。源码核对在服务锁外比较 Git 工作区前后状态并核实指定行。只核对可见文件和可引用的字面内容，不证明语义正确。命令模式核对已有作业，禁止自动修订或执行命令。
+
+`resolution.go` 按 `retry_of`、`replaced_by` 和 `resumed_from` 追踪确认过的恢复关系，保留原始状态。任务详情和最近结果共用 `outcomeCounts` 统计仍需处理的分工与命令。不能用无关的新回复证明旧任务已经完成。
+
+## 关联与权限
+
+`internal/room/sessions.go` 在发现和复用时执行相同的检查。本机用户可以通过 `PATCH /api/rooms/{id}/links` 双向关联同一工作目录下允许协作的空闲会话。关闭自主协作或更换目录会删除双向关系。`tomo_tasks` 的 `sessions` 操作只列出可复用的会话标识、标题、成员和忙碌状态。
+
+关联会话复用原有历史，不导入额外的消息快照。接手分工后，任务可以继续委派给双方获准的团队交集，不能沿关联链扩展权限。临时接手的会话不会把自己的权限授予传入的任务。只有来源和目标都在同一已授权目录且均允许共享时，协作者才能使用该项目共用的工具。任务深度和共享额度按当前 `Run.RootID` 计算，创建来源的层数不计入深度。
+
+`PATCH /api/rooms/{id}/project-access` 需要本机交互请求、当前保存的绝对目录和明确的布尔值。项目仍有任务时不切换策略。`project_access.go` 根据目录、来源和显式沙箱计算 `shared_tools`。项目权限与终端策略按工作目录保存，运行时重新计算每个会话的实际权限。工作目录是匹配授权的依据，不能限制工具访问的文件范围。独立副本使用自己的授权逻辑。
+
+## 工具和引擎
+
+| 工具 | 范围 |
+| --- | --- |
+| `tomo_delegate` | 当前可见团队中的一个或多个身份，支持同人多路、依赖、复核、复用、窗口选择和 `auto_resume`，只读分工可用 `read_only` 和 `fallback` 指定备用成员 |
+| `tomo_send` | 同一任务树中的活动成员。只有发起者能立即纠正自己发起的工作。跨分支、跨层级的成员可等待单独答复。合并子任务回收、静态依赖和问答等待关系判环。独立复核隔离，等待方只能收到明确答复或对方结束的提示 |
+| `tomo_tasks` | 列出当前任务树或可复用的会话。只能检查、停止或展示自己发起的分工及其后续任务。`continuation` 可修改自己待返回批次的接续策略，`results` 可取回同一成员在本会话中直接发起的已结束批次结果，`update` 读取本任务已收到的用户补充 |
+| `tomo_checkpoint` | 记录当前任务的公开进度和下一步 |
+| `tomo_handoff` | 交出当前工作或指定自己发起的分工，也可在用户点名时用 `from` 接手同一会话里更早的任务 |
+| `tomo_retry` | 仅重新安排自己的失败分工或同会话同成员上一批中断的工作，支持 `run_id: "last"` |
+| `tomo_verify` | 用 `start` 选择另一位成员，可用 `title` 命名复核主题。复核者用 `report` 返回结论和依据，原文、源码和命令分别用 `answer`、`source`、`job` |
+| `tomo_ask_user` | 暂停当前任务。只接受提问之后定向发给本任务的用户回复 |
+| `tomo_terminal` | 获得本地用户授权的任务，限本任务自己创建的 PTY |
+
+`internal/runtime/team.go` 统一提供工具定义和说明。调度时会冻结当前会话可用的引用，引用编号只指向本轮可提供的消息。AI 委派时逐项指定空白、选定引用或相关历史。旧工具调用省略选择时按空白处理，手工 API 与 CLI 仍默认使用相关历史。回执的 `context_mode` 和 `context_count` 记录实际导入的范围和条数，复用已有会话返回 `existing` 和 0，保留其原有历史。自主委派不能通过指定编号读取别的会话、更晚的消息或长文本被截去的部分。Codex 使用 app-server 动态工具与 `turn/steer`，Pi 使用临时扩展，Claude Code 和 Antigravity 使用相邻的 `tomo mcp` 进程。OpenAI 兼容接口和 Ollama 分别解析 SSE 和 NDJSON 工具调用。工具兼容性取决于具体引擎和模型。CLI 和 HTTP API 也可以直接发起结构化分工。
+
+本地工具桥通过 `POST /api/agent/tools` 接收授权。服务根据当前运行中的执行步骤查找调用者，验证身份、预算和任务范围。普通本机命令不使用此授权。自定义 ACP 只接受 `acp.d` 中登记的程序与模型组合。每次登记有新的标识，程序路径和参数不从 HTTP 请求、群成员或任务读入。每轮独立进程，使用 ACP v1 初始化、会话配置与标准输入输出 MCP，退出后由 Tomo 历史恢复上下文。内置 Antigravity 在同一进程内并行运行多个 ACP 会话。每个会话有独立的 MCP 服务名，避免重名后引擎自动改名，导致只读分工误拒协作工具。权限检查逐项匹配当前会话的服务名和本轮允许的工具名。复用会话时，只有正在运行的成员步骤能重新绑定对应的 MCP 会话。工具凭据不进入模型提示、聊天记录、磁盘快照和 SSE。
+
+## 聊天附件
+
+`createAttachmentDrafts` 按会话保留待发原生 `File`。桌面端在原消息和问题答复接口上发送一次 `multipart/form-data` 请求，包含 `message` JSON 字段及若干 `file` 部件。纯文字仍用 JSON。上传和 `GET /api/rooms/{id}/messages/{mid}/attachments/{aid}` 要求本机桌面标记。下载按三项标识核对所属关系，`preview=1` 只返回缩略 PNG。
+
+`internal/attachment` 校验数量、字节和图片尺寸，以随机标识保存快照。服务不接受上传路径。图片解码、生成预览和文件读取都在房间锁外进行。拒绝消息会清理本批快照。状态文件和 SSE 只包含元数据。每步模型请求只加载本轮获准使用的文件。图片走各引擎的图片输入，文本片段按总量截断，HTTP 模型不接收本地路径。
+
+`tomo_delegate` 的 `attachments` 只接受当前步骤收到的 `file_id` 子集，发往新建的分工会话。任务转交消息保留所选附件引用。普通引用、会话关联、同伴传话和工具授权不授予任意文件访问。
+
+## 对话提醒
+
+`internal/room/observer.go` 在会话内最后一项工作结束后结算一次用户输入。后台检查走独立的单并发队列，每次调用限时 60 秒。用户继续发言、切换项目或模型、退出服务都会取消相应的检查。任务和检查分别管理，过期结果不能覆盖新卡片。改写和反馈还核对当前卡片 ID。
+
+`internal/observer` 只取同一成员、模型、接口和工作目录的可见内容，最多 48 行、16,000 个正文字符。先过滤常见凭据，长答复的开头和结尾分行提交，超过 64 KiB 时只处理前缀。模型需返回可在同一行定位的原文。曾触发提醒的可见行带一个布尔标志，避免重复提出相同问题。只有本地保存消息 ID，跨会话去重只使用摘要值。`internal/runtime/observe.go` 独立创建临时工作目录和模型请求，不复用正常会话或注入 Tomo 工具授权。HTTP 接口更改地址时旧检查失效。第三方 CLI 自身的行为取决于本机安装及配置。
+
+`GET/POST /api/rooms/{id}/observer` 仅面向本机交互客户端。SSE 用 `observer_rooms` 和 `observer_changed` 通知相关窗口拉取当前状态。提醒正文不进入消息流、任务工具或搜索索引。`app/src/observer.ts` 负责本地命令、原文定位和可编辑的讨论引用。
+
+## API 与桌面同步
+
+- `/api/rooms` 管理会话，`/api/rooms/{id}/delegate` 发起一批任务，`/context` 查询引用，`/open` 发布单个或一组视图的打开请求。`/api/runs` 支持按房间、根任务和活动状态筛选。右侧任务列表通过 `?room_id=…&view=history` 读取该会话的轻量历史，选中后再用 `?root_id=…` 读取这次协作的完整任务树。针对单个任务有 `wait`、`result`、`reply`、`steer`、`stop`、`resume` 及修改接续策略的接口。
+- 桌面应用通过一条 `GET /api/events` SSE 订阅侧栏和当前打开的若干对话。注册和首个 `snapshot` 在同一把锁内完成。`room_updated` 更新摘要，`message_upsert` 按 ID 替换或追加，`open_room`、`open_rooms` 和 `terminal_changed` 协调窗口。关闭额外视图后取消对应历史订阅。
+- `internal/room/stream.go` 在 Go 中累计全部增量，首段正文立即推送，后续可替换快照按 50 毫秒的间隔合并。停顿时发送尾段，最终结果、中断、提问与授权事件不等下一帧。计时器与任务及消息 ID 绑定，接续时不会回放旧帧。
+- 聊天列表复用稳定的消息组件，状态动效只有短暂过渡。窗口不可见时暂停等待计时。缓存保留当前视图与最近 8 个会话，未确认的发送、本地演示和错误另行保留。草稿保存在独立的会话状态中。详见[性能测试](PERFORMANCE.md)。
+- 流中断后客户端先使用 HTTP 快照恢复，再以退避间隔重连。`app/src/chatFsm.ts` 协调 HTTP 应答与早到的推送。`app/src/draftRouting.ts` 让各视图共享单次收件人。`app/src/panelLayout.ts` 保存原生分栏控件的用户宽度和分栏比例。`app/src/tileBoard.ts` 只恢复用户固定的布局和仍存在的会话。旧布局仍按原来的来源范围校验。
+- `/api/outcomes` 按根任务合并所有分工和命令的状态，提供有长度上限的结果预览。`/api/search` 只检索可引用正文。`/api/approvals` 读取内存中的待确认命令。项目权限、会话关联、终端、审批、搜索、编程副本和 Codex 沙箱设置要求本地原生客户端标记及回环请求。标记用于区分客户端，不构成本机身份验证。服务面向可信的单用户本机环境。
+
+## 终端与编程副本
+
+`internal/terminal` 在 macOS、Linux 使用 `creack/pty` 和 `x/sys`。每个终端拥有独立的输入队列和有界 UTF-8 缓冲，最多 16 路、每路 512 KiB。客户端按字节游标读取更新，重新连接时补齐输出。运行中的终端关闭视图后仍可重新接入。交互式终端和有限时长的单次作业分别处理，只有由模型发起的 `exec` 作业会自动通知任务调度器。
+
+`internal/room/approvals.go` 将逐条审批绑定到命令、工作目录、任务和一次性 ID。未获准前不创建进程。批准、拒绝、撤权或停止都会消费待办。重新启动服务不会重放之前的命令。
+
+`internal/drafts` 从已固定的本机 Git 提交建立独立检出目录。副本拥有独立 Git 元数据，不复制原工作区未提交文件。通过临时索引生成包含新增文件的补丁。副本准备失败时任务报错，不回落到原项目。授权关闭后不能靠复用会话重获写权限。
+
+## 持久化与恢复
+
+默认数据目录为 `~/.tomo`，可用 `TOMO_DATA_DIR` 指定隔离目录。`config.json` 和 `agents.json` 分别保存本机设置与智能体名册。`state.json` 保存会话、消息、引用、任务和等待检查点。`internal/room/persistence.go` 将状态写入私有临时文件、同步并原子替换。若写入失败，桌面端可以重试保存当前内存状态。若原状态无法读取，禁止通过 API 改写，避免空数据覆盖原记录。
+
+`internal/room/checkpoint.go` 只恢复结构完整、没有正在运行的模型或命令、且最终停在人工问题上的任务树。未结束的其他执行会标记中断。恢复检查点不会调用提供商。终端屏幕、待批准命令、会话级临时终端授权和副本授权不会跨服务重启自动恢复。已保存的项目策略仍然有效，等待用户的任务恢复时仅可使用原权限和项目当前权限的交集。编程副本文件仍在磁盘。
+
+## 验证
 
 ```sh
-tomo ls --json
-tomo spawn --parent "$TOMO_SESSION_ID" --member claude-sonnet --title "API Review" --prompt "Review server.go" --wait
-tomo send <session_id> "follow-up question" --wait
-tomo read <session_id> --limit 5
-tomo post <parent_room_id> "Review complete: 2 suggestions..."
+(cd core && go test -race -shuffle=on ./... && go vet ./...)
+(cd core && go test -run TestCLIWorkflow ./cmd/tomo)
+(cd app && nsh check . && nsh test .)
 ```
+
+命令行集成测试会编译真实 CLI，连接临时 HTTP 服务，验证分工、提问、复核、命令退出码与结果。测试还会启动本机 ACP 协议替身，使用真正的 MCP 子进程检查两路派发、授权范围和汇合。模型使用离线测试适配器，所有数据在独立临时目录中。实际模型和桌面交互需要另行验收。

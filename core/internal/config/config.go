@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
+	"tomo.dev/core/internal/localfile"
 	"tomo.dev/core/internal/model"
 )
 
@@ -30,7 +32,10 @@ func (s *Store) Get() model.LocalConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := s.cfg
-	out.OpenAIEndpoints = append([]model.OpenAIEndpoint(nil), s.cfg.OpenAIEndpoints...)
+	out.OpenAIEndpoints = slices.Clone(s.cfg.OpenAIEndpoints)
+	for i := range out.OpenAIEndpoints {
+		out.OpenAIEndpoints[i].Models = slices.Clone(out.OpenAIEndpoints[i].Models)
+	}
 	return out
 }
 
@@ -67,18 +72,11 @@ func (s *Store) Save(next model.LocalConfig) error {
 		cleaned = append(cleaned, ep)
 	}
 	next.OpenAIEndpoints = cleaned
+	if err := localfile.WriteJSON(s.dataDir, "config.json", next, "  "); err != nil {
+		return err
+	}
 	s.cfg = next
-	if s.dataDir == "" {
-		return nil
-	}
-	if err := os.MkdirAll(s.dataDir, 0o755); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(s.dataDir, "config.json"), raw, 0o600)
+	return nil
 }
 
 func (s *Store) FindOpenAIEndpoint(id string) (model.OpenAIEndpoint, bool) {
@@ -86,11 +84,14 @@ func (s *Store) FindOpenAIEndpoint(id string) (model.OpenAIEndpoint, bool) {
 	defer s.mu.RUnlock()
 	for _, ep := range s.cfg.OpenAIEndpoints {
 		if ep.ID == id {
+			ep.Models = slices.Clone(ep.Models)
 			return ep, true
 		}
 	}
 	if len(s.cfg.OpenAIEndpoints) > 0 && id == "" {
-		return s.cfg.OpenAIEndpoints[0], true
+		ep := s.cfg.OpenAIEndpoints[0]
+		ep.Models = slices.Clone(ep.Models)
+		return ep, true
 	}
 	return model.OpenAIEndpoint{}, false
 }
