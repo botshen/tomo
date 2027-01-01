@@ -13,12 +13,17 @@ test("starts with zero built-in agents/rooms, lets user create agents, then addr
   expect(app.shows("选择成员")).toBe(true);
   expect(app.shows("创建智能体")).toBe(false);
   // 2. Open Agents roster and create second agent (Gemini Neon)
+  expect(app.shows("智能体")).toBe(false);
+  expect(app.shows("模型服务")).toBe(false);
+  await app.press("全局设置");
   await app.press("智能体");
   expect(app.texts()).toContain("团队成员 · 1");
   await app.press("+ 新建智能体");
   await app.press("Antigravity (agy)");
   await app.press("创建");
   expect(app.texts()).toContain("团队成员 · 2");
+
+  await app.press("关闭设置");
 
   // 3. Create group from the two user-created agents
   await app.press("新建会话");
@@ -39,15 +44,17 @@ test("starts with zero built-in agents/rooms, lets user create agents, then addr
   expect(app.texts()).toContain("gemini-4-neon");
 
   // 5. Clicking dimmed backdrop dismisses open modals
+  await app.press("全局设置");
   await app.press("模型服务");
-  expect(app.texts()).toContain("模型服务与本机运行时");
+  expect(app.shows("添加模型来源")).toBe(true);
   // Click outside the modal and below the native window controls.
   await app.press("id:dialog-backdrop", { position: { x: 26, y: 125 } });
-  await app.waitUntil(() => !app.shows("模型服务与本机运行时"));
-  expect(app.texts()).not.toContain("模型服务与本机运行时");
+  await app.waitUntil(() => !app.shows("id:global-settings"));
+  expect(app.shows("模型服务")).toBe(false);
 
   // 6. Toggle language to English
-  await app.press("Switch Language");
+  await app.press("全局设置");
+  await app.press("English");
   expect(app.texts()).toContain("Agents");
 });
 

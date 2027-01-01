@@ -72,6 +72,20 @@ func (s *Store) Save(next model.LocalConfig) error {
 		cleaned = append(cleaned, ep)
 	}
 	next.OpenAIEndpoints = cleaned
+	return s.persistLocked(next)
+}
+
+// SetLocale updates the latest configuration in place. No provider values
+// from an older view of the settings are read back from the client.
+func (s *Store) SetLocale(locale string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg
+	next.Locale = locale
+	return s.persistLocked(next)
+}
+
+func (s *Store) persistLocked(next model.LocalConfig) error {
 	if err := localfile.WriteJSON(s.dataDir, "config.json", next, "  "); err != nil {
 		return err
 	}

@@ -19,12 +19,14 @@ import {
   fetchAgents,
   fetchCatalog,
   fetchConfig,
+  fetchRuntimes,
   fetchHealth,
   retrySave,
   subscribeRoom,
   inviteMembers,
   refreshCatalog,
   saveConfig,
+  saveLocale,
   sendMessage,
   spawnSubthread,
   updateAgent,
@@ -47,7 +49,6 @@ import { windowMessages } from "./src/ui/motion";
 import { focusMainWindow, openAuxiliary, type WindowOrigin } from "./src/ui/windowFocus";
 import { transcriptFrames } from "./src/ui/transcriptFrames";
 import { ActionMenu, ToolbarAction, hint } from "./src/ui/Actions";
-import { AgentFace } from "./src/components/AgentIdentity";
 import {
   continuousSurface,
   glassMainAction,
@@ -55,13 +56,12 @@ import {
   isDarkAppearance,
   paneComposer,
 } from "./src/ui/glass";
-import { AgentDirectory } from "./src/components/AgentDirectory";
-import { AgentFormDialog } from "./src/components/AgentFormDialog";
+import { settingsShortcut } from "./src/components/GeneralSettings";
 import { Avatar, ConversationAvatar } from "./src/components/Avatar";
 import { ProjectScope, shortWorkDir } from "./src/components/ProjectScope";
 import { Home } from "./src/components/Home";
 import { HOME_DRAFT, homeDraft } from "./src/home";
-import { AppearanceMenu, restoreAppearance } from "./src/ui/Appearance";
+import { restoreAppearance } from "./src/ui/Appearance";
 import { Drawer } from "./src/components/Drawer";
 import { MemberModal } from "./src/components/MemberModal";
 import { DeliveryReceipt } from "./src/components/DeliveryReceipt";
@@ -171,6 +171,17 @@ export function App() {
   const catalog = signal<CatalogItem[]>(FALLBACK_CATALOG);
   const clis = signal<CLIStatus[]>([]);
   let loadedConfig = false;
+  let separateLocale = false;
+  let configRevision = 0;
+  let catalogRequest = 0;
+  let appliedCatalog = 0;
+  // Discovery may finish seconds after a provider was saved. Only a newer
+  // successful request may replace the catalog already shown to the user.
+  const applyCatalog = (request: number, items: CatalogItem[]) => {
+    if (request <= appliedCatalog) return;
+    appliedCatalog = request;
+    catalog.set(items);
+  };
   const localConfig = signal<LocalConfig>({ locale: "zh", openai_endpoints: [] });
   const agents = signal<AgentProfile[]>([]);
   const rooms = signal<Room[]>([]);
@@ -182,7 +193,7 @@ export function App() {
   const browse = signal(false);
   const navOnly = computed(() => narrowWindow() && browse());
   effect(() => { if (!narrowWindow()) browse.set(false); });
-  const activeView = signal<"chat" | "agents" | "home">("chat");
+  const activeView = signal<"chat" | "home">("chat");
   const home = homeDraft(agents);
   const activeRoomId = signal<string>("");
   const roomStates = signal<Record<string, ChatRoomState>>({});
@@ -293,11 +304,8 @@ export function App() {
   const pickerOpen = signal(false);
   let pickCreatedAgent: ((id: string) => void) | undefined;
   const pickerMode = signal<"create" | "invite" | "home">("create");
-  const settingsOpen = signal(false);
+  const settingsEntry = signal<"general" | "new-agent" | null>(null);
   const workspaceOpen = signal(false);
-  const agentFormOpen = signal(false);
-  const agentFormTab = signal<"basic" | "look">("basic");
-  const editingAgent = signal<AgentProfile | null>(null);
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
   const pinnedToBottom = signal(true);
@@ -488,15 +496,18 @@ export function App() {
       agents.set(items);
       rosterLoaded.set(true);
     }));
+    const revision = configRevision;
     sync(fetchConfig, res => {
       if (res.clis) clis.set(res.clis);
-      if (res.config) {
+      if (res.config && revision === configRevision) {
         localConfig.set(res.config);
         loadedConfig = true;
+        separateLocale = !!res.locale_update;
         if (res.config.locale === "en" || res.config.locale === "zh") locale.set(res.config.locale);
       }
     });
-    sync(fetchCatalog, items => catalog.set(items));
+    const request = ++catalogRequest;
+    sync(fetchCatalog, items => applyCatalog(request, items));
     return () => {
       alive = false;
       for (const timer of timers) clearTimeout(timer);
@@ -720,8 +731,8 @@ export function App() {
     switcherOpen.set(false);
     inboxOpen.update((v) => !v);
   };
-  const anotherDialog = () => !!fileViewer.current() || !!citation() || settingsOpen() || workspaceOpen() ||
-    pickerOpen() || agentFormOpen() || !!editingMember();
+  const anotherDialog = () => !!fileViewer.current() || !!citation() || !!settingsEntry() || workspaceOpen() ||
+    pickerOpen() || !!editingMember();
   const switchView = () => {
     if (!connected() || anotherDialog()) return;
     focusMainWindow();
@@ -743,6 +754,16 @@ export function App() {
       activeView.set("home");
     });
   };
+  const openSettings = () => {
+    if (anotherDialog() || choosePane()) return;
+    focusMainWindow();
+    batch(() => {
+      switcherOpen.set(false);
+      inboxOpen.set(false);
+      settingsEntry.set("general");
+    });
+  };
+  keymap.bind(settingsShortcut, openSettings);
   keymap.bind("mod+shift+h", showHome);
   keymap.bind("mod+k", switchView);
   keymap.bind("mod+shift+i", () => { if (!anotherDialog()) showInbox(); });
@@ -961,11 +982,7 @@ export function App() {
     drawerOpen.update(v => !v);
   };
   const toggleTerminal = () => terminalOpen() ? terminalOpen.set(false) : showTerminal(activeRoomId());
-  const newAgent = () => {
-    editingAgent.set(null);
-    agentFormTab.set("basic");
-    agentFormOpen.set(true);
-  };
+  const newAgent = () => settingsEntry.set("new-agent");
   const newChat = () => {
     pickerMode.set("create");
     pickerOpen.set(true);
@@ -981,26 +998,32 @@ export function App() {
     savingConfig.set(true);
     try {
       const res = await saveConfig(next);
+      ++configRevision;
       localConfig.set(res.config);
-      catalog.set(res.items ?? []);
+      applyCatalog(++catalogRequest, res.items ?? []);
     } finally {
       savingConfig.set(false);
     }
   };
 
-  const toggleLocale = async () => {
-    if (savingConfig()) return;
-    const nextLocale = locale() === "zh" ? "en" : "zh";
-    locale.set(nextLocale);
+  const handleSaveLocale = async (next: NonNullable<LocalConfig["locale"]>) => {
+    // Dev can load a new frontend while the previous daemon is still working.
+    if (!separateLocale) return handleSaveConfig({ ...localConfig(), locale: next });
+    if (savingConfig()) throw new Error(tr().configUnavailable);
+    savingConfig.set(true);
     try {
-      await handleSaveConfig({ ...localConfig(), locale: nextLocale });
-    } catch {
-      warning.set(tr().localeNotSaved);
+      await saveLocale(next);
+      ++configRevision;
+      localConfig.update(cfg => ({ ...cfg, locale: next }));
+    } finally {
+      savingConfig.set(false);
     }
   };
 
   const handleRefreshCatalog = async () => {
-    if (connected()) catalog.set(await refreshCatalog());
+    if (!connected()) return;
+    const request = ++catalogRequest;
+    applyCatalog(request, await refreshCatalog());
   };
 
   const handleSaveAgent = async (
@@ -1426,28 +1449,6 @@ export function App() {
               ) : <Text class="text-[11px] font-mono text-muted-foreground">{keymap.label("mod+shift+i")}</Text>}
             </View>
           ) : null}
-          <View
-            role="button"
-            accessibilityLabel={tr().agentsNav}
-            onPress={() => { pendingRoom.set(""); browse.set(false); activeView.set("agents"); }}
-            style={continuousSurface(10)}
-            class={`flex-row items-center justify-between px-2.5 h-[34px] ${
-              activeView() === "agents"
-                ? "bg-sidebar-accent"
-                : "hover:bg-sidebar-accent/70 active:bg-sidebar-accent"
-            }`}
-          >
-            <View class="flex-row items-center gap-2">
-              <Icon name="agents" size={16} tone={activeView() === "agents" ? "foreground" : "muted"} />
-              <Text class="text-[13px] font-medium text-foreground">{tr().agentsNav}</Text>
-            </View>
-            <View class="flex-row items-center gap-0.5">
-              <Each of={agents().slice(0, 3)} key={(a) => a.id}>
-                {(agent) => <AgentFace agent={agent} size={20} />}
-              </Each>
-              {agents().length > 3 ? <Text class="ml-0.5 text-[11px] text-muted-foreground">+{agents().length - 3}</Text> : null}
-            </View>
-          </View>
         </View>
 
         <View class="shrink-0 mx-3 pt-3 pb-2 mt-1 border-t border-sidebar-border/80 flex-row items-center justify-between gap-1">
@@ -1643,31 +1644,13 @@ export function App() {
           </View>
         ) : null}
 
-        {/* Sidebar Footer: Compact Providers Settings + Language Switch */}
-        <View class="shrink-0 px-2.5 py-2 border-t border-sidebar-border/80 flex-row items-center justify-between gap-1.5">
-          <View
-            role="button"
-            accessibilityLabel={tr().providersNav}
-            onPress={() => settingsOpen.set(true)}
-            style={continuousSurface(8)}
-            class="flex-row items-center gap-2 h-8 px-2 hover:bg-sidebar-accent active:bg-foreground/10"
-          >
+        <View class="shrink-0 px-2.5 py-2 border-t border-sidebar-border/80">
+          <View role="button" accessibilityLabel={tr().settingsTitle} onPress={openSettings}
+            style={continuousSurface(10)}
+            class="flex-row items-center gap-2 h-[36px] px-2.5 hover:bg-sidebar-accent active:bg-foreground/10">
             <Icon name="settings" size={16} tone="muted" />
-            <Text class="text-[13px] font-medium text-foreground">{tr().providersNav}</Text>
-          </View>
-          <View class="flex-row gap-0.5 items-center">
-          <AppearanceMenu />
-          <View
-            role="button"
-            accessibilityLabel="Switch Language"
-            onPress={() => void toggleLocale()}
-            class="px-2 h-8 rounded-lg flex-row gap-1.5 items-center justify-center hover:bg-sidebar-accent active:bg-foreground/10"
-          >
-            <Icon name="globe" size={14} tone="muted" />
-            <Text class="text-xs font-medium text-muted-foreground">
-              {locale() === "zh" ? "EN" : "中文"}
-            </Text>
-          </View>
+            <Text class="flex-1 text-[13px] font-medium text-foreground">{tr().settingsTitle}</Text>
+            <Text class="text-[11px] font-mono text-muted-foreground">{keymap.label(settingsShortcut)}</Text>
           </View>
         </View>
       </View>
@@ -1677,21 +1660,7 @@ export function App() {
         <ResizablePanelGroup handleAccessibilityLabel={word("resizePanel")} handleClass={handleClass} handleThumbClass={thumbClass}>
           <ResizablePanel visible={!detailOnly()} minSize={narrowWindow() ? 0 : tileIds().length ? 710 : 395}
             onLayout={({bounds}) => chatWidth.set(bounds.size.width)}>
-      {activeView() === "agents" ? (
-        <AgentDirectory agents={agents}
-          onCreate={newAgent}
-          onEdit={(agent, tab) => {
-            editingAgent.set(agent);
-            agentFormTab.set(tab);
-            agentFormOpen.set(true);
-          }}
-          onDirect={(agent) => {
-            pickerMode.set("create");
-            return handleConfirmPicker(agent.name, [agent]);
-          }}
-          onDelete={handleDeleteAgent}
-        />
-      ) : (activeView() === "home" && !rosterLoaded() && !preview()) || opening() ? (
+      {(activeView() === "home" && !rosterLoaded() && !preview()) || opening() ? (
         <View class="flex-1 h-full py-2 pr-2">
           <View style={continuousSurface(18)} class="flex-1 bg-background border border-border/75 items-center justify-center">
             <Text class="text-[13px] text-muted-foreground">
@@ -2346,23 +2315,8 @@ export function App() {
           onPeek={openPeek} onDetach={detachRoom} />
       ) : null}
 
-      {/* Create / Edit Reusable Agent Modal */}
-      <AgentFormDialog
-        open={agentFormOpen}
-        editing={editingAgent}
-        initialTab={agentFormTab}
-        catalog={catalog}
-        onClose={() => {
-          agentFormTab.set("basic");
-          pickCreatedAgent = undefined;
-          agentFormOpen.set(false);
-        }}
-        onRefreshCatalog={handleRefreshCatalog}
-        onSubmit={handleSaveAgent}
-      />
-
       <PickerDialog
-        open={() => pickerOpen() && !agentFormOpen()}
+        open={() => pickerOpen() && !settingsEntry()}
         mode={pickerMode}
         initialSelection={() => home.people().map(agent => agent.id)}
         agents={agents}
@@ -2370,9 +2324,7 @@ export function App() {
         onClose={() => { pickerOpen.set(false); pickerMode.set("create"); }}
         onCreateAgent={(pick) => {
           pickCreatedAgent = pick;
-          editingAgent.set(null);
-          agentFormTab.set("basic");
-          agentFormOpen.set(true);
+          newAgent();
         }}
         onConfirm={handleConfirmPicker}
       />
@@ -2399,14 +2351,34 @@ export function App() {
         }}
       />
 
-      {/* Centered Model Providers & Local CLI Settings Modal */}
-      <SettingsDialog
-        open={settingsOpen}
-        clis={clis}
-        config={localConfig}
-        onClose={() => settingsOpen.set(false)}
-        onSaveConfig={handleSaveConfig}
-      />
+      {settingsEntry() ? (
+        <SettingsDialog
+          creating={settingsEntry() === "new-agent"}
+          connected={connected}
+          agents={agents}
+          catalog={catalog}
+          clis={clis}
+          config={localConfig}
+          saving={savingConfig}
+          onClose={() => {
+            pickCreatedAgent = undefined;
+            settingsEntry.set(null);
+          }}
+          onSaveConfig={handleSaveConfig}
+          onSaveLocale={handleSaveLocale}
+          onSaveAgent={handleSaveAgent}
+          onDeleteAgent={handleDeleteAgent}
+          onRefreshCatalog={handleRefreshCatalog}
+          onRefreshRuntimes={async () => {
+            const [runtimes] = await Promise.all([fetchRuntimes(), handleRefreshCatalog()]);
+            clis.set(runtimes);
+          }}
+          onDirect={(profile) => {
+            pickerMode.set("create");
+            return handleConfirmPicker(profile.name, [profile]);
+          }}
+        />
+      ) : null}
     </View>
     {storage() || (reconnecting() && hideSidebar()) ? (
       <View class="shrink-0 flex-row items-center px-5 py-2 gap-3 bg-amber-500/15 border-t border-amber-500/40">

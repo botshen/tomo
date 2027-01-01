@@ -175,9 +175,25 @@ func (s *Server) routes() {
 			cur = s.cfg.Get()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"config": cur,
-			"clis":   discover.ProbeCLIs(),
+			"config":        cur,
+			"clis":          discover.ProbeCLIs(),
+			"locale_update": s.cfg != nil,
 		})
+	})
+
+	s.mux.HandleFunc("PUT /api/config/locale", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Locale string `json:"locale"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Locale != "zh" && body.Locale != "en") {
+			writeErr(w, http.StatusBadRequest, "expected zh or en")
+			return
+		}
+		if s.cfg == nil || s.cfg.SetLocale(body.Locale) != nil {
+			writeErr(w, http.StatusInternalServerError, "could not save language")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"locale": body.Locale})
 	})
 
 	s.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
@@ -193,7 +209,8 @@ func (s *Server) routes() {
 			}
 			next = s.cfg.Get()
 		}
-		discover.InvalidateCache()
+		// Catalog always builds provider entries from next. Only explicit
+		// refreshes need to invalidate discovery of local CLI models.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"config": next,
 			"items":  s.catalog(next),

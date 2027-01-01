@@ -1908,6 +1908,7 @@ test("a clipboard representation can only match one selected file", async () => 
 test("agent directory filters, opens direct chats and only removes a confirmed profile", async () => {
   const app = await openGroup();
   await app.waitFor("任务记录");
+  await app.press("全局设置");
   await app.press("智能体");
   await app.type("搜索名称、模型或专长…", "nobody");
   expect(app.shows("没找到匹配的智能体")).toBe(true);
@@ -1928,13 +1929,14 @@ test("agent directory filters, opens direct chats and only removes a confirmed p
   await app.waitFor("团队成员 · 2");
   expect(removals().length).toBe(1);
   expect(removals()[0].url.endsWith("/agents/b")).toBe(true);
-  await app.press("root");
+  await app.press("关闭设置");
   expect(app.shows("星桥")).toBe(true);
 });
 
 test("failed provider saves keep the form without publishing a phantom provider", async () => {
   const app = await openGroup();
   await app.waitFor("任务记录");
+  await app.press("全局设置");
   await app.press("模型服务");
   await app.press("添加模型来源");
   await app.type("例如 DeepSeek 或 OpenRouter", "模拟来源");

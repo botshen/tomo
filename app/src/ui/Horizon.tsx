@@ -39,10 +39,9 @@ function observatory(c: Context, w: number, h: number, night: boolean) {
 
 // Draw just once per size and appearance. All paths use local coordinates.
 // There is no full-window filter, frame callback or bitmap cache to update.
-function scene(c: Context, w: number, h: number, night: boolean) {
+function scene(c: Context, w: number, h: number, night: boolean, paper = token("background").slice(0, 7)) {
   if (!w || !h) return;
   const x = w * 0.79, y = h * 0.28;
-  const paper = token("background").slice(0, 7);
   const sky = c.createLinearGradient(0, 0, 0, h);
   sky.addColorStop(0, night ? "#141B36" : "#CCD9F0");
   sky.addColorStop(0.32, night ? "#404769" : "#FAEBDD");
@@ -145,4 +144,45 @@ export function Horizon(props: { height: () => number }) {
     <Canvas style={{ width: "100%", height: props.height(), position: "absolute", top: 0, left: 0, pointerEvents: "none" }}
       draw={(c, size) => scene(c, size.width, size.height, colorScheme() === "dark")} />
   );
+}
+
+// Use the actual home artwork at a fixed scale so both appearances can be
+// compared without changing the live window or mounting extra copies of Home.
+export function AppearancePreview(props: { scheme: "system" | "light" | "dark" }) {
+  return <Canvas class="flex-1 w-full" style={{ pointerEvents: "none" }} draw={(c, {width, height}) => {
+    if (!width || !height) return;
+    const preview = (dark: boolean) => {
+      const surface = dark ? "#191B21" : "#FAFAFC";
+      c.save();
+      c.scale(width / 640, height / 350);
+      c.fillStyle = surface;
+      c.fillRect(0, 0, 640, 350);
+      scene(c, 640, 312, dark, surface);
+      c.fillStyle = dark ? "#343743" : "#FFFFFF";
+      c.strokeStyle = dark ? "#535766" : "#DADCE3";
+      c.lineWidth = 3;
+      c.beginPath();
+      c.roundRect(74, 231, 492, 80, 21);
+      c.fill();
+      c.stroke();
+      c.fillStyle = dark ? "#969BAE" : "#B6BAC8";
+      c.beginPath();
+      c.roundRect(98, 254, 158, 8, 4);
+      c.fill();
+      c.fillStyle = dark ? "#E4E5EE" : "#333642";
+      c.beginPath();
+      c.arc(533, 280, 16, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    };
+    preview(props.scheme === "dark");
+    if (props.scheme === "system") {
+      c.save();
+      c.beginPath();
+      c.rect(width / 2, 0, width / 2, height);
+      c.clip();
+      preview(true);
+      c.restore();
+    }
+  }} />;
 }

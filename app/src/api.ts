@@ -155,8 +155,19 @@ export async function refreshCatalog(): Promise<CatalogItem[]> {
   return data.items ?? [];
 }
 
-export async function fetchConfig(): Promise<{ config: LocalConfig; clis: CLIStatus[] }> {
-  return reqJSON<{ config: LocalConfig; clis: CLIStatus[] }>("/api/config");
+export async function fetchRuntimes(): Promise<CLIStatus[]> {
+  return (await reqJSON<{ clis: CLIStatus[] }>("/api/clis")).clis ?? [];
+}
+
+export async function fetchConfig() {
+  return reqJSON<{ config: LocalConfig; clis: CLIStatus[]; locale_update?: boolean }>("/api/config");
+}
+
+export function saveLocale(locale: NonNullable<LocalConfig["locale"]>) {
+  return reqJSON<{locale: string}>("/api/config/locale", {
+    method: "PUT",
+    body: JSON.stringify({ locale }),
+  });
 }
 
 export async function saveConfig(

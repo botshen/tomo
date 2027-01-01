@@ -10,7 +10,7 @@ import { continuousSurface } from "../ui/glass";
 import { Avatar } from "./Avatar";
 import { BotLookPicker } from "./BotLookPicker";
 
-interface AgentFormDialogProps {
+export interface AgentFormDialogProps {
   open: () => boolean;
   editing: () => AgentProfile | null;
   initialTab?: () => "basic" | "look";
@@ -50,7 +50,7 @@ function Choice(props: { label: string; detail?: string; on: boolean; choose: ()
 
 // Reusable profiles and chat-local settings share one editor. Changing the
 // runtime must never rename a member or reset a deliberately chosen portrait.
-export function AgentFormDialog(props: AgentFormDialogProps) {
+export function createAgentEditor(props: AgentFormDialogProps) {
   const tab = signal<"basic" | "look">("basic");
   const name = signal("");
   const engine = signal<EngineKind>("codex");
@@ -68,6 +68,8 @@ export function AgentFormDialog(props: AgentFormDialogProps) {
   let lookTouched = false;
   let session = 0;
   const submission = dialogSubmit(props.onClose);
+  const snapshot = () => JSON.stringify([name(), engine(), endpointId(), model(), effort(), soul(), avatarColor(), avatarGlyph()]);
+  let original = "";
   const title = () =>
     props.member
       ? tr().memberProfileTitle(props.editing()?.name ?? "")
@@ -139,6 +141,7 @@ export function AgentFormDialog(props: AgentFormDialogProps) {
         ? encodeBotGlyph(resolveBotLook(ed.avatar_glyph, ed.avatar_color, ed.name))
         : first?.avatar_glyph || "◉",
     );
+    original = untracked(snapshot);
   });
 
   const listed = () => props.catalog().some((c) => matchesEngine(c) && c.model === model());
@@ -180,12 +183,235 @@ export function AgentFormDialog(props: AgentFormDialogProps) {
     );
   };
 
+  const tabs = () => (
+    <View
+      style={continuousSurface(10)}
+      class="flex-row items-center p-0.5 bg-muted border border-border/60"
+    >
+      {(["basic", "look"] as const).map((key) => (
+        <View
+          role="button"
+          onPress={() => tab.set(key)}
+          accessibilityState={{ selected: tab() === key }}
+          style={continuousSurface(8)}
+          class={`px-3 h-7 items-center justify-center ${
+            tab() === key ? "bg-background shadow-sm" : "hover:bg-accent"
+          }`}
+        >
+          <Text
+            class={`text-xs font-medium ${tab() === key ? "text-foreground" : "text-muted-foreground"}`}
+          >
+            {key === "basic" ? tr().profileBasic : tr().agentLook}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+  const fields = () => (
+    <View class="flex-1 min-h-0 min-w-0">
+      {tab() === "look" ? (
+        <Scroll class="flex-1 overflow-hidden px-5" contentClass="py-4">
+          <BotLookPicker
+            seedHint={name}
+            color={avatarColor}
+            glyph={avatarGlyph}
+            onChange={(color, glyph) => {
+              lookTouched = true;
+              avatarColor.set(color);
+              avatarGlyph.set(glyph);
+            }}
+          />
+        </Scroll>
+      ) : (
+        <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-4 py-4">
+          <View class="gap-1.5">
+            <Text class="text-[13px] font-medium text-foreground">
+              {props.member ? tr().memberAliasLabel : tr().agentNameLabel}
+            </Text>
+            <View
+              style={continuousSurface(10)}
+              class="bg-background px-3 h-9 justify-center border border-border"
+            >
+              <Input
+                value={name()}
+                accessibilityLabel={props.member ? tr().memberAliasLabel : tr().agentNameLabel}
+                placeholder={tr().agentNamePlaceholder}
+                class="text-sm text-foreground"
+                onChange={({ value }) => {
+                  nameTouched = true;
+                  name.set(value);
+                }}
+              />
+            </View>
+          </View>
+
+          <View class="gap-1.5">
+            <View class="flex-row items-center justify-between">
+              <Text class="text-[13px] font-medium text-foreground">{tr().runtimeLabel}</Text>
+              <View
+                role="button"
+                accessibilityLabel={tr().refresh}
+                onPress={() => void refresh()}
+                class="flex-row items-center h-6 px-1 gap-1 rounded-lg hover:bg-muted active:bg-accent"
+              >
+                <Icon name="refresh" size={13} tone="muted" />
+                <Text class="text-xs text-muted-foreground">{refreshing() ? "…" : tr().refresh}</Text>
+              </View>
+            </View>
+            {refreshError() ? <Text class="text-xs text-destructive">{tr().refreshError}</Text> : null}
+            <View class="flex-row flex-wrap gap-1.5">
+              {runtimes().map((item) => (
+                <Choice
+                  label={item.engine_label}
+                  on={matchesEngine(item)}
+                  detail={item.engine_label}
+                  choose={() => {
+                    if (!matchesEngine(item)) select(item);
+                  }}
+                />
+              ))}
+            </View>
+            {!runtimes().length ? (
+              <Text class="text-xs text-muted-foreground">{tr().missingRuntime}</Text>
+            ) : null}
+          </View>
+
+          <View class="gap-2">
+            <View class="flex-row gap-2">
+              <Text class="text-[13px] font-medium text-foreground">{tr().modelLabel}</Text>
+              <Text class="flex-1 text-xs text-muted-foreground line-clamp-1">{model()}</Text>
+            </View>
+            {props.catalog().length > 6 ? (
+              <View
+                style={continuousSurface(10)}
+                class="flex-row items-center gap-2 bg-muted/70 px-3 h-8 border border-border/60"
+              >
+                <Icon name="search" size={14} tone="muted" />
+                <Input
+                  value={query()}
+                  placeholder={tr().searchModelPlaceholder}
+                  onChange={({ value }) => {
+                    query.set(value);
+                    more.set(false);
+                  }}
+                  class="flex-1 text-[13px] text-foreground"
+                />
+                {query() ? (
+                  <View
+                    role="button"
+                    accessibilityLabel={tr().resetAgentSearch}
+                    onPress={() => query.set("")}
+                    class="h-6 w-6 items-center justify-center rounded-lg hover:bg-accent"
+                  >
+                    <Icon name="close" size={13} tone="muted" />
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+            <View class="flex-row flex-wrap gap-1.5">
+              {shownModels().map((item) => (
+                <Choice
+                  label={item.name}
+                  detail={item.model}
+                  on={model() === item.model}
+                  choose={() => select(item)}
+                />
+              ))}
+              {models().length > 8 ? (
+                <View
+                  role="button"
+                  onPress={() => more.update((v) => !v)}
+                  class="flex-row h-[30px] gap-1 items-center px-2 rounded-lg hover:bg-muted"
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    {more() ? tr().fewerModels : tr().moreModels(models().length)}
+                  </Text>
+                  <Icon name={more() ? "chevron-up" : "chevron-down"} size={12} tone="muted" />
+                </View>
+              ) : null}
+            </View>
+            {!models().length && runtimes().length > 0 ? (
+              <Text class="text-xs text-muted-foreground">{tr().noModels}</Text>
+            ) : null}
+          </View>
+
+          <View class="gap-2">
+            <Text class="text-[13px] font-medium text-foreground">{tr().effortLabel}</Text>
+            <View class="flex-row flex-wrap gap-1.5">
+              {[
+                ["", tr().effortDefault],
+                ["low", tr().effortLow],
+                ["medium", tr().effortMedium],
+                ["high", tr().effortHigh],
+                ["xhigh", tr().effortXHigh],
+              ].map(([id, label]) => (
+                <Choice label={label} on={effort() === id} choose={() => effort.set(id)} />
+              ))}
+            </View>
+          </View>
+
+          <View class="gap-1.5">
+            <Text class="text-[13px] font-medium text-foreground">{tr().soulLabel}</Text>
+            <View style={continuousSurface(10)} class="bg-background px-3 py-2 border border-border">
+              <Input
+                value={soul()}
+                accessibilityLabel={tr().soulLabel}
+                placeholder={tr().soulPlaceholder}
+                multiline
+                onChange={({ value }) => soul.set(value)}
+                class="text-[13px] text-foreground min-h-[64px]"
+              />
+            </View>
+          </View>
+        </Scroll>
+      )}
+
+      {submission.error() ? (
+        <Text class="shrink-0 px-5 py-2 text-xs text-destructive line-clamp-3">{submission.error()}</Text>
+      ) : null}
+      <View class="shrink-0 px-5 py-3.5 border-t border-border/70 flex-row items-center gap-2">
+        <View class="flex-1 min-w-0">{props.footer?.()}</View>
+        <View
+          role="button"
+          onPress={submission.close}
+          style={continuousSurface(9)}
+          class="px-4 h-8 justify-center hover:bg-muted active:bg-accent"
+        >
+          <Text class="text-[13px] font-medium text-foreground">{tr().cancel}</Text>
+        </View>
+        <View
+          role="button"
+          testID="save-profile"
+          onPress={save}
+          accessibilityState={{ disabled: !canSave() }}
+          style={continuousSurface(9)}
+          class={`px-4 h-8 justify-center ${canSave() ? "bg-primary active:bg-primary/80" : "bg-muted"}`}
+        >
+          <Text
+            class={`text-[13px] font-medium ${canSave() ? "text-primary-foreground" : "text-muted-foreground"}`}
+          >
+            {submission.pending() ? "…" : props.editing() ? tr().save : tr().create}
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+  return {
+    title, tabs, fields, avatarColor, avatarGlyph, name, close: submission.close, pending: submission.pending,
+    dirty: () => props.open() && snapshot() !== original,
+  };
+}
+
+// A chat member only changes inside that conversation. Reusable agents are
+// edited in the settings panel using the exact same controls and validation.
+export function AgentFormDialog(props: AgentFormDialogProps) {
+  const editor = createAgentEditor(props);
   return (
     <Dialog
       open={props.open()}
-      onCancel={submission.close}
-      closeOnBackdropPress={!submission.pending()}
-      closeOnEscape={!submission.pending()}
+      onCancel={editor.close}
+      closeOnBackdropPress={!editor.pending()}
+      closeOnEscape={!editor.pending()}
       backdropTestID="dialog-backdrop"
       backdropClass="bg-black/30"
       style={{ pointerEvents: "box-none" }}
@@ -196,219 +422,15 @@ export function AgentFormDialog(props: AgentFormDialogProps) {
         class="w-[590px] max-w-full h-[620px] max-h-full bg-card border border-border overflow-hidden shadow-xl"
       >
         <View class="shrink-0 flex-row items-center h-[52px] pl-5 pr-3 gap-2.5 border-b border-border/70">
-          <Avatar color={avatarColor} glyph={avatarGlyph} seedHint={name} size={34} animate={false} />
+          <Avatar color={editor.avatarColor} glyph={editor.avatarGlyph} seedHint={editor.name} size={34} animate={false} />
           <View class="flex-1 min-w-0 gap-0.5">
-            <Text class="text-[15px] font-semibold text-foreground line-clamp-1">{title()}</Text>
+            <Text class="text-[15px] font-semibold text-foreground line-clamp-1">{editor.title()}</Text>
             {props.member ? <Text class="text-xs text-muted-foreground">{tr().memberSettingHint}</Text> : null}
           </View>
-          <View
-            style={continuousSurface(10)}
-            class="flex-row items-center p-0.5 bg-muted border border-border/60"
-          >
-            {(["basic", "look"] as const).map((key) => (
-              <View
-                role="button"
-                onPress={() => tab.set(key)}
-                accessibilityState={{ selected: tab() === key }}
-                style={continuousSurface(8)}
-                class={`px-3 h-7 items-center justify-center ${
-                  tab() === key ? "bg-background shadow-sm" : "hover:bg-accent"
-                }`}
-              >
-                <Text
-                  class={`text-xs font-medium ${tab() === key ? "text-foreground" : "text-muted-foreground"}`}
-                >
-                  {key === "basic" ? tr().profileBasic : tr().agentLook}
-                </Text>
-              </View>
-            ))}
-          </View>
-          <ToolbarAction label={tr().close} icon="close" onPress={submission.close} />
+          {editor.tabs()}
+          <ToolbarAction label={tr().close} icon="close" onPress={editor.close} />
         </View>
-
-        {tab() === "look" ? (
-          <Scroll class="flex-1 overflow-hidden px-5" contentClass="py-4">
-            <BotLookPicker
-              seedHint={name}
-              color={avatarColor}
-              glyph={avatarGlyph}
-              onChange={(color, glyph) => {
-                lookTouched = true;
-                avatarColor.set(color);
-                avatarGlyph.set(glyph);
-              }}
-            />
-          </Scroll>
-        ) : (
-          <Scroll class="flex-1 overflow-hidden px-5" contentClass="gap-4 py-4">
-            <View class="gap-1.5">
-              <Text class="text-[13px] font-medium text-foreground">
-                {props.member ? tr().memberAliasLabel : tr().agentNameLabel}
-              </Text>
-              <View
-                style={continuousSurface(10)}
-                class="bg-background px-3 h-9 justify-center border border-border"
-              >
-                <Input
-                  value={name()}
-                  placeholder={tr().agentNamePlaceholder}
-                  class="text-sm text-foreground"
-                  onChange={({ value }) => {
-                    nameTouched = true;
-                    name.set(value);
-                  }}
-                />
-              </View>
-            </View>
-
-            <View class="gap-1.5">
-              <View class="flex-row items-center justify-between">
-                <Text class="text-[13px] font-medium text-foreground">{tr().runtimeLabel}</Text>
-                <View
-                  role="button"
-                  accessibilityLabel={tr().refresh}
-                  onPress={() => void refresh()}
-                  class="flex-row items-center h-6 px-1 gap-1 rounded-lg hover:bg-muted active:bg-accent"
-                >
-                  <Icon name="refresh" size={13} tone="muted" />
-                  <Text class="text-xs text-muted-foreground">{refreshing() ? "…" : tr().refresh}</Text>
-                </View>
-              </View>
-              {refreshError() ? <Text class="text-xs text-destructive">{tr().refreshError}</Text> : null}
-              <View class="flex-row flex-wrap gap-1.5">
-                {runtimes().map((item) => (
-                  <Choice
-                    label={item.engine_label}
-                    on={matchesEngine(item)}
-                    detail={item.engine_label}
-                    choose={() => {
-                      if (!matchesEngine(item)) select(item);
-                    }}
-                  />
-                ))}
-              </View>
-              {!runtimes().length ? (
-                <Text class="text-xs text-muted-foreground">{tr().missingRuntime}</Text>
-              ) : null}
-            </View>
-
-            <View class="gap-2">
-              <View class="flex-row gap-2">
-                <Text class="text-[13px] font-medium text-foreground">{tr().modelLabel}</Text>
-                <Text class="flex-1 text-xs text-muted-foreground line-clamp-1">{model()}</Text>
-              </View>
-              {props.catalog().length > 6 ? (
-                <View
-                  style={continuousSurface(10)}
-                  class="flex-row items-center gap-2 bg-muted/70 px-3 h-8 border border-border/60"
-                >
-                  <Icon name="search" size={14} tone="muted" />
-                  <Input
-                    value={query()}
-                    placeholder={tr().searchModelPlaceholder}
-                    onChange={({ value }) => {
-                      query.set(value);
-                      more.set(false);
-                    }}
-                    class="flex-1 text-[13px] text-foreground"
-                  />
-                  {query() ? (
-                    <View
-                      role="button"
-                      accessibilityLabel={tr().resetAgentSearch}
-                      onPress={() => query.set("")}
-                      class="h-6 w-6 items-center justify-center rounded-lg hover:bg-accent"
-                    >
-                      <Icon name="close" size={13} tone="muted" />
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
-              <View class="flex-row flex-wrap gap-1.5">
-                {shownModels().map((item) => (
-                  <Choice
-                    label={item.name}
-                    detail={item.model}
-                    on={model() === item.model}
-                    choose={() => select(item)}
-                  />
-                ))}
-                {models().length > 8 ? (
-                  <View
-                    role="button"
-                    onPress={() => more.update((v) => !v)}
-                    class="flex-row h-[30px] gap-1 items-center px-2 rounded-lg hover:bg-muted"
-                  >
-                    <Text class="text-xs text-muted-foreground">
-                      {more() ? tr().fewerModels : tr().moreModels(models().length)}
-                    </Text>
-                    <Icon name={more() ? "chevron-up" : "chevron-down"} size={12} tone="muted" />
-                  </View>
-                ) : null}
-              </View>
-              {!models().length && runtimes().length > 0 ? (
-                <Text class="text-xs text-muted-foreground">{tr().noModels}</Text>
-              ) : null}
-            </View>
-
-            <View class="gap-2">
-              <Text class="text-[13px] font-medium text-foreground">{tr().effortLabel}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                {[
-                  ["", tr().effortDefault],
-                  ["low", tr().effortLow],
-                  ["medium", tr().effortMedium],
-                  ["high", tr().effortHigh],
-                  ["xhigh", tr().effortXHigh],
-                ].map(([id, label]) => (
-                  <Choice label={label} on={effort() === id} choose={() => effort.set(id)} />
-                ))}
-              </View>
-            </View>
-
-            <View class="gap-1.5">
-              <Text class="text-[13px] font-medium text-foreground">{tr().soulLabel}</Text>
-              <View style={continuousSurface(10)} class="bg-background px-3 py-2 border border-border">
-                <Input
-                  value={soul()}
-                  placeholder={tr().soulPlaceholder}
-                  multiline
-                  onChange={({ value }) => soul.set(value)}
-                  class="text-[13px] text-foreground min-h-[64px]"
-                />
-              </View>
-            </View>
-          </Scroll>
-        )}
-
-        {submission.error() ? (
-          <Text class="shrink-0 px-5 py-2 text-xs text-destructive line-clamp-3">{submission.error()}</Text>
-        ) : null}
-        <View class="shrink-0 px-5 py-3.5 border-t border-border/70 flex-row items-center gap-2">
-          <View class="flex-1 min-w-0">{props.footer?.()}</View>
-          <View
-            role="button"
-            onPress={submission.close}
-            style={continuousSurface(9)}
-            class="px-4 h-8 justify-center hover:bg-muted active:bg-accent"
-          >
-            <Text class="text-[13px] font-medium text-foreground">{tr().cancel}</Text>
-          </View>
-          <View
-            role="button"
-            testID="save-profile"
-            onPress={save}
-            accessibilityState={{ disabled: !canSave() }}
-            style={continuousSurface(9)}
-            class={`px-4 h-8 justify-center ${canSave() ? "bg-primary active:bg-primary/80" : "bg-muted"}`}
-          >
-            <Text
-              class={`text-[13px] font-medium ${canSave() ? "text-primary-foreground" : "text-muted-foreground"}`}
-            >
-              {submission.pending() ? "…" : props.editing() ? tr().save : tr().create}
-            </Text>
-          </View>
-        </View>
+        {editor.fields()}
       </View>
     </Dialog>
   );

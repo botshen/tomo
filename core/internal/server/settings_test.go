@@ -61,6 +61,7 @@ func TestSettingsKeepLastSavedStateOnWriteFailure(t *testing.T) {
 	call(http.MethodDelete, "/api/agents/"+a.ID, "", 500)
 	call(http.MethodDelete, "/api/agents/missing", "", 404)
 	call(http.MethodPut, "/api/config", `{"locale":"en"}`, 500)
+	call(http.MethodPut, "/api/config/locale", `{"locale":"en"}`, 500)
 	if items := roster.List(); len(items) != 1 || items[0] != a {
 		t.Fatal("unsaved roster edit was published")
 	}
@@ -93,5 +94,40 @@ func TestSettingsKeepLastSavedStateOnWriteFailure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(config.NewStore(dir).Get(), last) {
 		t.Fatal("model settings retry did not survive reopen")
+	}
+}
+
+func TestLocaleUpdateDoesNotReplaceProvidersOrReturnSecrets(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.NewStore(dir)
+	api := New(room.NewService(t.TempDir(), nil), nil, cfg)
+	if err := cfg.Save(model.LocalConfig{Locale: "zh", OpenAIEndpoints: []model.OpenAIEndpoint{
+		{ID: "newest", BaseURL: "https://example.invalid", APIKey: "fixture", Models: []string{"a", "b"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	want := cfg.Get()
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{}`, 400},
+		{`{"locale":"unknown"}`, 400},
+		{`{"locale":"en","openai_endpoints":[]}`, 200},
+	} {
+		res := httptest.NewRecorder()
+		api.ServeHTTP(res, httptest.NewRequest(http.MethodPut, "/api/config/locale", strings.NewReader(tc.body)))
+		if res.Code != tc.status {
+			t.Fatalf("locale update status %d, want %d", res.Code, tc.status)
+		}
+		if tc.status == 200 {
+			want.Locale = "en"
+			if strings.TrimSpace(res.Body.String()) != `{"locale":"en"}` {
+				t.Fatal("expected only the updated locale")
+			}
+		}
+		if !reflect.DeepEqual(config.NewStore(dir).Get(), want) || !reflect.DeepEqual(cfg.Get(), want) {
+			t.Fatal("language update lost provider settings or saved an invalid locale")
+		}
 	}
 }
