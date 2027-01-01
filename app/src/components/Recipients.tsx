@@ -180,7 +180,7 @@ export function Recipients(props: Props) {
 // windows edit the same draft. Return goes through native submit so that
 // accepting an input-method candidate cannot also send a message.
 export function createMentionMenu(props: {
-  room: () => Room | undefined;
+  room: () => Pick<Room, "members"> | undefined;
   target: () => string;
   draft: () => string;
   onPick: (text: string) => void;
@@ -282,7 +282,7 @@ export function MentionSuggestions(props: { menu: ReturnType<typeof createMentio
     if (open()) list?.scrollTo({ y: Math.max(0, active - 2) * 40, animated: false });
   });
   return (
-    <View>
+    <>
       {choices().length ? (
         <View style={floatingGlass(14, isDarkAppearance(), "menu")} class="p-1">
           <Scroll
@@ -330,6 +330,6 @@ export function MentionSuggestions(props: { menu: ReturnType<typeof createMentio
       ) : unknown() ? (
         <Text class="text-xs text-muted-foreground px-2">{word("unknownMention")}</Text>
       ) : null}
-    </View>
+    </>
   );
 }

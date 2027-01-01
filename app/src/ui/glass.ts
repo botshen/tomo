@@ -1,4 +1,4 @@
-import { colorScheme, platform, type ViewStyle } from "nsh";
+import { colorScheme, platform, token, type ViewStyle } from "nsh";
 
 /** What the host system draws behind a floating surface: Liquid Glass, backdrop blur, or solid fill. */
 export type Material = "liquid" | "blur" | "opaque";
@@ -31,21 +31,21 @@ export function isDarkAppearance(): boolean {
 function surfaceShadow(dark: boolean): string {
   // In dark mode the light hairline MUST be an `inset`, otherwise Liquid Glass refracts it into bright smears.
   return dark
-    ? "0 0 0 0.5px rgba(0,0,0,0.48), 0 6px 20px rgba(0,0,0,0.42), inset 0 0 0 0.5px rgba(255,255,255,0.14)"
-    : "0 0 0 0.5px rgba(0,0,0,0.16), 0 6px 20px rgba(0,0,0,0.10)";
+    ? "0 0 0 0.5px rgba(0,0,0,0.48), 0 6px 20px rgba(0,0,0,0.30), inset 0 0 0 0.5px rgba(255,255,255,0.14)"
+    : "0 0 0 0.5px rgba(24,33,65,0.14), 0 6px 20px rgba(24,33,65,0.09), inset 0 1px 0 rgba(255,255,255,0.54)";
 }
 
 function tintFor(kind: GlassSurfaceKind, dark: boolean): string {
   switch (kind) {
     case "composer":
-      return dark ? "rgba(14, 18, 24, 0.58)" : "rgba(255, 255, 255, 0.32)";
+      return dark ? "rgba(31, 33, 45, 0.52)" : "rgba(252, 252, 255, 0.46)";
     case "composerActive":
-      return dark ? "rgba(14, 18, 24, 0.64)" : "rgba(255, 255, 255, 0.50)";
+      return dark ? "rgba(31, 33, 45, 0.64)" : "rgba(252, 252, 255, 0.60)";
     case "pill":
       return dark ? "rgba(255, 255, 255, 0.08)" : "rgba(255, 255, 255, 0.56)";
     case "menu":
     default:
-      return dark ? "rgba(14, 18, 24, 0.42)" : "rgba(255, 255, 255, 0.34)";
+      return dark ? "rgba(31, 34, 44, 0.60)" : "rgba(252, 252, 255, 0.52)";
   }
 }
 
@@ -78,14 +78,14 @@ export function floatingGlass(
       return {
         ...shape,
         backgroundColor: dark
-          ? `rgba(19, 19, 24, ${blurFillAlpha})`
+          ? `rgba(31, 34, 44, ${blurFillAlpha})`
           : `rgba(255, 255, 255, ${blurFillAlpha})`,
-        backdropFilter: "blur(24px) saturate(1.6)",
+        backdropFilter: "blur(16px) saturate(1.2)",
       };
     case "opaque":
       return {
         ...shape,
-        backgroundColor: dark ? "#131318" : "#ffffff",
+        backgroundColor: token("popover"),
       };
   }
 }
@@ -132,7 +132,7 @@ export function glassMainAction(
     }
     return {
       ...shape,
-      backgroundColor: dark ? "#1F1F27" : "#EBEBF0",
+      backgroundColor: token("muted"),
     };
   }
 
@@ -140,7 +140,7 @@ export function glassMainAction(
   if (on !== "liquid") {
     return {
       ...shape,
-      backgroundColor: dark ? "#F5F5F7" : "#111114",
+      backgroundColor: token("primary"),
     };
   }
   return {
@@ -156,12 +156,12 @@ export function glassMainAction(
 // behind after a live resize. A solid surface also keeps typed text legible.
 export function paneComposer(dark: boolean, active: boolean): ViewStyle {
   const border = dark
-    ? (active ? "rgba(255,255,255,0.27)" : "rgba(255,255,255,0.13)")
-    : (active ? "rgba(0,0,0,0.24)" : "rgba(0,0,0,0.14)");
+    ? (active ? "rgba(175,190,230,0.45)" : "rgba(217,222,249,0.18)")
+    : (active ? "rgba(87,105,163,0.46)" : "rgba(32,42,75,0.14)");
   return {
-    ...continuousSurface(21),
-    backgroundColor: dark ? "#262522" : "#FFFFFF",
-    boxShadow: `0 0 0 0.5px ${border}, 0 2px 10px rgba(0,0,0,${dark ? 0.25 : 0.08})`,
+    ...continuousSurface(20),
+    backgroundColor: token("card"),
+    boxShadow: `0 0 0 1px ${border}, 0 4px 16px rgba(24,32,58,${dark ? 0.21 : 0.07})`,
   };
 }
 

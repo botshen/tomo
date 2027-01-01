@@ -1,7 +1,9 @@
-import { Canvas, colorScheme } from "nsh";
+import { Canvas, colorScheme, token } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 
 export type IconName =
+  | "home"
+  | "appearance"
   | "search"
   | "inbox"
   | "agents"
@@ -59,17 +61,17 @@ export interface IconProps {
 function resolveToneColor(tone: IconTone, dark: boolean): string {
   switch (tone) {
     case "foreground":
-      return dark ? "#F2F0EC" : "#111114";
+      return token("foreground");
     case "muted":
-      return dark ? "#A5A19A" : "#65656F";
+      return token("muted-foreground");
     case "primary-foreground":
-      return dark ? "#141312" : "#FFFFFF";
+      return token("primary-foreground");
     case "emerald":
       return dark ? "#34D399" : "#059669";
     case "amber":
       return dark ? "#FBBF24" : "#D97706";
     case "destructive":
-      return dark ? "#F4637B" : "#D92D4B";
+      return token("destructive");
   }
 }
 
@@ -98,6 +100,28 @@ function roundedBox(
 function drawGlyph(cx: CanvasRenderingContext2D, name: IconName) {
   // Normalized 24x24 studio icon coordinate space (1.65 stroke -> ~1.5px visual weight at 16px)
   switch (name) {
+    case "home":
+      cx.beginPath();
+      cx.moveTo(3.5, 10);
+      cx.lineTo(12, 3);
+      cx.lineTo(20.5, 10);
+      cx.lineTo(20.5, 20);
+      cx.lineTo(14.8, 20);
+      cx.lineTo(14.8, 13);
+      cx.lineTo(9.2, 13);
+      cx.lineTo(9.2, 20);
+      cx.lineTo(3.5, 20);
+      cx.closePath();
+      cx.stroke();
+      break;
+    case "appearance":
+      cx.beginPath();
+      cx.arc(12, 12, 8.5, 0, Math.PI * 2);
+      cx.stroke();
+      cx.beginPath();
+      cx.arc(12, 12, 6, -Math.PI / 2, Math.PI / 2);
+      cx.fill();
+      break;
     case "lightbulb":
       cx.beginPath();
       cx.moveTo(9, 16);

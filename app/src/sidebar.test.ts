@@ -1,5 +1,6 @@
 import { describe, expect, test } from "nsh/test";
-import { sidebarTree } from "./sidebar";
+import { roomLabel, roomLabels } from "./collaboration";
+import { sidebarSections, sidebarTree } from "./sidebar";
 import type { Room } from "./types";
 
 function mkRoom(id: string, patch: Partial<Room> = {}): Room {
@@ -14,6 +15,37 @@ function mkRoom(id: string, patch: Partial<Room> = {}): Room {
     ...patch,
   };
 }
+
+describe("sidebar project filter", () => {
+  test("distinguishes identical folder names, blank chats and filed work", () => {
+    const rooms = [
+      mkRoom("a", { work_dir: "/team/app" }),
+      mkRoom("b", { work_dir: "/personal/app" }),
+      mkRoom("c"),
+      mkRoom("d", { temporary: true, status: "done", work_dir: "/team/app" }),
+    ];
+    const list = (project?: string) => sidebarSections(rooms, { project, shown: ["b"], drafts: { b: "Keep" } });
+    expect(list().primary.map(r => r.id)).toEqual(["a", "b", "c"]);
+    expect(list("").primary.map(r => r.id)).toEqual(["c"]);
+    expect(list("/team/app").primary.map(r => r.id)).toEqual(["a"]);
+    expect(list("/team/app").filed.map(r => r.id)).toEqual(["d"]);
+    expect(list("/personal/app").filed).toEqual([]);
+    expect(list("/personal/app").primary.map(r => r.id)).toEqual(["b"]);
+  });
+
+  test("precomputed labels match individual room labels even outside the visible project", () => {
+    const rooms = [
+      mkRoom("room_1234", { title: "Build" }),
+      mkRoom("room_2345", { title: "Build", work_dir: "/team/app" }),
+      mkRoom("room_3456", { title: "Review" }),
+    ];
+    const label = roomLabels(rooms);
+    expect(label()).toBe("");
+    expect(rooms.map(label)).toEqual(rooms.map(r => roomLabel(r, rooms)));
+    expect(label(rooms[0])).toBe("Build · 1234");
+    expect(roomLabels(rooms.slice(1))(rooms[1])).toBe("Build");
+  });
+});
 
 describe("sidebarTree grouping", () => {
   test("groups direct and grandchild subthreads under their visible root without losing order", () => {

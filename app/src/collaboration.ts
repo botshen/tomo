@@ -99,6 +99,34 @@ export function idleCallers(room?: Room) {
   return room?.members.filter((m) => !room.active_runs?.some((r) => r.member_id === m.id)) ?? [];
 }
 
+// Count just this run and its active descendants. A peer with the same
+// root_id can be a sibling, so follow parent links rather than the room tree.
+export function stopScope(run: RunSummary, rooms: Room[]) {
+  const children = new Map<string, RunSummary[]>();
+  for (const room of rooms) {
+    for (const task of room.active_runs ?? []) {
+      if (!task.parent_id) continue;
+      const list = children.get(task.parent_id) ?? [];
+      list.push(task);
+      children.set(task.parent_id, list);
+    }
+  }
+  const affected = [run];
+  const seen = new Set([run.id]);
+  let unnamed = 0;
+  for (const parent of affected) {
+    const active = children.get(parent.id) ?? [];
+    // Pending terminal jobs and not-yet-published rooms have no title here.
+    unnamed += Math.max(0, (parent.remaining ?? 0) - active.length);
+    for (const child of active) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      affected.push(child);
+    }
+  }
+  return { count: affected.length + unnamed, titles: affected.slice(1).map(t => t.title || t.alias) };
+}
+
 export function isBusy(r?: Room) {
   return (
     !!r?.active_runs?.length ||
@@ -159,7 +187,7 @@ export function availableMembers(room: Room, rooms: Room[], agents: AgentProfile
 
 // Don't deliver a half-written or unknown leading handle to the default
 // teammate. A concrete recipient can still be chosen for literal @text.
-export function missingMention(room: Room | undefined, target: string, text: string) {
+export function missingMention(room: Pick<Room, "members"> | undefined, target: string, text: string) {
   if (!room || room.members.length < 2 || !text.includes("@")) return false;
   const prefix = mentionPrefix(text.trimEnd());
   if (prefix === "") return true;
@@ -228,6 +256,22 @@ export function roomLabel(room: Room | undefined, rooms: Room[]) {
   const title = conversationTitle(room);
   const duplicate = rooms.some((r) => r.id !== room.id && conversationTitle(r) === title);
   return duplicate ? title + " · " + room.id.slice(-4) : title;
+}
+
+// The sidebar renders several labels per row. Count collisions once for the
+// whole snapshot instead of scanning all rooms for each visible label.
+export function roomLabels(rooms: Room[]) {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const room of rooms) {
+    const name = conversationTitle(room);
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  return (room?: Room) => {
+    const name = conversationTitle(room);
+    return room && duplicates.has(name) ? name + " · " + room.id.slice(-4) : name;
+  };
 }
 
 export function shortTitle(text: string, limit = 26) {
@@ -305,8 +349,9 @@ export function composerHeight(
   // while waiting for it. Stop at the cap, including for long pastes.
   if (width > 0 && value) {
     let rows = 1, x = 0;
+    const em = layout === "main" ? 15 : 14;
     for (const c of value) {
-      const advance = c.charCodeAt(0) >= 0x2e80 ? 14 : 7;
+      const advance = c.charCodeAt(0) >= 0x2e80 ? em : em / 2;
       if (c === "\n" || (x > 0 && x + advance > width)) {
         rows++;
         x = 0;

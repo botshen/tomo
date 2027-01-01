@@ -16,7 +16,19 @@ import type {
   Room,
 } from "./types";
 
-const BASE_URL = "http://127.0.0.1:4789";
+// Two fixed local destinations. Never take an API URL from a room, a link or
+// the user's shell, and never fall back to the work service on a failed probe.
+let BASE_URL = "http://127.0.0.1:4789";
+export let development = false;
+export function useDevProfile() {
+  development = true;
+  BASE_URL = "http://127.0.0.1:4790";
+}
+
+function profileFetch(url: Parameters<typeof fetch>[0], init?: RequestInit) {
+  const profile = development ? "dev" : "work";
+  return fetch(url, { ...init, headers: { ...init?.headers, "X-Tomo-Profile": profile } });
+}
 
 export const FALLBACK_CATALOG: CatalogItem[] = [
   {
@@ -68,7 +80,7 @@ export async function reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const controller = init?.signal || path === "/api/fs/pick-dir" ? undefined : new AbortController();
   const timeout = controller ? setTimeout(() => controller.abort(), path === "/api/health" ? 5000 : 30000) : undefined;
   try {
-    const res = await fetch(`${BASE_URL}${path}`, {
+    const res = await profileFetch(`${BASE_URL}${path}`, {
       ...init,
       signal: init?.signal ?? controller?.signal,
       headers: {
@@ -94,8 +106,8 @@ export function retrySave() {
 
 export async function fetchHealth(): Promise<boolean> {
   try {
-    const data = await reqJSON<{ ok: boolean }>("/api/health");
-    return Boolean(data.ok);
+    const data = await reqJSON<{ ok: boolean; profile?: string }>("/api/health");
+    return Boolean(data.ok && (development ? data.profile === "dev" : data.profile === "work" || data.profile === undefined));
   } catch {
     return false;
   }
@@ -181,10 +193,11 @@ export async function createRoom(
   title: string,
   agentIds: string[],
   members?: Omit<Member, "id">[],
+  workDir?: string,
 ): Promise<Room> {
   const data = await reqJSON<{ room: Room }>("/api/rooms", {
     method: "POST",
-    body: JSON.stringify({ title, agent_ids: agentIds, members }),
+    body: JSON.stringify({ title, agent_ids: agentIds, members, work_dir: workDir }),
   });
   return data.room;
 }
@@ -236,7 +249,7 @@ function messagePost(data: object, files?: File[]): RequestInit {
 
 export async function attachmentBlob(room: string, message: string, file: string, preview: boolean, signal: AbortSignal) {
   const path = `/api/rooms/${encodeURIComponent(room)}/messages/${encodeURIComponent(message)}/attachments/${encodeURIComponent(file)}`;
-  const res = await fetch(BASE_URL + path + (preview ? "?preview=1" : ""), {
+  const res = await profileFetch(BASE_URL + path + (preview ? "?preview=1" : ""), {
     headers: { "X-Tomo-Local": "interactive" }, signal,
   });
   if (!res.ok) throw new Error("Attachment unavailable");
@@ -309,7 +322,7 @@ export function subscribeRoom(id: string, emit: (event: RoomEvent) => void, extr
     const histories: Record<string, Message[]> = {};
     extra.forEach((key, i) => { histories[key] = otherHistories[i]; });
     return { type: "snapshot", room_id: id, rooms, messages, histories };
-  }, fetch, onConnection);
+  }, profileFetch, onConnection);
 }
 export async function setConversationLink(room: string, other: string, enabled: boolean): Promise<Room> {
   const data = await reqJSON<{ room: Room }>(`/api/rooms/${encodeURIComponent(room)}/links`, {

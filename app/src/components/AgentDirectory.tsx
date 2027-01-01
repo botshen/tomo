@@ -61,9 +61,9 @@ export function AgentDirectory(props: AgentDirectoryProps) {
   );
 
   return (
-    <View class="flex-1 min-w-0 h-full py-1.5 pr-1.5">
-      <View style={continuousSurface(14)} class="flex-1 overflow-hidden bg-background border border-border/75">
-        <View class="h-[52px] shrink-0 px-5 flex-row items-center justify-between border-b border-border/60">
+    <View class="flex-1 min-w-0 h-full py-2 pr-2">
+      <View style={continuousSurface(18)} class="flex-1 overflow-hidden bg-background border border-border/75">
+        <View class="h-[58px] shrink-0 bg-card px-5 flex-row items-center justify-between border-b border-border/60">
           <Text class="text-[15px] font-semibold text-foreground">{tr().agentsPageTitle}</Text>
           {props.agents().length ? createButton() : null}
         </View>

@@ -14,6 +14,20 @@ func (s *Service) StorageIssue() string {
 	return s.storageIssue
 }
 
+// Workload includes turns waiting for another agent or human input. A managed
+// update never cancels these, even if a checkpoint could restore some of them.
+func (s *Service) Workload() (tasks, checks, terminals int, storage string) {
+	s.mu.RLock()
+	tasks, checks, storage = len(s.live), len(s.checks), s.storageIssue
+	s.mu.RUnlock()
+	for _, t := range s.terminals.List("") {
+		if !t.Ended {
+			terminals++
+		}
+	}
+	return
+}
+
 // RetrySave persists the current snapshot without reissuing a message, tool
 // call or turn. Unreadable source data must not be replaced by an empty state.
 func (s *Service) RetrySave() bool {

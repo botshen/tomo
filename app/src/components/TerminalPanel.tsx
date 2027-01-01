@@ -3,6 +3,7 @@ import { Input, Terminal, type TerminalRef } from "nsh/base";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { QuoteDialog } from "./QuoteDialog";
 import { Icon } from "../ui/Icon";
+import { openAuxiliary, type WindowOrigin } from "../ui/windowFocus";
 import { ToolbarAction, hint } from "../ui/Actions";
 import { continuousSurface } from "../ui/glass";
 import { word } from "../collabText";
@@ -56,17 +57,12 @@ export function createTerminalDeck(
     if (windows().includes(id)) Window.get(key(id))?.close();
     refresh();
   };
-  const detach = (item: LocalTerminal) => {
+  const detach = (item: LocalTerminal, origin: WindowOrigin = "user") => {
     try {
       if (!desktopAvailable) throw new Error("desktop unavailable");
       const id = item.id;
-      const previous = Window.get(key(id));
-      if (previous) {
-        previous.focus();
-        return;
-      }
-      windows.update((all) => [...new Set([...all, id])]);
-      const view = Window.open(
+      const view = openAuxiliary(
+        origin,
         () => (
           <View class="flex-1 h-full bg-background">
             <TerminalPane session={item} onQuote={quote} onClose={() => close(id)} subscribe={subscribe} />
@@ -81,6 +77,8 @@ export function createTerminalDeck(
           resizable: true,
         },
       );
+      if (!view) return;
+      windows.update((all) => [...new Set([...all, id])]);
       view.on("close", () => windows.update((all) => all.filter((x) => x !== id)));
     } catch {
       windows.update((all) => all.filter((x) => x !== item.id));
@@ -100,7 +98,7 @@ export function createTerminalDeck(
     try {
       const data = await terminalAPI.list(room);
       const item = data.terminals.find((t) => t.id === id);
-      if (item) detach(item);
+      if (item) detach(item, "service");
     } catch (e) {
       warn(String(e));
     }
@@ -406,7 +404,7 @@ export function TerminalPanel(props: {
   return (
     <View class={`${props.narrow() ? "absolute inset-0 z-30" : "flex-1 w-full"} h-full bg-background`}>
       <View
-        class={`shrink-0 flex-row items-center h-[52px] pr-3 gap-1.5 border-b border-border/60 ${props.narrow() ? "pl-[82px]" : "pl-4"}`}
+        class={`shrink-0 flex-row items-center h-[58px] pr-3 gap-1.5 border-b border-border/80 bg-card ${props.narrow() ? "pl-[82px]" : "pl-4"}`}
       >
         <View class="flex-1 min-w-0 gap-0.5">
           <Text class="text-sm font-semibold text-foreground line-clamp-1">

@@ -1,3 +1,4 @@
+import { token } from "nsh";
 import { describe, expect, test } from "nsh/test";
 import {
   floatingGlass,
@@ -21,7 +22,7 @@ describe("Liquid Glass design contracts (docs/DESIGN.md & nsh#9376)", () => {
         const surface = paneComposer(dark, active);
         expect(surface.glassEffect).toBe(undefined);
         expect(surface.backdropFilter).toBe(undefined);
-        expect(surface.backgroundColor).toBe(dark ? "#262522" : "#FFFFFF");
+        expect(surface.backgroundColor).toBe(token("card"));
         const send = glassMainAction(dark, !active, "opaque");
         expect(send.glassEffect).toBe(undefined);
         expect(send.backgroundColor).not.toBe(surface.backgroundColor);

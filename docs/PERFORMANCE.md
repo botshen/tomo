@@ -44,16 +44,29 @@
 
 在最终版本另跑 `./scripts/perf-wait.sh --stream 60`。原生窗口的八份回复都正确，去掉第一个读数后共 60 个样本，NSH 帧率中位数 23.8，第 95 百分位 24.6。这里用短消息隔离高频更新的开销，复杂长文和新增图片需要额外的排版与解码。
 
+### 固定输入框后的复测
+
+在 macOS 上使用同样的模拟消息，各运行 25 秒，跳过首个采样点。首页带静态山景和底部输入框。普通等待状态只在消息显示，输入框中复用发送位置显示停止键。
+
+| 场景 | 每组样本数 | 可见窗口中位数 / 峰值（帧/秒） | 原生离屏中位数 / 峰值（帧/秒） |
+| --- | ---: | ---: | ---: |
+| 首页静置 | 24 | 0 / 0 | 0 / 0 |
+| 八位成员等待 | 24 | 0 / 7 | 0 / 3 |
+| 八位成员错开输出 | 25 | 24 / 55.4 | 24.1 / 54.5 |
+
+可见窗口一列来自此前的测量，离屏一列用 NSH 0.12.0 在更新后的代码上复测。两轮结果可用来检查持续重绘等问题，无法将差异单独归因于窗口是否可见。读数为零时仍可能出现低频更新。八路输出场景还验证了每位成员的最终回复，预热后完全没有绘制记录时测试失败。NSH 的绘制频率不能换算成 GPU 占用百分比。
+
 ### 复测
 
-在仓库根目录运行。脚本在临时副本中启用隐藏的 NSH 性能计数器，检查预热后采样，样本数至少是测试秒数的一半。第一个参数是同时等待的成员数（1 至 8），也可以传 `--stream` 回放八路错开的回复。第二个参数是测试时长（10 至 300 秒）。若至少一半的采样达到每秒 10 帧（静止等待）或 35 帧（持续输出），脚本会失败。静止场景还会验证等待时间继续增加，输出场景会验证每条最终消息。运行时请保持屏幕解锁、窗口可见。
+在仓库根目录运行。脚本在临时副本中启用隐藏的 NSH 性能计数器，检查预热后采样，样本数至少是测试秒数的一半。第一个参数是同时等待的成员数（1 至 8），也可以传 `--home` 检查首页或 `--stream` 回放八路错开的回复。第二个参数是测试时长（10 至 300 秒）。若至少一半的采样达到每秒 2 帧（首页静置）、10 帧（等待）或 35 帧（持续输出），脚本会失败。等待场景还会验证耗时继续增加，输出场景会验证每条最终消息。脚本使用 `--target macos --headless`，在已登录的 macOS 会话中离屏绘制，无需把 Tomo 放到前台。离屏数据用于比较渲染工作量，无法验证窗口遮挡、系统合成或视频播放时的实际 GPU 占用。
 
 ```sh
 ./scripts/perf-wait.sh
+./scripts/perf-wait.sh --home 25
 ./scripts/perf-wait.sh 8 60
 ./scripts/perf-wait.sh --stream 25
 (cd app && nsh test --offline --filter 'waiting for a reply' --filter 'eight ' --filter 'long chat')
-(cd app && nsh test --offline --target macos --filter 'waiting for a reply' --filter 'eight ' --filter 'long chat')
+(cd app && nsh test --offline --target macos --headless --filter 'waiting for a reply' --filter 'eight ' --filter 'long chat')
 ```
 
 用「活动监视器」查找当前 Tomo、nsh-macos-host 或 tomod 的进程号，将它赋给 `TOMO_PID`，再采样。采样器仅查询指定进程，默认 20 秒，每秒采样一次。CPU 按用户态和内核态耗时之和除以实际经过时间计算，允许超过 100%。内存使用 `ri_phys_footprint`，输出采样均值和采样点最大值。
@@ -96,7 +109,7 @@ clang -O2 -Wall -Wextra -Werror scripts/perf-macos.c -o "$meter_dir/tomo-perf"
 
 ```sh
 (cd core && go test ./internal/room -run TestRunHistory -bench '^BenchmarkRunHistory$' -benchmem -benchtime=10x -count=3)
-(cd app && nsh test --offline --target macos --filter 'task history')
+(cd app && nsh test --offline --target macos --headless --filter 'task history')
 ```
 
 ## 给多位成员转交附件

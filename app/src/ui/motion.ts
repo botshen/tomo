@@ -1,37 +1,50 @@
 import { computed, lifecycle, reduceMotion } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
 import type { Message } from "../types";
+import { incrementalText } from "./transcriptFrames";
 
 // Resolve the owner while rendering. A detached conversation has its own
 // visibility and focus, independent of the main window.
 export function motionInWindow() {
   const win = isAvailable ? currentWindow() : undefined;
-  const visible = computed(() => {
-    // A fully covered macOS window can still have state.visible=true.
-    if (lifecycle() === "background") return false;
-    if (!win) return true;
+  const onScreen = computed(() => {
+    if (!win) return lifecycle() !== "background";
     const state = win.state();
     return !!state?.visible && !state.minimized;
   });
+  // A fully covered macOS window can still have state.visible=true.
+  const visible = computed(() => lifecycle() !== "background" && onScreen());
   const active = computed(
     () => visible() && lifecycle() === "active" && !reduceMotion() && (!win || !!win.state()?.focused),
   );
-  return { visible, active };
+  return { visible, active, onScreen };
 }
 
-// Only the transcript view can pause. The room store, receipts, command
-// routing and drafts still process every event, including completion.
+// The rows are immutable. A batch containing a finished answer must reach
+// the screen even if another member is still streaming further down.
+export function onlyPartialText(previous: Message[], incoming: Message[]) {
+  return previous.length === incoming.length && incoming.every((m, i) =>
+    m === previous[i] || (m.id === previous[i].id && incrementalText(m)));
+}
+
+// A visible native window can have a background lifecycle when another
+// app covers it. Suppress incremental text there, never the first snapshot,
+// a message boundary, or a settled answer. Reading the view must be enough
+// to see results even if the system sends no focus event after a reload.
 export function windowMessages(roomId: () => string | undefined, read: () => Message[]) {
-  const { visible } = motionInWindow();
+  const { visible, onScreen } = motionInWindow();
   let id: string | undefined;
   let displayed: Message[] | undefined;
   return computed(() => {
     const next = roomId();
-    if (visible() || !displayed || id !== next) {
-      id = next;
-      displayed = read();
+    if (!onScreen() && displayed && id === next) return displayed;
+    const rows = read();
+    if (!visible() && displayed && id === next && rows !== displayed && onlyPartialText(displayed, rows)) {
+      return displayed;
     }
-    return displayed;
+    id = next;
+    displayed = rows;
+    return rows;
   });
 }
 

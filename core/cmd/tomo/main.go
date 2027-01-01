@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tomo.dev/core/internal/model"
+	"tomo.dev/core/internal/studio"
 )
 
 // tomo exposes Tomo conversations and tasks. A scoped model invocation
@@ -31,6 +32,13 @@ func main() {
 	sub := os.Args[1]
 	args := os.Args[2:]
 	var err error
+	if sub == "dev" || sub == "work" {
+		if err := studio.Run(sub, args); err != nil {
+			fmt.Fprintln(os.Stderr, "tomo "+sub+":", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Getenv("TOMO_GRANT") != "" {
 		switch sub {
 		case "delegate", "relay", "ask", "mcp", "spawn", "split", "term", "tasks", "handoff", "retry", "checkpoint", "verify", "help", "-h", "--help":
@@ -106,6 +114,8 @@ func usage() {
 	fmt.Print(`tomo — Conversations and AI collaboration
 
 Usage:
+  tomo dev help                   isolated development, testing and releases
+  tomo work start|status|logs|stop
   tomo term new --room <room_id> [--title <name>] [--view side|window|hidden] [--profile]
   tomo term exec --room <room_id> [--view side|window|hidden] [--title <name>] [--wait] [--json] -- '<shell command>'
   tomo term wait <term_id> [--timeout <sec>] [--json]

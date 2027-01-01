@@ -20,18 +20,27 @@ import (
 
 // Server exposes Tomo's REST and SSE HTTP API for both the NSH client and the `tomo` CLI.
 type Server struct {
-	rooms  *room.Service
-	agents *agents.Store
-	cfg    *config.Store
-	mux    *http.ServeMux
+	profile string
+	rooms   *room.Service
+	agents  *agents.Store
+	cfg     *config.Store
+	mux     *http.ServeMux
 }
 
 func New(rooms *room.Service, agentStore *agents.Store, cfg *config.Store) *Server {
+	return NewWithProfile(rooms, agentStore, cfg, "work")
+}
+
+func NewWithProfile(rooms *room.Service, agentStore *agents.Store, cfg *config.Store, profile string) *Server {
+	if profile == "" {
+		profile = "work"
+	}
 	s := &Server{
-		rooms:  rooms,
-		agents: agentStore,
-		cfg:    cfg,
-		mux:    http.NewServeMux(),
+		profile: profile,
+		rooms:   rooms,
+		agents:  agentStore,
+		cfg:     cfg,
+		mux:     http.NewServeMux(),
 	}
 	if agentStore != nil {
 		rooms.SetRoster(func() []model.Member {
@@ -56,9 +65,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tomo-Profile")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if requested := r.Header.Get("X-Tomo-Profile"); requested != "" && requested != s.profile {
+		writeErr(w, http.StatusConflict, "Tomo profile mismatch")
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && s.rooms.StorageIssue() == "unreadable" {
@@ -73,6 +86,7 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"service": "tomod",
+			"profile": s.profile,
 			"version": "0.6.0",
 			"storage": s.rooms.StorageIssue(),
 		})

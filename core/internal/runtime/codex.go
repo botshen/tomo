@@ -422,7 +422,7 @@ func (c *codexAppClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 				c.pendingMu.Unlock()
 				if ch != nil {
 					if env.Error != nil {
-						ch <- acpRPCResult{Err: errors.New(env.Error.Message)}
+						ch <- acpRPCResult{Err: errors.New(codexErrorText(env.Error.Message))}
 					} else {
 						ch <- acpRPCResult{Result: env.Result}
 					}
@@ -508,6 +508,17 @@ func (turn *codexTurnState) messageEvent(method, id, phase, text string) {
 	}
 	turn.mu.Unlock()
 	turn.emit(ch)
+}
+
+// Codex includes endpoint and request identifiers after the HTTP status.
+// Keep them out of the persisted conversation, previews and delegated context.
+func codexErrorText(message string) string {
+	const prefix = "unexpected status 401"
+	rest, matched := strings.CutPrefix(strings.TrimSpace(message), prefix)
+	if matched && (rest == "" || strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, ":")) {
+		return "Codex 登录验证失败（401）。请确认本机已登录后重试。"
+	}
+	return message
 }
 
 func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMessage) {
@@ -607,7 +618,7 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 					if p.Turn.Error != nil && strings.TrimSpace(p.Turn.Error.Message) != "" {
 						msg = p.Turn.Error.Message
 					}
-					err = errors.New(msg)
+					err = errors.New(codexErrorText(msg))
 				}
 				select {
 				case turn.done <- err:
@@ -623,7 +634,7 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		}
 		if json.Unmarshal(paramsRaw, &p) == nil && p.ThreadID != "" && p.Message != "" {
 			if turn := c.getTurn(p.ThreadID); turn != nil {
-				turn.emit(Chunk{Stage: truncate(p.Message, 80)})
+				turn.emit(Chunk{Stage: truncate(codexErrorText(p.Message), 80)})
 			}
 		}
 	}

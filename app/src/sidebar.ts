@@ -5,6 +5,7 @@ export interface SidebarContext {
   shown: string[];
   drafts: Record<string, string>;
   focused?: boolean;
+  project?: string;
 }
 
 export interface SidebarTreeOptions {
@@ -45,6 +46,7 @@ export function sidebarSections(rooms: Room[], context: SidebarContext) {
   const primary: Room[] = [];
   const filed: Room[] = [];
   for (const room of rooms) {
+    if (context.project !== undefined && (room.work_dir ?? "") !== context.project) continue;
     if (shown.has(room.id) || isBusy(room) || context.drafts[room.id]?.trim()) {
       primary.push(room);
     } else if (!context.focused) {

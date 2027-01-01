@@ -46,23 +46,25 @@
 需要 Go 1.24+、[Native Shell](https://nsh.dev) CLI v0.12 和至少一个可用模型。先在本机登录相应 CLI，或在「模型服务」配置 OpenAI 兼容地址。编程副本另需 Git。
 
 ```sh
-./scripts/dev.sh
+./scripts/tomo dev start
 ```
 
-开发脚本构建 `bin/tomod` 和 `bin/tomo`，启动本地服务与原生客户端。已有实例运行时请复用该实例。另一个终端里可运行以下命令。
+脚本从当前源码启动 **Tomo Dev**，窗口打开后命令返回。重复执行会复用服务和已打开的窗口。需要在终端里看前端日志时用 `./scripts/dev.sh`。关窗后后台任务仍会继续。
 
 ```sh
-./bin/tomo --help
-./bin/tomo agents
-./bin/tomo ls
-./bin/tomo runs --active
+./scripts/tomo dev status
+./scripts/tomo dev exec agents
+./scripts/tomo dev exec ls
+./scripts/tomo dev exec runs --active
+./scripts/tomo dev restart --wait 30s
 ```
 
-日常检查
+[用 Tomo 开发自己](docs/SELF_DEVELOPMENT.md)介绍了工作版、开发版、升级和回滚。首次启动的开发版没有正式会话、模型配置或项目授权。
+
+日常回归用 `./scripts/tomo dev test`，在临时副本中运行 Go vet、竞争检测、前端类型检查和无界面测试。macOS 上要一起验证原生输入和渲染，直接运行下面这条。原生测试在屏幕外运行，无需操作已打开的 Tomo。
 
 ```sh
-(cd core && go vet ./... && go test -race ./...)
-(cd app && nsh check . && nsh test .)
+./scripts/tomo dev test --native
 ```
 
 ## 模型、文件与权限

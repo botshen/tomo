@@ -132,7 +132,7 @@ export function cardTitle(msg: Message) {
 export function cardPreview(msg: Message) {
   if (!msg.run_id && (!msg.content || msg.content.startsWith("子区已就绪"))) return word("newBranch");
   if (restored(msg)) return "";
-  const text = plainPreview(failureText(msg.content));
+  const text = plainPreview(msg.subthread_status === "error" ? failureText(msg.content) : msg.content);
   if (text === cardTitle(msg) || text === "任务：" + cardTitle(msg)) return "";
   return text;
 }

@@ -1,8 +1,11 @@
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Icon } from "../ui/Icon";
-import { activityClock, progressLabel } from "../activity";
+import { hint } from "../ui/Actions";
+import { glassMainAction, isDarkAppearance } from "../ui/glass";
 import { fetchContext, stopRun } from "../api";
-import { countLabel, statusDotClass, statusLabel, word } from "../collabText";
+import { shortTitle, stopScope } from "../collaboration";
+import { local } from "../i18n";
+import { countLabel, word } from "../collabText";
 import type { ContextReference, Message, Room, RunSummary } from "../types";
 
 export function ContextShelf(props: {
@@ -81,111 +84,127 @@ export function ContextShelf(props: {
   );
 }
 
-export function RunControls(props: {
+type RunTarget = {
   run: () => RunSummary | undefined;
+};
+
+// Only actionable requests belong above the composer. Ongoing progress lives
+// on the reply and in task history, with no additional clock or layout inset.
+export function RunNotice(props: RunTarget & {
+  messages: () => Message[];
+  onReview: () => void;
+}) {
+  const question = computed(() => {
+    const r = props.run();
+    if (!r?.question) return "";
+    const prompt = r.question;
+    return props.messages().some(msg =>
+      msg.run_id === r.id && msg.step === r.step && msg.author_kind === "bot" &&
+      msg.content.includes(prompt)) ? "" : prompt;
+  });
+  return (
+    <>
+      {question() ? (
+        <View class="self-start max-w-full bg-card border border-border rounded-xl px-3 py-2">
+          <Text class="text-sm font-medium text-foreground line-clamp-3">{question()}</Text>
+        </View>
+      ) : null}
+      <ReviewCommand run={props.run} onReview={props.onReview} />
+    </>
+  );
+}
+
+export function ReviewCommand(props: RunTarget & { onReview: () => void }) {
+  return (
+    <>
+      {props.run()?.approval_count ? (
+        <View
+          role="button"
+          accessibilityLabel={word("reviewCommand")}
+          onPress={props.onReview}
+          class="h-7 self-start rounded-lg px-2 justify-center bg-amber-500/20 active:bg-amber-500/30"
+        >
+          <Text class="text-xs font-semibold text-foreground">
+            {word("reviewCommand")} · {props.run()?.approval_count}
+          </Text>
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+export function RunStopButton(props: RunTarget & {
   onError: (e: string) => void;
-  compact?: boolean;
-  messages?: () => Message[];
-  actionsOnly?: boolean;
-  onOpenTasks?: () => void;
-  onReview?: () => void;
+  variant: "main" | "pane" | "task";
+  rooms: () => Room[];
+  justSubmitted?: (id: string) => boolean;
 }) {
   const run = props.run;
-  const stopping = signal(false);
+  const id = computed(() => run()?.id);
+  const stopping = signal("");
   const confirming = signal("");
   let timer: ReturnType<typeof setTimeout> | undefined;
-  effect(() => () => clearTimeout(timer));
+  effect(() => {
+    id();
+    confirming.set("");
+    return () => clearTimeout(timer);
+  });
+  const busy = () => !id() || run()?.status === "stopping" || stopping() === id();
+  const confirm = () => !!run()?.remaining && confirming() === id();
+  const scope = computed(() => confirm() ? stopScope(run()!, props.rooms()) : undefined);
+  const label = () => busy() ? word("stopping")
+    : confirm() ? word("stopConfirm") : run()?.remaining ? word("stopTree") : word("stop");
+  const description = () => {
+    if (busy() || !run()?.remaining) return label();
+    const list = scope()?.titles.slice(0, 3).map(title => shortTitle(title, 30));
+    return [word("stopRelated"), ...(list || [])].join("\n");
+  };
+  const caption = () => {
+    const n = scope()?.count;
+    return n ? local(`确认停止 ${n} 项`, `Stop all ${n}?`) : label();
+  };
   const stop = async () => {
     const r = run();
-    if (!r || r.status === "stopping" || stopping()) return;
-    if (r.remaining && confirming() !== r.id) {
+    if (!r || busy() || props.justSubmitted?.(r.room_id)) return;
+    if (r.remaining && !confirm()) {
       confirming.set(r.id);
       clearTimeout(timer);
       timer = setTimeout(() => confirming.set(""), 3500);
       return;
     }
-    stopping.set(true);
+    clearTimeout(timer);
+    confirming.set("");
+    stopping.set(r.id);
     try {
       await stopRun(r.id);
     } catch (e) {
-      props.onError(String(e));
+      if (id() === r.id) props.onError(String(e));
     } finally {
-      stopping.set(false);
-      confirming.set("");
+      if (stopping() === r.id) stopping.set("");
     }
   };
-  const stopLabel = () =>
-    confirming() && confirming() === run()?.id
-      ? word("stopConfirm")
-      : run()?.remaining
-        ? word("stopTree")
-        : word("stop");
-  const showQuestion = () => {
-    const r = run();
-    if (!r?.question || props.actionsOnly) return false;
-    return !props.messages?.().some((msg) =>
-      msg.run_id === r.id && msg.step === r.step && msg.author_kind === "bot" &&
-      msg.content.includes(r.question!));
-  };
-  const clock = activityClock(() => run()?.status === "running");
-  const progress = () => {
-    const r = run();
-    if (!r) return "";
-    const fraction = r.total ? ` · ${r.total - (r.remaining ?? 0)}/${r.total}` : "";
-    const label =
-      r.status === "waiting_dependencies" && r.awaiting_peer
-        ? word("peerWaiting") + " · " + (r.peer_label ?? r.awaiting_peer)
-        : r.status === "waiting_children" && r.job_count && r.job_count === r.total
-          ? word("waitingJobs")
-          : progressLabel(r, clock());
-    return label + fraction + (r.pending ? ` · ${word("queuedNote")} ${r.pending}` : "");
-  };
+  const inTask = props.variant === "task";
+  const size = props.variant === "main" ? "h-[34px] min-w-[34px]" : "h-8 min-w-8";
   return (
-    <View class="gap-1.5">
-      <View class="flex-row items-center gap-2">
-        {!props.actionsOnly ? (
-          <View
-            class="flex-1 min-w-0 flex-row gap-1.5 items-center"
-            role={props.onOpenTasks ? "button" : undefined}
-            onPress={props.onOpenTasks}
-          >
-            <View class={`w-2 h-2 rounded-full ${statusDotClass(run()?.question ? "waiting_input" : run()?.status)}`} />
-            {!props.compact ? (
-              <Text class="text-xs font-semibold text-foreground line-clamp-1 max-w-[45%]">
-                {run()?.alias ?? ""}
-              </Text>
-            ) : null}
-            <Text class="flex-1 min-w-0 text-xs text-muted-foreground line-clamp-1">{progress()}</Text>
-          </View>
-        ) : null}
-        {run()?.approval_count && props.onReview ? (
-          <View
-            role="button"
-            accessibilityLabel={word("reviewCommand")}
-            onPress={props.onReview}
-            class="h-7 rounded-lg px-2 justify-center bg-amber-500/20 active:bg-amber-500/30"
-          >
-            <Text class="text-xs font-semibold text-foreground">
-              {word("reviewCommand")} · {run()?.approval_count}
-            </Text>
-          </View>
-        ) : null}
-        <View
-          role="button"
-          accessibilityLabel={stopLabel()}
-          onPress={() => void stop()}
-          class="h-6 rounded-lg px-2 flex-row gap-1.5 items-center active:bg-destructive/10"
-        >
-          <View class="w-2 h-2 rounded-sm bg-destructive" />
-          <Text class="text-xs font-medium text-destructive">{stopLabel()}</Text>
-        </View>
-      </View>
-      {showQuestion() ? (
-        <Text class="text-sm font-medium text-foreground line-clamp-3">{run()?.question}</Text>
-      ) : !props.compact && !run()?.question && (run()?.progress || run()?.total || run()?.prior_alias) ? (
-        <Text class="text-xs text-muted-foreground pl-4 line-clamp-1">
-          {run()?.progress || run()?.title}
-        </Text>
+    <View
+      role="button"
+      accessibilityLabel={label()}
+      accessibilityDescription={description()}
+      accessibilityState={{ disabled: busy() }}
+      tooltip={hint(description())}
+      onPress={() => void stop()}
+      style={inTask ? undefined : glassMainAction(isDarkAppearance(), busy(), "opaque")}
+      class={inTask
+        ? "h-6 rounded-lg px-2 flex-row gap-1.5 items-center active:bg-destructive/10"
+        : `shrink-0 flex-row items-center justify-center ${size} ${confirm() ? "px-3 gap-1.5" : ""}`}
+    >
+      {inTask ? (
+        <View class="w-2 h-2 rounded-sm bg-destructive" />
+      ) : (
+        <View class={`w-[12px] h-[12px] rounded-[3px] ${busy() ? "bg-muted-foreground" : "bg-primary-foreground"}`} />
+      )}
+      {inTask || confirm() ? (
+        <Text class={`text-xs font-medium ${inTask ? "text-destructive" : "text-primary-foreground"}`}>{caption()}</Text>
       ) : null}
     </View>
   );

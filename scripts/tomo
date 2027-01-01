@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Bootstrap the controller without replacing the CLI used by a live tomod.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.nsh/bin:$HOME/.local/go/bin:$HOME/.local/bin:$PATH"
+installed="$HOME/.tomo-runtime/work/current/tomo"
+case "${1:-} ${2:-}" in
+  "work "*|"dev rollback"|"dev status"|"dev logs"|"dev stop")
+    if [[ -x "$installed" ]]; then
+      exec "$installed" "$@"
+    elif [[ -x "$ROOT/bin/control/tomo" ]]; then
+      exec "$ROOT/bin/control/tomo" "$@"
+    fi
+    ;;
+esac
+mkdir -p "$ROOT/bin/control"
+(cd "$ROOT/core" && go build -o "$ROOT/bin/control/tomo" ./cmd/tomo)
+cd "$ROOT"
+exec "$ROOT/bin/control/tomo" "$@"

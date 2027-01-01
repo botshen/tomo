@@ -1,4 +1,4 @@
-import { computed, effect, List, signal, Text, View } from "nsh";
+import { computed, effect, List, signal, Text, token, View } from "nsh";
 import type { InputRef, ListRef } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { ToolbarAction, ActionMenu, hint } from "../ui/Actions";
@@ -22,7 +22,7 @@ import { ChangesButton } from "./Changes";
 import { createMentionMenu, Recipients, MentionSuggestions } from "./Recipients";
 import { chatTimeline, messageShape, CollaborationCard } from "./CollaborationCard";
 import { Avatar, ConversationAvatar } from "./Avatar";
-import { ContextShelf, ProgressNote, RunControls } from "./RunControls";
+import { ContextShelf, ProgressNote, RunNotice, RunStopButton } from "./RunControls";
 import { CitationButton, SourceButton, type ChatActions } from "./ChatReference";
 import { DeliveryReceipt } from "./DeliveryReceipt";
 import { PendingPill } from "./PendingPill";
@@ -39,6 +39,7 @@ import {
 
 export function ThreadPanel(props: {
   room: () => Room | undefined;
+  rooms: () => Room[];
   messages: () => Message[];
   label?: () => string;
   small?: () => boolean;
@@ -173,11 +174,11 @@ export function ThreadPanel(props: {
 
   return (
     <View
-      style={props.variant === "tile" ? continuousSurface(14) : {}}
+      style={props.variant === "tile" ? continuousSurface(18) : {}}
       class={`flex-1 w-full min-w-0 flex-col bg-background ${props.variant === "tile" ? "border border-border/80 overflow-hidden" : ""}`}
     >
       <View
-        class={`shrink-0 ${small() ? "h-12" : "h-[52px]"} pl-3 pr-2 flex-row items-center gap-1 border-b border-border/65`}
+          class={`shrink-0 ${small() ? "h-12" : "h-[58px]"} pl-3 pr-2 flex-row items-center gap-1 border-b border-border/80 bg-card`}
       >
         <View
           role="button"
@@ -312,8 +313,8 @@ export function ThreadPanel(props: {
                     ) : null}
                     <MessageAttachments message={msg} viewer={viewer} />
                     {shape.content() ? (
-                      <View style={continuousSurface(16)} class="px-3.5 py-2 bg-primary max-w-[88%]">
-                        <Text class="text-sm text-primary-foreground">{msg().content}</Text>
+                      <View style={continuousSurface(16)} class="px-3.5 py-2 bg-accent max-w-[88%]">
+                        <Text class="text-sm text-accent-foreground">{msg().content}</Text>
                       </View>
                     ) : null}
                     {msg().delivery || msg().deliveries ? <DeliveryReceipt message={msg} /> : null}
@@ -403,17 +404,7 @@ export function ThreadPanel(props: {
                 <Text class="text-xs text-destructive">{issue()}</Text>
               </View>
             ) : null}
-            {chosen() ? (
-              <View style={continuousSurface(12)} class="px-2.5 py-1 bg-card border border-border">
-                <RunControls
-                  compact
-                  messages={visible}
-                  onReview={props.onReview}
-                  run={chosen}
-                  onError={(s) => issue.set(s)}
-                />
-              </View>
-            ) : null}
+            <RunNotice messages={visible} onReview={props.onReview} run={chosen} />
             <ObserverNote
               compact
               id={fileRoom}
@@ -488,6 +479,7 @@ export function ThreadPanel(props: {
                     onContentSizeChange={({ size }) => textHeight.set(size.height)}
                     onLayout={({ bounds }) => textWidth.set(bounds.size.width)}
                     style={{
+                      placeholderColor: token("muted-foreground"),
                       height: composerHeight(
                         textHeight(),
                         small() ? "compact" : "pane",
@@ -498,21 +490,25 @@ export function ThreadPanel(props: {
                     class="text-sm text-foreground"
                   />
                 </View>
-                <View
-                  role="button"
-                  accessibilityLabel={word("sendMessageTo") + suffix()}
-                  accessibilityState={{ disabled: !enabled() }}
-                  onPress={() => void send()}
-                  style={glassMainAction(isDarkAppearance(), !enabled(), "opaque")}
-                  class="w-8 h-8 items-center justify-center"
-                >
-                  <Icon
-                    name="arrow-up"
-                    size={17}
-                    strokeWidth={2.2}
-                    tone={enabled() ? "primary-foreground" : "muted"}
-                  />
-                </View>
+                {chosen() && !hasDraft() ? (
+                  <RunStopButton variant="pane" rooms={props.rooms} justSubmitted={props.routing.justSubmitted} run={chosen} onError={(s) => issue.set(s)} />
+                ) : (
+                  <View
+                    role="button"
+                    accessibilityLabel={word("sendMessageTo") + suffix()}
+                    accessibilityState={{ disabled: !enabled() }}
+                    onPress={() => void send()}
+                    style={glassMainAction(isDarkAppearance(), !enabled(), "opaque")}
+                    class="w-8 h-8 items-center justify-center"
+                  >
+                    <Icon
+                      name="arrow-up"
+                      size={17}
+                      strokeWidth={2.2}
+                      tone={enabled() ? "primary-foreground" : "muted"}
+                    />
+                  </View>
+                )}
               </View>
             </View>
           </View>

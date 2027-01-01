@@ -15,6 +15,7 @@
     }
   },
   "capabilities": {
+    "application": true,
     "picker": true,
     "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 17 },
     "network": {

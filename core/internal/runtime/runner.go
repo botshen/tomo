@@ -491,7 +491,7 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 		return Result{}, err
 	}
 
-	reply := fmt.Sprintf("我是 **%s**（内置演示引擎），收到消息「%s」。", req.Member.Alias, truncate(strings.TrimSpace(req.Prompt), 80))
+	reply := demoReply(req)
 
 	runes := []rune(reply)
 	emit(Chunk{Stage: "回复中…"})
@@ -507,6 +507,24 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 		emit(Chunk{TextDelta: piece, CompletionTokens: tokens})
 	}
 	return finishMetrics(start, tokens), nil
+}
+
+// Continuations contain routing IDs, tool output and internal instructions.
+// Show the user-visible input instead of echoing that envelope into chat.
+func demoReply(req Request) string {
+	if req.InputID == "" && len(req.Included) != 0 {
+		return "已收到本轮更新，处理已回到 **" + req.Member.Alias + "**。（离线演示）"
+	}
+	text := req.Prompt
+	if req.InputID != "" {
+		for i := len(req.History) - 1; i >= 0; i-- {
+			if req.History[i].ID == req.InputID {
+				text = req.History[i].Content
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("**%s** 收到「%s」。（离线演示）", req.Member.Alias, truncate(strings.TrimSpace(text), 80))
 }
 
 func cliErr(err error, stderr string) error {

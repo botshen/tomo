@@ -1,4 +1,4 @@
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { Icon } from "../ui/Icon";
 import { ToolbarAction } from "../ui/Actions";
@@ -10,7 +10,8 @@ import type { AgentProfile } from "../types";
 
 interface PickerDialogProps {
   open: () => boolean;
-  mode: () => "create" | "invite";
+  mode: () => "create" | "invite" | "home";
+  initialSelection: () => string[];
   agents: () => AgentProfile[];
   existingAgentIds: () => string[];
   onClose: () => void;
@@ -24,7 +25,10 @@ export function PickerDialog(props: PickerDialogProps) {
   const selectedIds = signal<string[]>([]);
   const creating = () => props.mode() === "create";
   const filteredAgents = computed(() => searchAgents(props.agents(), query()));
-  const existing = computed(() => new Set(creating() ? [] : props.existingAgentIds()));
+  const existing = computed(() => new Set(props.mode() === "invite" ? props.existingAgentIds() : []));
+  effect(() => {
+    if (props.mode() === "home") selectedIds.set(untracked(props.initialSelection));
+  });
 
   const pickedAgents = computed(() => {
     const byId = new Map(props.agents().map((a) => [a.id, a]));
@@ -76,7 +80,7 @@ export function PickerDialog(props: PickerDialogProps) {
       >
         <View class="shrink-0 flex-row items-center justify-between h-[52px] pl-5 pr-3.5">
           <Text class="text-[15px] font-semibold text-foreground">
-            {creating() ? tr().newGroupTitle : tr().inviteTitle}
+            {creating() ? tr().newGroupTitle : props.mode() === "home" ? tr().pickMembers : tr().inviteTitle}
           </Text>
           <View class="flex-row items-center gap-1.5">
             {props.agents().length ? (
@@ -215,7 +219,7 @@ export function PickerDialog(props: PickerDialogProps) {
             <Text
               class={`text-[13px] font-medium ${pickedAgents().length ? "text-primary-foreground" : "text-muted-foreground"}`}
             >
-              {submission.pending() ? "…" : creating() ? tr().createGroup : tr().inviteJoin}
+              {submission.pending() ? "…" : creating() ? tr().createGroup : props.mode() === "home" ? tr().done : tr().inviteJoin}
             </Text>
           </View>
         </View>

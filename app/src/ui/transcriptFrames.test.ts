@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 import type { RoomEvent } from "../roomStream";
 import { transcriptFrames } from "./transcriptFrames";
+import { onlyPartialText } from "./motion";
 
 function reply(
   content: string,
@@ -20,6 +21,19 @@ function reply(
     },
   };
 }
+
+test("covered windows accept the first history, new rows and settled replies from any member", () => {
+  const a = reply("partial").message;
+  const b = { ...a, id: "b" };
+  const end = reply("done", "done").message;
+  const partial = { ...b, content: "new token" };
+  expect(onlyPartialText([], [a])).toBe(false);
+  expect(onlyPartialText([a], [a, b])).toBe(false);
+  expect(onlyPartialText([a], [b])).toBe(false);
+  expect(onlyPartialText([a, b], [a, partial])).toBe(true);
+  expect(onlyPartialText([a, b], [end, partial])).toBe(false);
+  expect(onlyPartialText([a], [reply("failed", "error").message])).toBe(false);
+});
 
 test("text frames preserve wire order and never hold questions, errors, receipts or completion", () => {
   const seen: RoomEvent[] = [];

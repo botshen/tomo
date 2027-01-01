@@ -2,7 +2,7 @@ import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { ConversationPicker } from "./ConversationPicker";
 import { setConversationLink, pickDirectory } from "../api";
-import { word } from "../collabText";
+import { roomPreview, word } from "../collabText";
 import { isBusy, roomLabel } from "../collaboration";
 import { tr } from "../i18n";
 import type { BotMood } from "../botAppearance";
@@ -107,7 +107,7 @@ export function Drawer(props: DrawerProps) {
 
   return (
     <View class="flex-1 w-full bg-sidebar border-l border-sidebar-border flex-col">
-      <View class="shrink-0 h-[52px] pl-4 pr-3 flex-row items-center justify-between border-b border-sidebar-border">
+      <View class="shrink-0 h-[58px] pl-4 pr-3 flex-row items-center justify-between border-b border-border/80 bg-card">
         <Text class="text-sm font-semibold text-foreground">{tr().roomInfo}</Text>
         <ToolbarAction label={tr().cancel} icon="close" onPress={props.onClose} />
       </View>
@@ -297,7 +297,7 @@ export function Drawer(props: DrawerProps) {
                       {roomLabel(sub, props.relatedRooms())}
                     </Text>
                     <Text class="text-xs text-muted-foreground line-clamp-1">
-                      {sub.last_preview || owner?.alias || tr().subthreadBadge}
+                      {roomPreview(sub) || owner?.alias || tr().subthreadBadge}
                     </Text>
                   </View>
                   <Icon name="chevron-right" size={13} tone="muted" />

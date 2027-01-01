@@ -1,3 +1,4 @@
+import { batch } from "nsh";
 import type { Message, Room } from "./types";
 
 export type StorageIssue = "" | "pending" | "unreadable";
@@ -89,7 +90,9 @@ export function watchRoom(
         const chunk = await reader.read();
         if (chunk.done || stopped) break;
         resetTimeout(45000); // tomod sends a heartbeat every 20 seconds
-        decode(chunk.value);
+        // Opening a chat changes the subscription. Finish delivering the
+        // other events already in this chunk before effects reconnect it.
+        batch(() => decode(chunk.value));
       }
     } catch {
       // Network failure or invalid frame: recover from a fresh snapshot below.

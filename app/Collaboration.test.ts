@@ -2,7 +2,7 @@ import { FALLBACK_CATALOG } from "./src/api";
 import { expect, open, test } from "nsh/test";
 import { eventLine, progressLabel, quietMinutes, stageLabel, verdictLabel } from "./src/activity";
 import { evidenceRows, meaningfulEvents } from "./src/components/TaskTrail";
-import { deliveryLabel, failureText } from "./src/collabText";
+import { deliveryLabel, failureText, roomPreview } from "./src/collabText";
 import { conversationFrames } from "./src/panelLayout";
 import { pendingDot } from "./src/ui/motion";
 import { initialConversation, sidebarRooms, sidebarSections } from "./src/sidebar";
@@ -15,6 +15,7 @@ import {
   addressedMembers,
   roomLabel,
   shortTitle,
+  stopScope,
   runHistory,
   addressedRun,
   availableMembers,
@@ -254,6 +255,7 @@ async function openGroup(
       "GET */api/runs?root_id=*": { body: { runs: records } },
       "GET */api/terminals*": { body: { terminals: [], allowed: !!root.shared_tools } },
       "POST */api/runs/ask1/reply": { body: {} },
+      "POST */api/runs/*/stop": { body: { run: { status: "stopping" } } },
       "GET */api/rooms/root/observer": { body: {...status,card:note} },
       "POST */api/rooms/root/observer": { body: {...status} },
       "GET */api/rooms": { body: { rooms: [root, ...children] } },
@@ -286,6 +288,62 @@ async function openGroup(
     },
   });
 }
+
+test("tool windows preserve the active chat and draft, while explicit navigation takes focus", async () => {
+  const rooms = [room("root"), room("design", "root"), room("review", "root")];
+  const terminal = {id: "job", title: "job", room_id: "root", cols: 80, rows: 24, ended: true, exit_code: 0};
+  const events = [
+    {type: "open_room", room_id: "design", view: "window"},
+    {type: "open_rooms", room_id: "root", room_ids: ["design", "review"], view: "window"},
+    {type: "terminal_changed", room_id: "root", terminal_id: "job", view: "window"},
+  ];
+  const data = (event: unknown) => "data: " + JSON.stringify(event) + "\n\n";
+  const stream = {
+    body: data({type: "snapshot", room_id: "root", rooms, messages}),
+    headers: {"content-type": "text/event-stream"}, open: true,
+  };
+  const requests = events.map(data).join("");
+  const marker = data({
+    type: "message_upsert", room_id: "root",
+    message: {...messages[0], id: "replayed", content: "重复请求已送达"},
+  });
+  const app = await open("./App.tsx", {
+    platform: "macos", width: 1180, height: 780, clock: {time: Date.parse(messages[0].created_at)},
+    network: {
+      "GET */api/health": { body: { ok: true } },
+      "GET */api/config": { body: { config: { locale: "zh" } } },
+      "GET */api/agents": { body: { agents: team.map(m => ({...m, name: m.alias})) } },
+      "GET */api/catalog": { body: { items: [] } },
+      "GET */api/terminals*": { body: { terminals: [terminal], allowed: true } },
+      "POST */api/terminals/watch": { body: { frames: [{id: "job", from: 0, next: 0, data: "", ended: true, exit_code: 0}] } },
+      // A partial subscription must not rescue events dropped from the first chunk.
+      "GET */api/events?room=root&also=design&also=review": {
+        ...stream, parts: [{delay: 3200, body: requests + marker}],
+      },
+      "GET */api/events?room=root&also=*": stream,
+      "GET */api/events*": {...stream, parts: [{delay: 1800, body: requests}]},
+    },
+  });
+  const clock = app.clock!;
+  const field = "发消息给 root…";
+  await clock.runFor(400);
+  await app.waitFor(field);
+  await app.type(field, "草稿保留在原处");
+  await clock.runFor(2500);
+  await app.waitUntil(() => app.windowIds().length === 4);
+  const focused = () => app.windowIds().filter(id => app.window(id).state()?.focused);
+  expect(app.windowIds().sort()).toEqual(["conversation-design", "conversation-review", "main", "pty-job"]);
+  expect(focused()).toEqual(["main"]);
+  expect(app.value(field)).toBe("草稿保留在原处");
+  await app.press("会话操作");
+  await app.press("新窗口打开");
+  await clock.runFor(400);
+  expect(focused()).toEqual(["conversation-root"]);
+  await clock.runFor(3400);
+  await app.waitFor("重复请求已送达");
+  expect(focused()).toEqual(["conversation-root"]);
+  expect(app.windowIds().length).toBe(5);
+}, 15000);
 
 test("chat holds the instructions while the task panel only shows work", async () => {
   const app = await openGroup();
@@ -413,6 +471,103 @@ test("inbox restores drafts by question and sends the matching run and step", as
   expect(answers.length).toBe(1);
   expect(answers[0].url.endsWith("/runs/ask1/reply")).toBe(true);
   expect(JSON.parse(answers[0].body || "{}")).toEqual({ content: "南门", step: 3 });
+});
+
+test("Composer action replaces send in place during a run, including attachment-only drafts", async () => {
+  const r = room("root");
+  r.members = [team[2]];
+  r.active_runs = [{...run("job", "job", "b"), room_id: "root", alias: "Alice"}];
+  const app = await openGroup(r);
+  const field = "发消息给 root…";
+  await app.waitFor("label:停止");
+  const stop = app.layout("label:停止")!;
+  expect(stop.width).toBe(34);
+  expect(stop.height).toBe(34);
+  expect(app.shows("text:停止")).toBe(false);
+  expect(app.shows("Send")).toBe(false);
+  expect(stop.y > 690).toBe(true);
+  await app.paste(field, {uris: [chatFile()]});
+  await app.waitFor("移除附件 nsh.json");
+  expect(app.shows("label:停止")).toBe(false);
+  expect(app.layout("Send")!.x).toBe(stop.x);
+  await app.press("移除附件 nsh.json");
+  await app.waitFor("label:停止");
+  expect(app.layout("label:停止")!.y).toBe(stop.y);
+  await app.type(field, "补充一个要求");
+  await app.waitFor("Send");
+  expect(app.shows("label:停止")).toBe(false);
+  expect(app.layout("Send")!.y).toBe(stop.y);
+  expect(app.requests().some(r => r.url.endsWith("/stop"))).toBe(false);
+});
+
+test("Composer action protects a new send without delaying a stop in another room", () => {
+  const routing = createDraftRouting();
+  expect(routing.justSubmitted("one", 10)).toBe(false);
+  routing.submitted("one", 1000);
+  expect(routing.justSubmitted("two", 1100)).toBe(false);
+  expect(routing.justSubmitted("one", 1150)).toBe(true);
+  expect(routing.justSubmitted("one", 1350)).toBe(false);
+  expect(routing.justSubmitted("one", 100)).toBe(false);
+});
+
+test("Composer action counts nested work and terminal jobs without unrelated siblings", () => {
+  const group = room("shared");
+  const parent = { ...run("branch", "root", "a"), parent_id: "root", remaining: 1 };
+  group.active_runs = [
+    parent,
+    { ...run("other", "root", "lead"), parent_id: "root" },
+    { ...run("child", "root", "a"), parent_id: "branch", remaining: 2 },
+    { ...run("review", "root", "b"), parent_id: "child" },
+  ];
+  expect(stopScope(parent, [group])).toEqual({ count: 4, titles: ["child", "review"] });
+});
+
+test("Composer action confirms cancellation of related work and only stops the selected run", async () => {
+  const r = room("root");
+  r.active_runs = [{ ...run("parent", "parent", "a"), room_id: "root", status: "waiting_children", remaining: 2, total: 2 }];
+  const app = await openGroup(r, 960);
+  await app.waitFor("label:全部停止");
+  await app.press("label:全部停止");
+  await app.waitFor("确认停止");
+  expect(app.shows("确认停止 3 项")).toBe(true);
+  expect(app.requests().some(r => r.url.endsWith("/stop"))).toBe(false);
+  await app.press("label:确认停止");
+  await app.waitUntil(() => app.requests().some(r => r.url.endsWith("/stop")));
+  expect(app.requests().filter(r => r.url.endsWith("/stop")).map(r => r.url.split("/api/")[1])).toEqual(["runs/parent/stop"]);
+});
+
+test("Composer action clears a pending stop when switching members, and Enter never cancels", async () => {
+  const group = room("root");
+  group.active_runs = team.slice(1).map(m => ({
+    ...run(m.id, m.id, m.id), alias: m.alias, room_id: group.id,
+    status: "waiting_children" as const, remaining: 1, total: 2,
+  }));
+  const app = await openGroup(group);
+  await app.waitFor("点名 Alice");
+  await app.press("点名 Alice");
+  await app.waitFor("label:全部停止");
+  await app.press("label:全部停止");
+  await app.waitFor("label:确认停止");
+  await app.press("点名 A");
+  await app.waitFor("label:全部停止");
+  expect(app.shows("label:确认停止")).toBe(false);
+  await app.submit("发消息给 root…");
+  expect(app.requests().some(r => r.method === "POST")).toBe(false);
+});
+
+test("Composer action keeps approvals reachable but does not repeat a question already in the reply", async () => {
+  const r = room("root");
+  const question = "需要我继续吗？";
+  r.active_runs = [{...run("held", "held", "a"), status: "waiting_input", question, approval_count: 1}];
+  const app = await openGroup(r, 1180, [], [...messages, {
+    ...messages[0], id: "ask", author_kind: "bot", author_name: "A", member_id: "a",
+    step: 1, run_id: "held", content: question,
+  }]);
+  await app.waitFor("label:核对命令");
+  await app.waitFor(question);
+  expect(app.texts().filter(text => text === question).length).toBe(1);
+  await app.press("label:核对命令");
+  await app.waitFor("核对总数");
 });
 
 test("sending a correction while waiting goes directly to the active run with no timing switch", async () => {
@@ -891,7 +1046,10 @@ test("the source conversation can answer the right person without the group's de
   await app.waitFor("Alice · 哪个门？");
   await app.press("回复问题");
   await app.waitFor("发送到 shared");
+  expect(app.shows("发送消息到 shared")).toBe(false);
+  expect(app.shows("text:停止")).toBe(false);
   await app.type("发送到 shared", "七号门");
+  expect(app.shows("发送消息到 shared")).toBe(true);
   await app.press("发送消息到 shared");
   const post = app.requests().find((r) => r.url.endsWith("/ask1/reply"));
   expect(JSON.parse(post?.body || "{}")).toEqual({ content: "七号门", step: 1 });
@@ -1042,6 +1200,26 @@ test("feedback distinguishes live steering, restarted providers and failed histo
   expect(failureText("context deadline exceeded")).toBe("上次执行超时，未收到完整答复。");
   expect(failureText("当前权限未允许该操作，模型未返回其他结果").includes("只允许读取和搜索")).toBe(true);
   expect(failureText("permission unchanged")).toBe("permission unchanged");
+});
+
+test("Codex sign-in details stay out of error previews without altering normal replies", async () => {
+  const raw = "unexpected status 401 Unauthorized: missing authentication, request id: internal-id";
+  const r = { ...room("root"), status: "error", last_preview: raw };
+  const friendly = failureText(raw);
+  expect(friendly.includes("登录验证")).toBe(true);
+  expect(friendly).toBe(failureText("Codex 登录验证失败（401）。请确认本机已登录后重试。"));
+  expect(roomPreview(r)).toBe(friendly);
+  expect(roomPreview({ ...r, status: "done" })).toBe(raw);
+  expect(failureText("unexpected status 4012")).toBe("unexpected status 4012");
+  const app = await openGroup(r, 1180, [], [...messages, {
+    ...messages[0], id: "old", author_kind: "bot", member_id: "a", author_name: "A",
+    status: "error", error: raw, content: "",
+  }]);
+  await app.waitFor(friendly);
+  expect(app.texts().some(s => s.includes("internal-id"))).toBe(false);
+  await app.press("首页");
+  await app.waitFor("继续 root");
+  expect(app.texts().some(s => s.includes("internal-id"))).toBe(false);
 });
 
 test("an exact returned answer appears once without hiding distinct updates or peer Q&A", () => {
@@ -2180,3 +2358,123 @@ test("sidebar switch restores the reading anchor without jumping to the bottom",
   await clock.runFor(700);
   expect(y()).toBe(restored);
 }, 16000);
+
+test("Home composer stays at the bottom when scrolling, mentioning and previewing a file", async () => {
+  const group = room("root");
+  group.active_runs = team.map(m => ({ ...run(m.id, m.id, m.id), room_id: group.id }));
+  const app = await openGroup(group, 900, Array.from({length: 8}, (_, i) => room("work-" + i)));
+  await app.waitFor("发消息给 root…");
+  await app.press("首页");
+  await app.waitFor("首页输入框");
+  const bottom = () => {
+    const dock = app.layout("id:home-composer")!;
+    return dock.y + dock.height;
+  };
+  const send = app.layout("Send")!;
+  expect(bottom() > 758 && bottom() <= 780).toBe(true);
+  expect(send.y + send.height > 734).toBe(true);
+  const y = bottom();
+  await app.scroll("id:home-content", 480);
+  expect(bottom()).toBe(y);
+  await app.type("首页输入框", "@");
+  await app.waitFor("label:@Alice");
+  expect(app.layout("label:@Alice")!.y < app.layout("首页输入框")!.y).toBe(true);
+  expect(bottom()).toBe(y);
+  await app.paste("首页输入框", {uris: [chatFile()]});
+  await app.waitFor("预览附件 nsh.json");
+  expect(app.layout("预览附件 nsh.json")!.y < app.layout("首页输入框")!.y).toBe(true);
+  expect(bottom()).toBe(y);
+  expect(app.layout("Send")!.y).toBe(send.y);
+});
+
+test("Home keeps a separate draft and creates a conversation with only the explicitly addressed teammate", async () => {
+  const app = await openGroup();
+  await app.waitFor("发消息给 root…");
+  await app.type("发消息给 root…", "当前讨论的草稿");
+  await app.press("首页");
+  await app.waitFor("首页输入框");
+  await app.type("首页输入框", "@Alice 只核对交互");
+  await app.press("继续 root");
+  await app.waitFor("发消息给 root…");
+  expect(app.value("发消息给 root…")).toBe("当前讨论的草稿");
+  await app.press("首页");
+  expect(app.value("首页输入框")).toBe("@Alice 只核对交互");
+  await app.press("Send");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("请重试建群")));
+  const attempts = app.requests().filter(r=>r.method==="POST" && r.url.endsWith("/api/rooms"));
+  expect(attempts.length).toBe(1);
+  expect(JSON.parse(attempts[0].body || "{}").agent_ids).toEqual(["b"]);
+  expect(app.value("首页输入框")).toBe("@Alice 只核对交互");
+  expect(app.requests().some(r=>r.method==="POST" && r.url.endsWith("/messages"))).toBe(false);
+});
+
+test("Home prioritizes decisions and opens the corresponding chat without other requests",async()=>{
+  const busy=room("root");
+  busy.active_runs=[{...run("q","q","a"),room_id:"root",question:"要保留这处变更吗？",status:"waiting_input"}];
+  const app=await openGroup(busy,890,[room("recent")]);
+  await app.waitFor("发消息给 root…");
+  await app.press("首页");
+  await app.waitFor("要保留这处变更吗？");
+  expect(app.shows("继续工作")).toBe(true);
+  expect(app.layout("text:要保留这处变更吗？")!.y < app.layout("text:继续工作")!.y).toBe(true);
+  await app.press("label:a · q");
+  await app.waitFor("发消息给 root…");
+  expect(app.requests().some(r=>r.method==="POST")).toBe(false);
+});
+
+test("Home preselects the displayed recipient and supports deliberate multi-agent selection",async()=>{
+  const app=await openGroup();
+  await app.waitFor("发消息给 root…");
+  await app.press("首页");
+  await app.press("选择成员");
+  await app.waitFor("已选 1 位");
+  await app.press("label:A");
+  await app.waitFor("已选 2 位");
+  await app.press("完成");
+  await app.waitFor("首页输入框");
+  await app.type("首页输入框","给出两个独立判断");
+  await app.press("Send");
+  await app.waitUntil(()=>app.texts().some(t=>t.includes("请重试建群")));
+  const create=app.requests().find(r=>r.method==="POST"&&r.url.endsWith("/api/rooms"));
+  expect(JSON.parse(create?.body||"{}").agent_ids).toEqual(["lead","a"]);
+});
+
+test("Narrow navigation retains independent chat and home drafts with the send button in view", async () => {
+  const app = await openGroup(room("root"), 520, [room("peer")]);
+  const field = "发消息给 root…";
+  await app.waitFor(field);
+  const send = app.layout("Send")!;
+  expect(send.x + send.width <= 520).toBe(true);
+  await app.type(field, "保留聊天草稿");
+  await app.press("会话列表");
+  await app.press("首页");
+  await app.waitFor("首页输入框");
+  await app.type("首页输入框", "保留首页草稿");
+  await app.press("会话列表");
+  await app.press("label:root");
+  await app.waitFor(field);
+  expect(app.value(field)).toBe("保留聊天草稿");
+  await app.press("任务记录");
+  await app.waitFor("收起侧栏");
+  expect(app.shows("并排查看此轮")).toBe(false);
+  await app.press("收起侧栏");
+  await app.waitFor(field);
+  expect(app.value(field)).toBe("保留聊天草稿");
+  await app.press("会话列表");
+  await app.press("首页");
+  expect(app.value("首页输入框")).toBe("保留首页草稿");
+  expect(app.requests().some(r => r.method === "POST")).toBe(false);
+});
+
+test("A first delegated message replaces the empty transcript without switching chats", async () => {
+  const next = { ...messages[0], id: "first", room_id: "root", content: "开始交叉复核", author_kind: "user" };
+  const app = await openGroup(room("root"), 1180, [], [], false, [], undefined, [
+    { body: 'data: ' + JSON.stringify({type: "message_upsert", room_id: "root", message: next}) + "\n\n", delay: 1000 },
+  ]);
+  if (!app.clock) throw new Error("Expected manual clock");
+  await app.clock.runFor(200);
+  await app.waitFor("从一句话开始协作");
+  await app.clock.runFor(1300);
+  await app.waitFor("开始交叉复核");
+  expect(app.shows("从一句话开始协作")).toBe(false);
+});

@@ -1,4 +1,4 @@
-import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, View, windowSize } from "nsh";
+import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import tomoIcon from "./assets/icon.png";
 import type { InputRef, ListRef, ScrollEvent } from "nsh";
 import { Input, TextView, ResizablePanel, ResizablePanelGroup } from "nsh/base";
@@ -7,9 +7,10 @@ import { CollaborationCard, chatTimeline, messageShape } from "./src/components/
 import { ConversationPicker } from "./src/components/ConversationPicker";
 import { conversationFrames, createPanelLayout, handleClass, thumbClass, type WindowFrame } from "./src/panelLayout";
 import { createTileBoard, initialPanes, taskPanes } from "./src/tileBoard";
-import { Window, isAvailable as desktopAvailable } from "nsh/desktop";
+import { Application, Window, isAvailable as desktopAvailable } from "nsh/desktop";
 import {
   createAgent,
+  development,
   createRoom,
   deleteAgent,
   replyQuestion,
@@ -43,20 +44,24 @@ import type { ChatEvent, ChatRoomState } from "./src/chatFsm";
 import type { BotMood } from "./src/botAppearance";
 import { Icon } from "./src/ui/Icon";
 import { windowMessages } from "./src/ui/motion";
+import { focusMainWindow, openAuxiliary, type WindowOrigin } from "./src/ui/windowFocus";
 import { transcriptFrames } from "./src/ui/transcriptFrames";
 import { ActionMenu, ToolbarAction, hint } from "./src/ui/Actions";
 import { AgentFace } from "./src/components/AgentIdentity";
 import {
   continuousSurface,
-  floatingGlass,
   glassMainAction,
   interactiveGlassPill,
   isDarkAppearance,
+  paneComposer,
 } from "./src/ui/glass";
 import { AgentDirectory } from "./src/components/AgentDirectory";
 import { AgentFormDialog } from "./src/components/AgentFormDialog";
 import { Avatar, ConversationAvatar } from "./src/components/Avatar";
-import { FirstChat } from "./src/components/FirstChat";
+import { ProjectScope, shortWorkDir } from "./src/components/ProjectScope";
+import { Home } from "./src/components/Home";
+import { HOME_DRAFT, homeDraft } from "./src/home";
+import { AppearanceMenu, restoreAppearance } from "./src/ui/Appearance";
 import { Drawer } from "./src/components/Drawer";
 import { MemberModal } from "./src/components/MemberModal";
 import { DeliveryReceipt } from "./src/components/DeliveryReceipt";
@@ -68,10 +73,10 @@ import {
   activity, attentionCount, needsAttention, addressedMembers, addressedRun,
   conversationTitle, conversationTurn, composerHeight, plainPreview, type FocusTarget,
   isBusy, mentionedMembers, relatedQuestion, taskHistoryId, selectedCard,
-  roomLabel, runHistory, shortTitle,
+  roomLabels, runHistory, shortTitle,
 } from "./src/collaboration";
-import { countLabel, failureText, statusDotClass, statusLabel, word } from "./src/collabText";
-import { ContextShelf, ProgressNote, RunControls } from "./src/components/RunControls";
+import { countLabel, failureText, roomPreview, statusDotClass, statusLabel, word } from "./src/collabText";
+import { ContextShelf, ProgressNote, RunNotice, RunStopButton } from "./src/components/RunControls";
 import { Switcher } from "./src/components/Switcher";
 import { terminalAPI, type LocalTerminal } from "./src/terminal";
 import { initialConversation, sidebarSections, sidebarTree } from "./src/sidebar";
@@ -87,7 +92,7 @@ import { AttachButton, AttachmentViewer, createFileViewer, DraftAttachments, Mes
 import { ThreadPanel } from "./src/components/ThreadPanel";
 import { createTerminalDeck, TerminalPanel } from "./src/components/TerminalPanel";
 import { TaskPanel } from "./src/components/TaskPanel";
-import { locale, tr } from "./src/i18n";
+import { local, locale, tr } from "./src/i18n";
 import { engineName, memberSubtitle } from "./src/components/AgentIdentity";
 import type {
   AgentProfile,
@@ -136,14 +141,12 @@ function messageMood(msg: Message): BotMood {
   return "idle";
 }
 
-function shortWorkDir(dir?: string): string {
-  const s = (dir ?? "").trim().replace(/\/+$/, "");
-  if (!s) return "";
-  const idx = s.lastIndexOf("/");
-  return idx >= 0 ? s.slice(idx + 1) : s;
-}
-
 export function App() {
+  restoreAppearance();
+  if (development && desktopAvailable) {
+    Application.setQuitMode("lastWindowClosed");
+    effect(() => { Window.get("main")?.set({ title: "Tomo Dev" }); });
+  }
   // Zero built-in agents & zero built-in rooms by design!
   // Once the daemon has responded, keep the real client active even while
   // reconnecting. Local previews must never accept changes in its place.
@@ -171,7 +174,16 @@ export function App() {
   const localConfig = signal<LocalConfig>({ locale: "zh", openai_endpoints: [] });
   const agents = signal<AgentProfile[]>([]);
   const rooms = signal<Room[]>([]);
-  const activeView = signal<"chat" | "agents">("chat");
+  const project = signal<string | undefined>(undefined);
+  const names = computed(() => roomLabels(rooms()));
+  const labelFor = (room?: Room) => names()(room);
+  const windowWidth = () => windowSize().width;
+  const narrowWindow = computed(() => windowWidth() < 660);
+  const browse = signal(false);
+  const navOnly = computed(() => narrowWindow() && browse());
+  effect(() => { if (!narrowWindow()) browse.set(false); });
+  const activeView = signal<"chat" | "agents" | "home">("chat");
+  const home = homeDraft(agents);
   const activeRoomId = signal<string>("");
   const roomStates = signal<Record<string, ChatRoomState>>({});
   const retainHistories = createHistoryCache();
@@ -184,13 +196,13 @@ export function App() {
   const drafts = signal<Record<string, string>>({});
   const attachments = createAttachmentDrafts();
   const fileViewer = createFileViewer();
-  const composerInset = signal(176);
+  const composerInset = signal(124);
   const writeDraft = (id: string, text: string) => drafts.update((prev) => ({ ...prev, [id]: text }));
   const draft = computed(() => drafts()[activeRoomId()] ?? "");
   const routing = createDraftRouting();
   const notes = createObserver((id, text) => {
     quoteDraft(id,text);
-    if (activeRoomId()===id && !tiles().length) {
+    if (activeRoomId()===id && !tileIds().length) {
       setTimeout(() => {
         if (activeRoomId()===id) {
           composerInputRef?.focus();
@@ -214,7 +226,8 @@ export function App() {
   const board = createTileBoard(rooms, activeRoomId, terminalOpen, panels.dock);
   const choosePane = signal(false);
   const tiles = board.ids;
-  const tileIds = board.visible;
+  // Keep the chosen comparison intact when the window temporarily narrows.
+  const tileIds = computed(() => windowSize().width < 790 ? [] : board.visible());
   const auxRooms = computed(() => {
     const ids = [peekId(), ...detached(), ...tileIds()].filter((id) => id && id !== activeRoomId());
     return [...new Set(ids)].sort().join(",");
@@ -238,7 +251,7 @@ export function App() {
     for (const {run} of activeTasks()) if(run.id===run.root_id)next.set(run.id,run.room_id);
     const ended=[...previousRoots.keys()].filter(id=>!next.has(id));
     if(ended.length){
-      const shown=new Set([...(activeView()==="chat"?(tiles().length?tileIds():[activeRoomId()]):[]),...detached(),peekId()]);
+      const shown=new Set([...(activeView()==="chat" && !navOnly() ? (tileIds().length ? tileIds() : [activeRoomId()]) : []),...detached(),peekId()]);
       inbox.completed(ended,ended.filter(id=>!shown.has(previousRoots.get(id)??"")));
     }
     previousRoots=next;
@@ -248,6 +261,7 @@ export function App() {
   const hasDraft = (id: string) => !!drafts()[id]?.trim() || attachments.has(id);
   const filedOpen = signal(false);
   const sidebar = computed(() => sidebarSections(rooms(), {
+    project: project(),
     shown: [activeRoomId(), peekId(), ...detached(), ...tiles(), ...shellRooms(), ...attachments.rooms(), terminalOpen() ? terminalTarget() : ""],
     drafts: drafts(),
     focused: focusedRooms(),
@@ -278,7 +292,7 @@ export function App() {
   const drawerOpen = signal(false);
   const pickerOpen = signal(false);
   let pickCreatedAgent: ((id: string) => void) | undefined;
-  const pickerMode = signal<"create" | "invite">("create");
+  const pickerMode = signal<"create" | "invite" | "home">("create");
   const settingsOpen = signal(false);
   const workspaceOpen = signal(false);
   const agentFormOpen = signal(false);
@@ -369,11 +383,13 @@ export function App() {
       ? activePhase() !== "submitting" && hasDraft(activeRoomId())
       : !attachments.has(activeRoomId()) && canSendInState(activeRoomState(), draft()))));
   const paneOpen = computed(() => !!peekId() || tasksOpen() || drawerOpen());
-  const hideSidebar = computed(() => activeView() === "chat" && (tiles().length > 0 || terminalOpen() && windowSize().width < 1430 || paneOpen() && windowSize().width < 1100));
-  const windowWidth = () => windowSize().width;
-  const terminalOverlay = () => tiles().length ? !board.dockWidth() : windowWidth() < 910;
+  const hideSidebar = computed(() => narrowWindow() ? !navOnly() : activeView() === "chat" && (
+    tileIds().length > 0 || terminalOpen() && windowWidth() < 1430 || paneOpen() && windowWidth() < 1100
+  ));
+  const terminalOverlay = () => tileIds().length ? !board.dockWidth() : windowWidth() < 910;
   const panelShown = () => activeView() === "chat" && (terminalOpen() ? !terminalOverlay() : paneOpen());
-  const rightPanel = () => terminalOpen() ? tiles().length ? "dock" : "terminal" : drawerOpen() ? "settings" : tasksOpen() ? "tasks" : "preview";
+  const detailOnly = computed(() => panelShown() && windowWidth() < 790);
+  const rightPanel = () => terminalOpen() ? tileIds().length ? "dock" : "terminal" : drawerOpen() ? "settings" : tasksOpen() ? "tasks" : "preview";
   const rightWidth = () => rightPanel() === "dock" ? board.dockWidth() : panels.size(rightPanel());
   const chatWidth = signal(windowWidth());
   const compact = computed(() => chatWidth() < 690);
@@ -387,6 +403,14 @@ export function App() {
     return detail === conversationTitle(room) ? tr().membersCount(room.members.length) : detail;
   };
   const primaryMember = computed(() => audience().length === 1 ? audience()[0] : undefined);
+  const modelLabel = computed(() => {
+    const room = activeRoom();
+    const member = primaryMember();
+    const detail = room?.copy_base ? word("copyMode")
+      : room?.delegated && !room.shared_tools ? word("readOnly")
+      : member?.effort ? tr().thinkingShort(member.effort) : "";
+    return [member?.alias, detail].filter(Boolean).join(" · ");
+  });
   const activeMessages = windowMessages(activeRoomId, () => activeRoomState().messages);
   const turn = computed(() => conversationTurn(activeRoom(), activeMessages(), currentRun()?.id));
   const originRoom = computed(() => {
@@ -413,43 +437,69 @@ export function App() {
     const rm = activeRoom();
     return rm ? rm.members.map((m) => m.agent_id || m.id) : [];
   });
-  // Initial sync with tomod (never injects ghost rooms!)
+  // Local CLI discovery can take seconds. A slow catalog must not hide the
+  // roster, or briefly tell an existing user to create their first teammate.
+  const preview = signal(false);
+  const rosterLoaded = signal(false);
+  const roomsLoaded = signal(false);
+  const metadataRevision = signal(0);
+  const opening = computed(() => !preview() && !activeRoom() &&
+    (!roomsLoaded() || !rosterLoaded()));
+  let disconnected = false;
   effect(() => {
     let alive = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const initialize = async () => {
       const ok = await fetchHealth();
       if (!alive) return;
-      if (!ok) {
-        retry = setTimeout(() => void initialize(), 5000);
-        return;
-      }
-      connected.set(true);
-      try {
-        const [cat, ags, cfgRes] = await Promise.all([
-          fetchCatalog(),
-          fetchAgents(),
-          fetchConfig(),
-        ]);
-        if (!alive) return;
-        catalog.set(cat);
-        agents.set(ags);
-        if (cfgRes.clis) clis.set(cfgRes.clis);
-        if (cfgRes.config) {
-          localConfig.set(cfgRes.config);
-          loadedConfig = true;
-          if (cfgRes.config.locale === "en" || cfgRes.config.locale === "zh") {
-            locale.set(cfgRes.config.locale);
-          }
-        }
-      } catch {
-        if (alive) retry = setTimeout(() => void initialize(), 5000);
-      }
+      preview.set(!ok);
+      if (ok) connected.set(true);
+      else retry = setTimeout(() => void initialize(), 5000);
     };
     void initialize();
     return () => {
       clearTimeout(retry);
       alive = false;
+    };
+  });
+
+  effect(() => {
+    if (!connected()) return;
+    metadataRevision();
+    let alive = true;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    function sync<T>(read: () => Promise<T>, accept: (value: T) => void) {
+      const load = async () => {
+        try {
+          const result = await read();
+          if (alive) accept(result);
+        } catch {
+          if (!alive) return;
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            void load();
+          }, 5000);
+          timers.add(timer);
+        }
+      };
+      void load();
+    }
+    sync(fetchAgents, items => batch(() => {
+      agents.set(items);
+      rosterLoaded.set(true);
+    }));
+    sync(fetchConfig, res => {
+      if (res.clis) clis.set(res.clis);
+      if (res.config) {
+        localConfig.set(res.config);
+        loadedConfig = true;
+        if (res.config.locale === "en" || res.config.locale === "zh") locale.set(res.config.locale);
+      }
+    });
+    sync(fetchCatalog, items => catalog.set(items));
+    return () => {
+      alive = false;
+      for (const timer of timers) clearTimeout(timer);
     };
   });
 
@@ -473,6 +523,7 @@ export function App() {
         const list = event.rooms ?? [];
         batch(() => {
           rooms.set(list);
+          roomsLoaded.set(true);
           for (const other of extras) {
             if (event.histories && other in event.histories) {
               dispatchRoom(other, { type: "SNAPSHOT", messages: event.histories[other] ?? [] });
@@ -501,15 +552,17 @@ export function App() {
           const ids = event.room_ids.slice(first);
           const area = desktopAvailable ? Window.get("main")?.state()?.display?.visibleBounds : undefined;
           const frames = conversationFrames(area, ids.length);
-          ids.forEach((id, index) => detachRoom(id, frames[index]));
+          ids.forEach((id, index) => detachRoom(id, frames[index], "service"));
         }
       } else if (event.type === "open_room") {
-        visitRoom(event.room_id, event.view, event.message_id);
+        visitRoom(event.room_id, event.view, event.message_id, "service");
       }
     });
     const stop = subscribeRoom(id, frames.receive, extras, (online) => {
       if (!online) frames.flush();
       reconnecting.set(!online);
+      if (online && disconnected) metadataRevision.update(value => value + 1);
+      disconnected = !online;
       // A healthy SSE snapshot includes the latest storage state.
       if (online) {
         storage.set("");
@@ -562,9 +615,11 @@ export function App() {
     tasksOpen.set(false);
     warning.set("");
     drawerOpen.set(false);
+    browse.set(false);
     activeView.set("chat");
     if (roomId !== activeRoomId()) chatListRef = null;
     if (messageId || runId) readingAt.delete(roomId);
+    if (project() !== undefined && (rooms().find(r=>r.id===roomId)?.work_dir ?? "") !== project()) project.set(undefined);
     activeRoomId.set(roomId);
     pendingRoom.set("");
     pinnedToBottom.set(!messageId && !runId && !readingAt.has(roomId));
@@ -603,6 +658,7 @@ export function App() {
     return taskHistoryId(room, runId);
   };
   const openPeek = (id: string, runId = "") => {
+    browse.set(false);
     terminalOpen.set(false);
     board.close();
     activeView.set("chat");
@@ -645,7 +701,7 @@ export function App() {
     peekId.set("");
     if (!position || !anchor) return;
     setTimeout(() => {
-      if (activeRoomId() !== roomId || panelShown() || tiles().length || activeView() !== "chat") return;
+      if (activeRoomId() !== roomId || panelShown() || tileIds().length || activeView() !== "chat") return;
       const index = timeline().findIndex((row) => row.id === anchor);
       if (index >= 0) chatListRef?.scrollToIndex({index, viewOffset: -position.offset, animated: false});
     }, 60);
@@ -655,12 +711,12 @@ export function App() {
     inboxOpen.set(false);
     selectRoom(run.room_id);
     followTask(run.room_id, run.id);
-    if (desktopAvailable) Window.get("main")?.focus();
+    focusMainWindow();
     setTimeout(() => composerInputRef?.focus(), 60);
   };
 
   const showInbox = () => {
-    if (desktopAvailable) Window.get("main")?.focus();
+    focusMainWindow();
     switcherOpen.set(false);
     inboxOpen.update((v) => !v);
   };
@@ -668,10 +724,26 @@ export function App() {
     pickerOpen() || agentFormOpen() || !!editingMember();
   const switchView = () => {
     if (!connected() || anotherDialog()) return;
-    if (desktopAvailable) Window.get("main")?.focus();
+    focusMainWindow();
     inboxOpen.set(false);
     switcherOpen.update(v => !v);
   };
+  const showHome = () => {
+    if (anotherDialog()) return;
+    batch(() => {
+      pendingRoom.set("");
+      board.close();
+      terminalOpen.set(false);
+      peekId.set("");
+      tasksOpen.set(false);
+      drawerOpen.set(false);
+      inboxOpen.set(false);
+      switcherOpen.set(false);
+      browse.set(false);
+      activeView.set("home");
+    });
+  };
+  keymap.bind("mod+shift+h", showHome);
   keymap.bind("mod+k", switchView);
   keymap.bind("mod+shift+i", () => { if (!anotherDialog()) showInbox(); });
   keymap.bind("mod+shift+u", () => {
@@ -703,34 +775,33 @@ export function App() {
   };
   const toggleTile = board.toggle;
 
-  const detachRoom = (id: string, frame?: WindowFrame) => {
+  const detachRoom = (id: string, frame?: WindowFrame, origin: WindowOrigin = "user") => {
     const room = () => rooms().find((r) => r.id === id);
     if (!room()) return;
     try {
       if (!desktopAvailable) throw new Error("desktop unavailable");
       const key = "conversation-" + id;
-      const previous = Window.get(key);
-      if (previous) { previous.focus(); return; }
-      const view = Window.open(() => (
-        <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="window" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={room} label={() => roomLabel(room(), rooms())}
+      const view = openAuxiliary(origin, () => (
+        <ThreadPanel rooms={rooms} notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="window" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={room} label={() => labelFor(room())}
           messages={() => getRoomState(id).messages} draft={() => drafts()[id] ?? ""}
           submitting={() => getRoomState(id).phase === "submitting"}
           onDraft={(s) => writeDraft(id, s)}
           routing={routing} onSend={() => sendInRoom(room())}
           onClose={() => Window.get(key)?.close()}
-          onOpen={(next, msg) => { selectRoom(next, msg); Window.get("main")?.focus(); }}
+          onOpen={(next, msg) => { selectRoom(next, msg); focusMainWindow(); }}
           onPeek={(next, runId) => {
             if (followTask(next, runId)) {
               openPeek(next, runId);
-              Window.get("main")?.focus();
+              focusMainWindow();
             } else detachRoom(next);
           }} />
       ), {
-        id: key, kind: "normal", title: `Tomo · ${roomLabel(room(), rooms())}`,
+        id: key, kind: "normal", title: `Tomo · ${labelFor(room())}`,
         defaultSize: frame?.size ?? { width: 510, height: 680 }, defaultPosition: frame?.origin,
         minSize: { width: 350, height: frame ? 350 : 400 },
         restoreBounds: true, resizable: true,
       });
+      if (!view) return;
       detached.update((ids) => [...new Set([...ids, id])]);
       view.on("close", () => detached.update((ids) => ids.filter((k) => k !== id)));
       if (peekId() === id) void closePreview();
@@ -740,10 +811,10 @@ export function App() {
     }
   };
 
-  const visitRoom = (id: string, mode: "main" | FocusTarget["view"], message = "") => {
+  const visitRoom = (id: string, mode: "main" | FocusTarget["view"], message = "", origin: WindowOrigin = "user") => {
     if (mode === "main") return selectRoom(id, message);
     if (mode === "window") {
-      detachRoom(id);
+      detachRoom(id, undefined, origin);
       if (!detached().includes(id)) mode = "side";
     } else if (mode === "tiles") openTiles(id);
     else openPeek(id);
@@ -787,15 +858,15 @@ export function App() {
   const quotedDraft = signal("");
   const chatActions: ChatActions = {
     focusDraft: quotedDraft,
-    sourceName: (id) => roomLabel(rooms().find((rm) => rm.id === id), rooms()),
+    sourceName: (id) => labelFor(rooms().find((rm) => rm.id === id)),
     cite: (message) => {
       citation.set(message);
-      if (desktopAvailable) Window.get("main")?.focus();
+      focusMainWindow();
     },
     source: (message) => {
       const dest = referenceTarget(message);
       if (!dest.room || !rooms().some((r) => r.id === dest.room)) return;
-      if (desktopAvailable) Window.get("main")?.focus();
+      focusMainWindow();
       if (tileIds().includes(dest.room) && dest.message) {
         const history = board.history()[dest.room];
         if (history && !runHistory(getRoomState(dest.room).messages, history).some((m) => m.id === dest.message)) {
@@ -834,13 +905,13 @@ export function App() {
     inboxOpen.set(false);
     switcherOpen.set(false);
     selectRoom(id);
-    if(desktopAvailable) Window.get("main")?.focus();
+    focusMainWindow();
     setTimeout(()=>composerInputRef?.focus(),80);
   };
   const terminals = createTerminalDeck(showTerminal, (text) => warning.set(text), (id, text) => {
     quoteDraft(id,text);
     showTerminal(id);
-    if (desktopAvailable) Window.get("main")?.focus();
+    focusMainWindow();
     if (tiles().length) {
       board.latest(id);
       quotedDraft.set(id);
@@ -963,6 +1034,10 @@ export function App() {
 
   const handleConfirmPicker = async (title: string, picked: AgentProfile[]) => {
     const agentIds = picked.map((a) => a.id);
+    if (pickerMode() === "home") {
+      home.selected.set(agentIds);
+      return;
+    }
     const membersPayload = picked.map((a, idx) => ({
       agent_id: a.id,
       alias: a.name,
@@ -1160,6 +1235,7 @@ export function App() {
     });
     if (reqRes.rejected) return false;
 
+    routing.submitted(rm.id);
     attachments.take(rm.id);
     writeDraft(rm.id, "");
     if (rm.id === activeRoomId()) {
@@ -1207,12 +1283,50 @@ export function App() {
     if (canSendNow()) await sendInRoom(activeRoom());
   };
 
+  const startFromHome = async () => {
+    if (home.sending() || !connected() || reconnecting() || !attachments.ready(HOME_DRAFT) || home.invalid()) return;
+    const people = home.people();
+    const text = home.text();
+    if (!people.length || (!text.trim() && !attachments.has(HOME_DRAFT))) return;
+    home.sending.set(true);
+    home.error.set("");
+    const files = attachments.take(HOME_DRAFT);
+    const named = home.mentions().length > 0;
+    const initial = activeRoomId();
+    let created = false;
+    try {
+      const title = shortTitle(plainPreview(text) || files[0]?.name || "");
+      const room = await createRoom(title, people.map(a => a.id), undefined, home.directory());
+      created = true;
+      batch(() => {
+        upsertRoom(room);
+        dispatchRoom(room.id, { type: "SERVER_SYNC", messages: [] });
+        if (home.text() === text) home.text.set("");
+        writeDraft(room.id, text);
+        attachments.restore(room.id, files);
+        if (!named && people.length > 1) routing.choose(room.id, "all");
+        if (activeView() === "home" || (activeView() === "chat" && (activeRoomId() === initial || activeRoomId() === room.id))) selectRoom(room.id);
+      });
+      // Don't send to a partial roster after a concurrent agent deletion.
+      if (people.some(a => !room.members.some(m => m.agent_id === a.id))) {
+        warning.set(local("成员已变化，请核对收件人再发送。", "The roster changed. Check recipients before sending."));
+        return;
+      }
+      await sendInRoom(room);
+    } catch (error) {
+      if (!created) attachments.restore(HOME_DRAFT, files);
+      home.error.set(String(error));
+    } finally {
+      home.sending.set(false);
+    }
+  };
+
   const terminalView = (overlay: boolean) => (
       <Each of={activeView() === "chat" && terminalOpen() && terminalRoom() && terminalOverlay() === overlay ? [terminalTarget()] : []} key={(id) => id}>
         {(id) => {
           const room = () => rooms().find((r) => r.id === id());
           return <TerminalPanel deck={terminals} room={room}
-            title={() => tiles().length ? roomLabel(room(), rooms()) : word("terminals")}
+            title={() => tiles().length ? labelFor(room()) : word("terminals")}
             narrow={() => overlay}
             onClose={() => terminalOpen.set(false)} />;
         }}
@@ -1222,14 +1336,29 @@ export function App() {
 
   return (
     <View class="flex-1 bg-sidebar">
+    {narrowWindow() ? (
+      <View class="h-10 pl-[80px] pr-3 flex-row items-center gap-2">
+        <View role="button" accessibilityLabel={navOnly() ? word("back") : local("会话列表", "Chat list")}
+          onPress={() => browse.update(value => !value)}
+          class="flex-row items-center gap-1.5 h-8 px-2 rounded-lg hover:bg-sidebar-accent">
+          <Icon name={navOnly() ? "chevron-left" : "columns"} size={16} tone="foreground" />
+          <Text class="text-[13px] font-medium text-foreground">{navOnly() ? word("back") : tr().roomsSection}</Text>
+        </View>
+        <View class="flex-1" />
+        {development && !navOnly() ? <Text class="text-[10px] font-semibold text-muted-foreground">TOMO DEV</Text> : null}
+      </View>
+    ) : null}
     <View class="flex-1 flex-row bg-sidebar">
       <ResizablePanelGroup handleAccessibilityLabel={word("resizeSidebar")} handleClass={handleClass} handleThumbClass={thumbClass}>
-      <ResizablePanel fixed visible={!hideSidebar()} size={panels.size("sidebar")} minSize={218}
-        maxSize={Math.max(218, Math.min(450, windowWidth() - (panelShown() ? 740 : 460)))}
+      <ResizablePanel fixed={!navOnly()} visible={!hideSidebar()} size={navOnly() ? null : panels.size("sidebar")} minSize={218}
+        maxSize={navOnly() ? null : Math.max(218, Math.min(450, windowWidth() - (panelShown() ? 740 : 460)))}
         onResize={({size}) => panels.resize("sidebar",size)}>
-      <View class="flex-1 w-full bg-sidebar flex-col pt-11">
-        <View class="shrink-0 px-3.5 pb-3 flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-2.5">
+      <View class={`flex-1 w-full bg-sidebar flex-col ${navOnly() ? "pt-1" : "pt-10"}`}>
+        <View class="shrink-0 px-3 pb-2.5 flex-row items-center justify-between gap-1">
+          <View role="button" accessibilityLabel={local("首页", "Home")} onPress={showHome}
+            tooltip={hint(local("首页","Home")+"  "+keymap.label("mod+shift+h"))}
+            style={continuousSurface(10)}
+            class="flex-row items-center gap-2 px-1.5 py-1 hover:bg-sidebar-accent active:bg-foreground/10">
             <View
               style={{
                 width: 30,
@@ -1243,6 +1372,8 @@ export function App() {
               <Image src={tomoIcon} style={{ width: 30, height: 30 }} class="object-cover" />
             </View>
             <Text class="text-base font-semibold text-foreground">Tomo</Text>
+            {development ? <Text class="text-[10px] font-semibold text-primary">DEV</Text> : null}
+            <Icon name="home" size={14} tone={activeView()==="home"?"foreground":"muted"} />
           </View>
           {reconnecting() || !connected() || roomBusy() ? (
             <View class="shrink min-w-0 flex-row items-center gap-1.5 px-1">
@@ -1283,8 +1414,8 @@ export function App() {
                 <Text class="text-[13px] font-medium text-foreground">{word("inbox")}</Text>
               </View>
               {unreadResults() && !pendingCount() ? (
-                <View class="px-1.5 py-0.5 rounded-md bg-emerald-500/12">
-                  <Text class="text-[11px] font-medium text-emerald-600">{word("resultNew")} {unreadResults()}</Text>
+                <View class="px-1.5 py-0.5 rounded-md bg-primary/10">
+                  <Text class="text-[11px] font-medium text-accent-foreground">{word("resultNew")} {unreadResults()}</Text>
                 </View>
               ) : activeTasks().length ? (
                 <View class={`px-1.5 py-0.5 rounded-md ${pendingCount() ? "bg-amber-500/15" : "bg-sidebar-accent"}`}>
@@ -1298,7 +1429,7 @@ export function App() {
           <View
             role="button"
             accessibilityLabel={tr().agentsNav}
-            onPress={() => { pendingRoom.set(""); activeView.set("agents"); }}
+            onPress={() => { pendingRoom.set(""); browse.set(false); activeView.set("agents"); }}
             style={continuousSurface(10)}
             class={`flex-row items-center justify-between px-2.5 h-[34px] ${
               activeView() === "agents"
@@ -1320,7 +1451,7 @@ export function App() {
         </View>
 
         <View class="shrink-0 mx-3 pt-3 pb-2 mt-1 border-t border-sidebar-border/80 flex-row items-center justify-between gap-1">
-          <Text class="flex-1 pl-1 text-xs font-medium text-muted-foreground line-clamp-1">{tr().roomsSection}</Text>
+          <ProjectScope rooms={rooms} project={project} onChoose={dir=>project.set(dir)} />
           <View role="button" accessibilityLabel={word(focusedRooms() ? "focusOff" : "focusOn")}
             accessibilityState={{ selected: focusedRooms() }} tooltip={hint(word(focusedRooms() ? "focusOff" : "focusOn"))}
             onPress={() => focusedRooms.update((on) => !on)} style={continuousSurface(8)}
@@ -1352,10 +1483,11 @@ export function App() {
                 <View class="gap-0.5">
                   <View
                     role="button"
-                    accessibilityLabel={roomLabel(rm(), rooms())}
+                    accessibilityLabel={labelFor(rm())}
                     onPress={() => switchChat(rm().id)}
-                    style={continuousSurface(10)}
-                    class={`flex-row items-center gap-2.5 px-2 py-2 ${
+                    accessibilityState={{selected:selected()}}
+                    style={continuousSurface(13)}
+                    class={`flex-row items-center gap-2.5 px-2.5 py-2 ${
                       selected()
                         ? "bg-sidebar-accent"
                         : "hover:bg-sidebar-accent/55 active:bg-sidebar-accent"
@@ -1364,13 +1496,13 @@ export function App() {
                     <ConversationAvatar room={rm} busy={isWorking} />
                     <View class="flex-1 min-w-0 gap-0.5">
                       <View class="flex-row items-center justify-between gap-1.5">
-                        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">
-                          {roomLabel(rm(), rooms())}
+                        <Text class={`flex-1 text-[13px] line-clamp-1 ${selected()?"font-semibold text-sidebar-accent-foreground":"font-medium text-foreground"}`}>
+                          {labelFor(rm())}
                         </Text>
                         {hasKids() ? (
                           <View
                             role="button"
-                            accessibilityLabel={`${roomLabel(rm(), rooms())} ${group().expanded ? word("minimize") : word("expand")}`}
+                            accessibilityLabel={`${labelFor(rm())} ${group().expanded ? word("minimize") : word("expand")}`}
                             onPress={() => toggleGroup(rm().id, group().expanded)}
                             style={continuousSurface(7)}
                             class={`shrink-0 h-5 px-1.5 flex-row items-center gap-1 ${
@@ -1382,7 +1514,7 @@ export function App() {
                             {!group().expanded && group().attentionCount > 0 ? (
                               <View class="w-1.5 h-1.5 rounded-full bg-amber-500" />
                             ) : !group().expanded && group().activeCount > 0 ? (
-                              <View class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                              <View class="w-1.5 h-1.5 rounded-full bg-indigo-500" />
                             ) : null}
                             <Text class="text-[11px] font-medium text-muted-foreground">
                               {group().children.length}
@@ -1390,7 +1522,7 @@ export function App() {
                             <Icon name={group().expanded ? "chevron-down" : "chevron-right"} size={10} tone="muted" />
                           </View>
                         ) : needsReply() || hasDraft(rm().id) || isWorking() || rm().members.length > 1 ? (
-                          <Text class={`shrink-0 text-[11px] font-medium ${needsReply() ? "text-amber-600" : isWorking() ? "text-emerald-600" : "text-muted-foreground"}`}>
+                          <Text class={`shrink-0 text-[11px] font-medium ${needsReply() ? "text-amber-600" : isWorking() ? "text-accent-foreground" : "text-muted-foreground"}`}>
                             {needsReply() ? word("attention") : hasDraft(rm().id) ? word("draftBadge") : isWorking() ? statusLabel(rm().status) : tr().membersCount(rm().members.length)}
                           </Text>
                         ) : null}
@@ -1400,7 +1532,7 @@ export function App() {
                           ? `${group().parentTitle} · `
                           : ""}
                         {rm().resolution ? eventLabel(rm().resolution!) :
-                          plainPreview((rm().status === "error" ? failureText(rm().last_preview) : rm().last_preview ?? "").replace(/^\[子区\] /, "")) || rm().members.map((m) => m.alias).join("、")}
+                          plainPreview(roomPreview(rm()).replace(/^\[子区\] /, "")) || rm().members.map((m) => m.alias).join("、")}
                       </Text>
                     </View>
                   </View>
@@ -1418,7 +1550,7 @@ export function App() {
                           return (
                             <View
                               role="button"
-                              accessibilityLabel={roomLabel(child(), rooms())}
+                              accessibilityLabel={labelFor(child())}
                               onPress={() => switchChat(child().id)}
                               style={continuousSurface(8)}
                               class={`h-8 px-2 flex-row items-center gap-2 ${
@@ -1436,7 +1568,7 @@ export function App() {
                                 animate={false}
                               />
                               <Text class="flex-1 text-[13px] text-foreground line-clamp-1">
-                                {roomLabel(child(), rooms())}
+                                {labelFor(child())}
                               </Text>
                               {cNeedsReply() ? (
                                 <View class="flex-row items-center gap-1 shrink-0">
@@ -1444,7 +1576,7 @@ export function App() {
                                   <Text class="text-[10px] font-medium text-amber-600">{word("attention")}</Text>
                                 </View>
                               ) : cWorking() ? (
-                                <View class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                                <View class="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
                               ) : cDraft() ? (
                                 <Text class="text-[10px] text-muted-foreground shrink-0">{word("draftBadge")}</Text>
                               ) : child().resolution ? (
@@ -1457,7 +1589,7 @@ export function App() {
                       {group().hiddenCount > 0 ? (
                         <View
                           role="button"
-                          accessibilityLabel={`${roomLabel(rm(), rooms())} +${group().hiddenCount}`}
+                          accessibilityLabel={`${labelFor(rm())} +${group().hiddenCount}`}
                           onPress={() => toggleGroup(rm().id, false)}
                           style={continuousSurface(8)}
                           class="h-6 px-2 flex-row items-center gap-1.5 active:bg-sidebar-accent/65"
@@ -1493,12 +1625,12 @@ export function App() {
                 style={{ height: Math.min(sidebar().filed.length * 56, Math.floor(windowSize().height * 0.3)) }}>
                 <Each of={sidebar().filed} key={(r) => r.id}>
                   {(r) => (
-                    <View role="button" accessibilityLabel={roomLabel(r(), rooms())}
+                    <View role="button" accessibilityLabel={labelFor(r())}
                       onPress={() => { filedOpen.set(false); switchChat(r().id); }} style={continuousSurface(8)}
                       class="flex-row items-center px-2.5 py-2 gap-2 active:bg-sidebar-accent/65">
                       <ConversationAvatar room={r} busy={() => false} />
                       <View class="flex-1 min-w-0 gap-0.5">
-                        <Text class="text-[13px] text-foreground line-clamp-1">{roomLabel(r(), rooms())}</Text>
+                        <Text class="text-[13px] text-foreground line-clamp-1">{labelFor(r())}</Text>
                         <Text class="text-xs text-muted-foreground line-clamp-1">
                           {r().resolution ? eventLabel(r().resolution!) : statusLabel(r().status)} · {r().members.map((m) => m.alias).join("、")}
                         </Text>
@@ -1522,8 +1654,9 @@ export function App() {
           >
             <Icon name="settings" size={16} tone="muted" />
             <Text class="text-[13px] font-medium text-foreground">{tr().providersNav}</Text>
-            {catalog().length ? <Text class="text-xs text-muted-foreground">{catalog().length}</Text> : null}
           </View>
+          <View class="flex-row gap-0.5 items-center">
+          <AppearanceMenu />
           <View
             role="button"
             accessibilityLabel="Switch Language"
@@ -1535,13 +1668,15 @@ export function App() {
               {locale() === "zh" ? "EN" : "中文"}
             </Text>
           </View>
+          </View>
         </View>
       </View>
 
       </ResizablePanel>
-      <ResizablePanel minSize={panelShown() ? 712 : 420}>
+      <ResizablePanel visible={!navOnly()} class={narrowWindow() && (activeView() !== "chat" || !activeRoom()) ? "pl-2" : ""} minSize={narrowWindow() || detailOnly() ? 0 : panelShown() ? 712 : 420}>
         <ResizablePanelGroup handleAccessibilityLabel={word("resizePanel")} handleClass={handleClass} handleThumbClass={thumbClass}>
-          <ResizablePanel minSize={tiles().length ? 710 : 395} onLayout={({bounds}) => chatWidth.set(bounds.size.width)}>
+          <ResizablePanel visible={!detailOnly()} minSize={narrowWindow() ? 0 : tileIds().length ? 710 : 395}
+            onLayout={({bounds}) => chatWidth.set(bounds.size.width)}>
       {activeView() === "agents" ? (
         <AgentDirectory agents={agents}
           onCreate={newAgent}
@@ -1556,6 +1691,20 @@ export function App() {
           }}
           onDelete={handleDeleteAgent}
         />
+      ) : (activeView() === "home" && !rosterLoaded() && !preview()) || opening() ? (
+        <View class="flex-1 h-full py-2 pr-2">
+          <View style={continuousSurface(18)} class="flex-1 bg-background border border-border/75 items-center justify-center">
+            <Text class="text-[13px] text-muted-foreground">
+              {reconnecting() ? word("reconnect") : local("正在打开工作区…", "Opening workspace…")}
+            </Text>
+          </View>
+        </View>
+      ) : activeView() === "home" || !activeRoom() ? (
+        <Home agents={agents} rooms={rooms} tasks={activeTasks} unread={unreadResults}
+          state={home} compact={compact} connected={()=>connected() && !reconnecting()}
+          attachments={attachments} viewer={fileViewer}
+          pick={()=>{pickerMode.set(connected() ? "home" : "create");pickerOpen.set(true);}} create={newAgent}
+          send={()=>void startFromHome()} resume={switchChat} visit={visitRun} inbox={showInbox} search={switchView} />
       ) : tileIds().length > 0 && activeRoom() ? (
         <View class="flex-1 h-full bg-sidebar px-1 pb-1">
           <View class="shrink-0 flex-row items-center gap-2 h-[48px] pl-[78px] pr-2.5">
@@ -1571,13 +1720,13 @@ export function App() {
             <Scroll horizontal class="flex-1 h-10 overflow-hidden" contentClass="flex-row gap-1 items-center">
               <Each of={board.tabs().filter((rm) => !tileIds().includes(rm.id))} key={(rm) => rm.id}>
                 {(rm) => (
-                  <View role="button" accessibilityLabel={word("changePane") + " " + roomLabel(rm(), rooms())}
-                    tooltip={hint(word("tileAny") + " · " + roomLabel(rm(), rooms()))}
+                  <View role="button" accessibilityLabel={word("changePane") + " " + labelFor(rm())}
+                    tooltip={hint(word("tileAny") + " · " + labelFor(rm()))}
                     onPress={() => toggleTile(rm().id)} style={continuousSurface(9)}
                     class="max-w-[186px] h-7 pl-2 pr-2.5 flex-row items-center gap-1.5 bg-sidebar-accent/85 hover:bg-foreground/10">
                     {isBusy(rm()) ? <View class={`w-1.5 h-1.5 rounded-full ${statusDotClass(rm().status)}`} /> : null}
                     <Icon name="plus" size={12} tone="muted" />
-                    <Text class="shrink min-w-0 text-xs text-foreground line-clamp-1">{shortTitle(roomLabel(rm(), rooms()), 18)}</Text>
+                    <Text class="shrink min-w-0 text-xs text-foreground line-clamp-1">{shortTitle(labelFor(rm()), 18)}</Text>
                   </View>
                 )}
               </Each>
@@ -1611,8 +1760,8 @@ export function App() {
                         return (
                           <ResizablePanel minSize={310} size={share()}>
                             <View class="flex-1 min-w-0 min-h-0 w-full p-[3px]">
-                            <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="tile" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={r}
-                              small={board.useGrid} historyId={()=>board.history()[id()]??""} onLatest={()=>board.latest(id())} label={() => roomLabel(r(), rooms())} messages={() => getRoomState(id()).messages}
+                            <ThreadPanel rooms={rooms} notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} variant="tile" focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={r}
+                              small={board.useGrid} historyId={()=>board.history()[id()]??""} onLatest={()=>board.latest(id())} label={() => labelFor(r())} messages={() => getRoomState(id()).messages}
                               draft={() => drafts()[id()] ?? ""}
                               submitting={() => getRoomState(id()).phase === "submitting"}
                               onDraft={(s) => writeDraft(id(), s)}
@@ -1636,14 +1785,12 @@ export function App() {
             </Each>
           </ResizablePanelGroup>
         </View>
-      ) : !activeRoom() ? (
-        <FirstChat agents={agents} onCreate={newAgent} onPick={newChat} />
       ) : (
         /* Keep the header, list and composer inside one resizable chat pane. */
-        <View class={`flex-1 min-w-0 h-full py-1.5 pr-1.5 ${hideSidebar() ? "pl-1.5" : ""}`}>
-        <View style={continuousSurface(14)} class="flex-1 min-w-0 h-full flex-col bg-background border border-border/75 overflow-hidden">
-          <View class={`shrink-0 h-[52px] px-4 gap-2 flex-row items-center justify-between border-b border-border/60 ${hideSidebar() ? "pt-3" : ""}`}>
-            {hideSidebar() ? <View class="w-[64px]" /> : null}
+        <View class={`flex-1 min-w-0 h-full py-2 pr-2 ${hideSidebar() ? "pl-2" : ""}`}>
+        <View style={continuousSurface(18)} class="flex-1 min-w-0 h-full flex-col bg-background border border-border/75 overflow-hidden">
+          <View class={`shrink-0 h-[58px] px-4 gap-2 flex-row items-center justify-between border-b border-border/80 bg-card ${hideSidebar() && !narrowWindow() ? "pt-3" : ""}`}>
+            {hideSidebar() && !narrowWindow() ? <View class="w-[64px]" /> : null}
             {originRoom() ? (
               <ToolbarAction icon="chevron-left" label={turn().source ? word("goToCaller") : tr().backToParent}
                 text={compact() ? undefined : word("source")} onPress={() => selectRoom(originRoom()!.id)} />
@@ -1712,16 +1859,9 @@ export function App() {
 
           {activeRoom()?.context_count ? <ContextShelf room={activeRoom} onSource={selectRoom} /> : null}
 
-          {/* Main scrollable stream + soft scroll fade + floating slim Liquid Glass composer */}
+          {/* A short fade behind the controls avoids masking the entire scrolling layer. */}
           <View class="flex-1 min-h-0 relative">
-            {/* Soft top & bottom gradient mask so messages dissolve smoothly behind the floating glass composer */}
-            <View
-              class="flex-1 min-h-0"
-              style={{
-                maskImage:
-                  "linear-gradient(to bottom, transparent 0%, #000 2.5%, #000 84%, rgba(0,0,0,0.22) 95%, transparent 100%)",
-              }}
-            >
+            <View class="flex-1 min-h-0">
             {loadingMessages() ? (
               <View class="flex-1 items-center justify-center">
                 <Text class="text-xs text-muted-foreground">{word("loadingMessages")}</Text>
@@ -1777,7 +1917,7 @@ export function App() {
               {(msg) => {
                 const shape = messageShape(msg);
                 const markdown = computed(() => hasMarkdownSyntax(msg().content));
-                return <View class={`w-full max-w-[740px] self-center ${highlighted() === msg().id ? "rounded-2xl bg-amber-500/12 px-2 py-1" : ""}`}>
+                return <View class={`w-full max-w-[756px] self-center ${highlighted() === msg().id ? "rounded-2xl bg-amber-500/12 px-2 py-1" : ""}`}>
                   {shape.kind() === "system" ? (
                     <View class="items-center py-1">
                       <View class="px-3 py-1 rounded-full bg-muted/70">
@@ -1804,7 +1944,7 @@ export function App() {
                     <View class="max-w-[92%] border-l-2 border-emerald-500/55 pl-3.5 py-1 gap-1.5">
                       <View class="flex-row gap-2 items-center">
                         <Text class="text-xs font-medium text-foreground">{msg().author_name}</Text>
-                        <Text class="text-xs text-emerald-600">{word(msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
+                        <Text class="text-xs text-accent-foreground">{word(msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
                         <SourceButton message={msg} actions={chatActions} />
                         <CitationButton message={msg} actions={chatActions} />
                         {msg().delivery === "queued" ? <Text class="text-xs text-muted-foreground">{word("queuedNote")}</Text> : null}
@@ -1821,8 +1961,8 @@ export function App() {
                         </View>
                       ) : null}
                       <MessageAttachments message={msg} viewer={fileViewer} />
-                      {shape.content() ? <View style={continuousSurface(18)} class="max-w-[76%] px-4 py-2.5 bg-primary">
-                        <Text class="text-sm text-primary-foreground">{msg().content}</Text>
+                      {shape.content() ? <View style={continuousSurface(18)} class="max-w-[78%] px-4 py-2.5 bg-accent">
+                        <Text class="text-[15px] text-accent-foreground">{msg().content}</Text>
                       </View> : null}
                       {msg().delivery || msg().deliveries ? <DeliveryReceipt message={msg} /> : null}
                     </View>
@@ -1905,7 +2045,7 @@ export function App() {
 
                         {shape.writing() ? (
                           <View class="flex-row items-center gap-1.5">
-                            <View class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            <View class="w-1.5 h-1.5 rounded-full bg-indigo-500" />
                             <Text class="text-[11px] text-muted-foreground">{tr().streamingHint}</Text>
                           </View>
                         ) : null}
@@ -1940,7 +2080,7 @@ export function App() {
                   accessibilityLabel={tr().backToBottom}
                   onPress={() => {
                     pinnedToBottom.set(true);
-                    scrollToBottom(true);
+                    scrollToBottom(false);
                   }}
                   style={interactiveGlassPill(isDarkAppearance())}
                   class="px-3 h-7 flex-row gap-1.5 items-center justify-center"
@@ -1951,14 +2091,18 @@ export function App() {
               </View>
             ) : null}
 
-            {/* Floating Liquid Glass Composer & Overlays anchored over scrolling content */}
+            {/* Always measure the controls independently of the transcript. */}
             <View
               style={{ position: "absolute", left: 0, right: 0, bottom: 0, pointerEvents: "box-none" }}
               testID="chat-composer-overlay"
               onLayout={({ bounds }) => composerInset.set(Math.max(120, Math.ceil(bounds.size.height) + 12))}
               class={`pb-3 pt-2 items-center ${compact() ? "px-3.5" : "px-6"}`}
             >
-              <View style={{ pointerEvents: "box-none" }} class="w-full max-w-[784px] gap-1.5">
+              <View style={{
+                pointerEvents: "none", position:"absolute", left:0, right:0, top:-12, bottom:0,
+                backgroundImage: `linear-gradient(to bottom, ${token("background").slice(0, 7)}00, ${token("background")} 32px, ${token("background")})`,
+              }} />
+              <View style={{ pointerEvents: "box-none" }} class="w-full max-w-[772px] gap-1.5">
                 {warning() ? (
                   <View role="button" onPress={() => warning.set("")} style={continuousSurface(12)} class="py-2 px-3 bg-destructive/10">
                     <Text class="text-xs text-destructive line-clamp-3">{warning()}</Text>
@@ -1988,11 +2132,7 @@ export function App() {
                     <Icon name="chevron-right" size={12} tone="foreground" />
                   </View>
                 ) : null}
-                {currentRun() ? (
-                  <View style={floatingGlass(14, isDarkAppearance(), "menu")} class="px-3 py-1.5">
-                    <RunControls messages={activeMessages} onReview={showInbox} run={currentRun} onError={(s) => warning.set(s)} onOpenTasks={openTaskPanel} />
-                  </View>
-                ) : null}
+                <RunNotice messages={activeMessages} onReview={showInbox} run={currentRun} />
                 <ObserverNote id={activeRoomId} notes={notes} source={message => {
                   pinnedToBottom.set(false);
                   highlighted.set("");
@@ -2001,99 +2141,102 @@ export function App() {
                 }} />
                 <MentionSuggestions menu={mentions} />
                 <View
-                  style={floatingGlass(23, isDarkAppearance(), hasDraft(activeRoomId()) ? "composerActive" : "composer")}
+                  style={paneComposer(isDarkAppearance(), hasDraft(activeRoomId()))}
                   onFileDrop={({uris}) => attachments.drop(activeRoomId(), uris)}
-                  class="gap-1.5 py-2.5 pl-3 pr-2.5"
+                  class="gap-2.5 pt-3.5 pb-2.5 px-3"
                 >
                   <DraftAttachments id={activeRoomId} drafts={attachments} viewer={fileViewer} />
-                  <View class="flex-row items-end gap-2">
-                    <AttachButton id={activeRoomId} drafts={attachments} focus={() => composerInputRef?.focus()} />
-                    <View class="flex-1 pb-1">
-                      <Input
-                        ref={(el) => {
-                          composerInputRef = el;
-                        }}
-                        value={draft()} multiline
-                        pasteBehavior="report" pasteMaxSize={maxFile}
-                        onPaste={event => attachments.paste(activeRoomId(), event, composerInputRef)}
-                        onContentSizeChange={({size}) => draftTextHeight.set(size.height)}
-                        onLayout={({bounds}) => draftTextWidth.set(bounds.size.width)}
-                        style={{height:composerHeight(draftTextHeight(), "main", draft(), draftTextWidth())}}
-                        accessibilityLabel={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
-                        placeholder={
-                          currentRun()?.question ? word("awaitingHint") : currentRun() ? word("feedbackHint")
-                            : !audience().length ? word("needRecipient") : (activeRoom()?.members.length ?? 0) > 1 ? word("mentionHint") : tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")
-                        }
-                        submitBehavior="submit"
-                        onFocus={mentions.focus}
-                        onBlur={mentions.blur}
-                        onSelectionChange={mentions.selection}
-                        onCompositionChange={mentions.composition}
-                        onChange={({ value }) => {
-                          mentions.reset();
-                          routing.typed(activeRoom(), value);
-                          writeDraft(activeRoomId(), value);
-                        }}
-                        onSubmit={() => { if (!mentions.submit()) void handleSend(); }}
-                        class="text-sm text-foreground"
-                      />
-                    </View>
-                    <View
-                      role="button"
-                      accessibilityLabel="Send"
-                      accessibilityState={{ disabled: !canSendNow() }}
-                      onPress={() => void handleSend()}
-                      style={glassMainAction(isDarkAppearance(), !canSendNow(), "opaque")}
-                      class="w-8 h-8 items-center justify-center"
-                    >
-                      {activePhase() === "submitting" ? (
-                        <Text class={`text-xs font-medium ${canSendNow() ? "text-primary-foreground" : "text-muted-foreground"}`}>…</Text>
-                      ) : (
-                        <Icon
-                          name="arrow-up"
-                          size={17}
-                          strokeWidth={2.2}
-                          tone={canSendNow() ? "primary-foreground" : "muted"}
-                        />
-                      )}
-                    </View>
+                  <View class="px-1.5">
+                    <Input
+                      ref={(el) => {
+                        composerInputRef = el;
+                      }}
+                      value={draft()} multiline
+                      pasteBehavior="report" pasteMaxSize={maxFile}
+                      onPaste={event => attachments.paste(activeRoomId(), event, composerInputRef)}
+                      onContentSizeChange={({size}) => draftTextHeight.set(size.height)}
+                      onLayout={({bounds}) => draftTextWidth.set(bounds.size.width)}
+                      style={{height:composerHeight(draftTextHeight(), "main", draft(), draftTextWidth()), placeholderColor: token("muted-foreground")}}
+                      accessibilityLabel={tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")}
+                      placeholder={
+                        currentRun()?.question ? word("awaitingHint") : currentRun() ? word("feedbackHint")
+                          : !audience().length ? word("needRecipient") : (activeRoom()?.members.length ?? 0) > 1 ? word("mentionHint") : tr().composerPlaceholder(activeRoom()?.title ?? "Tomo")
+                      }
+                      submitBehavior="submit"
+                      onFocus={mentions.focus}
+                      onBlur={mentions.blur}
+                      onSelectionChange={mentions.selection}
+                      onCompositionChange={mentions.composition}
+                      onChange={({ value }) => {
+                        mentions.reset();
+                        routing.typed(activeRoom(), value);
+                        writeDraft(activeRoomId(), value);
+                      }}
+                      onSubmit={() => { if (!mentions.submit()) void handleSend(); }}
+                      class="text-[15px] text-foreground"
+                    />
                   </View>
-                </View>
-
-                <View class="flex-row items-center justify-between gap-2 px-2">
-                  {(activeRoom()?.members.length ?? 0) > 1 ? (
-                    <Recipients room={activeRoom} target={target} draft={draft} compact={compact}
-                      onTarget={(id) => {choose(id); composerInputRef?.focus();}} />
-                  ) : (
-                    <View class="flex-1 min-w-0">
-                      <View role="button" accessibilityLabel={tr().engineModelLabel}
-                        onPress={() => { const m = primaryMember(); if (m) editingMember.set(m); }}
-                        style={continuousSurface(8)}
-                        class="flex-row items-center gap-1.5 px-1.5 h-7 self-start hover:bg-muted active:bg-foreground/10">
-                        <Text class="shrink text-xs text-muted-foreground line-clamp-1">
-                          {primaryMember()?.alias} · {activeRoom()?.copy_base ? word("copyMode") : activeRoom()?.delegated && !activeRoom()?.shared_tools ? word("readOnly") : tr().thinkingShort(primaryMember()?.effort ?? "")}
-                        </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <AttachButton id={activeRoomId} drafts={attachments} focus={() => composerInputRef?.focus()} />
+                    {(activeRoom()?.members.length ?? 0) > 1 ? (
+                      <Recipients room={activeRoom} target={target} draft={draft} compact={compact}
+                        onTarget={(id) => {choose(id); composerInputRef?.focus();}} />
+                    ) : (
+                      <View class="flex-1 min-w-0">
+                        <View role="button" accessibilityLabel={tr().engineModelLabel}
+                          tooltip={hint(tr().engineModelLabel)}
+                          onPress={() => { const m = primaryMember(); if (m) editingMember.set(m); }}
+                          style={continuousSurface(8)}
+                          class="flex-row items-center gap-1.5 px-1.5 h-7 self-start hover:bg-muted active:bg-foreground/10">
+                          <Text class="shrink text-xs text-muted-foreground line-clamp-1">
+                            {modelLabel()}
+                          </Text>
+                          <Icon name="chevron-down" size={11} tone="muted" />
+                        </View>
                       </View>
-                    </View>
-                  )}
-                  {activeRoom()?.copy_base ? <ChangesButton onQuote={addDiff} room={activeRoom} /> : (
-                    <View
-                      role="button"
-                      accessibilityLabel={tr().workDirLabel}
-                      tooltip={hint(activeRoom()?.work_dir || tr().workDirLabel)}
-                      onPress={() => workspaceOpen.set(true)}
-                      style={continuousSurface(8)}
-                      class="max-w-[44%] flex-row items-center gap-1.5 px-2 h-7 hover:bg-muted active:bg-foreground/10"
-                    >
-                      <Icon name="folder" size={14} tone="muted" />
-                      <Text class="shrink text-xs font-medium text-muted-foreground line-clamp-1">
-                        {activeRoom()?.work_dir
-                          ? shortWorkDir(activeRoom()?.work_dir)
-                          : tr().blankWorkspace}
-                      </Text>
-                      <Icon name="chevron-down" size={11} tone="muted" />
-                    </View>
-                  )}
+                    )}
+                    {activeRoom()?.copy_base ? <ChangesButton onQuote={addDiff} room={activeRoom} /> : (
+                      <View
+                        role="button"
+                        accessibilityLabel={tr().workDirLabel}
+                        tooltip={hint(activeRoom()?.work_dir || tr().workDirLabel)}
+                        onPress={() => workspaceOpen.set(true)}
+                        style={continuousSurface(8)}
+                        class="max-w-[34%] flex-row items-center gap-1.5 px-2 h-7 hover:bg-muted active:bg-foreground/10"
+                      >
+                        <Icon name="folder" size={14} tone="muted" />
+                        <Text class="shrink text-xs font-medium text-muted-foreground line-clamp-1">
+                          {activeRoom()?.work_dir
+                            ? shortWorkDir(activeRoom()?.work_dir)
+                            : tr().blankWorkspace}
+                        </Text>
+                        <Icon name="chevron-down" size={11} tone="muted" />
+                      </View>
+                    )}
+                    {currentRun() && !hasDraft(activeRoomId()) ? (
+                      <RunStopButton variant="main" rooms={rooms} justSubmitted={routing.justSubmitted} run={currentRun} onError={(s) => warning.set(s)} />
+                    ) : (
+                      <View
+                        role="button"
+                        accessibilityLabel="Send"
+                        accessibilityState={{ disabled: !canSendNow() }}
+                        onPress={() => void handleSend()}
+                        style={glassMainAction(isDarkAppearance(), !canSendNow(), "opaque")}
+                        class="w-[34px] h-[34px] items-center justify-center"
+                      >
+                        {activePhase() === "submitting" ? (
+                          <Text class={`text-xs font-medium ${canSendNow() ? "text-primary-foreground" : "text-muted-foreground"}`}>…</Text>
+                        ) : (
+                          <Icon
+                            name="arrow-up"
+                            size={18}
+                            strokeWidth={2.2}
+                            tone={canSendNow() ? "primary-foreground" : "muted"}
+                          />
+                        )}
+                      </View>
+                    )}
+                  </View>
                 </View>
               </View>
             </View>
@@ -2103,15 +2246,15 @@ export function App() {
       )}
 
           </ResizablePanel>
-          <ResizablePanel fixed visible={panelShown()} size={rightWidth()}
+          <ResizablePanel fixed={!detailOnly()} visible={panelShown()} size={detailOnly() ? null : rightWidth()}
             minSize={terminalOpen() ? 380 : 318}
-            maxSize={Math.max(318,windowWidth() - (hideSidebar() ? 0 : panels.size("sidebar")) - (tiles().length ? 710 : 395))}
+            maxSize={detailOnly() ? null : Math.max(318,windowWidth() - (hideSidebar() ? 0 : panels.size("sidebar")) - (tileIds().length ? 710 : 395))}
             onResize={({size}) => panels.resize(rightPanel(),size)}>
-      <View class="flex-1 h-full py-1.5 pr-1.5">
-      <View style={continuousSurface(14)} class="flex-1 h-full bg-background border border-border/75 overflow-hidden">
+      <View class={`flex-1 h-full pb-2 pr-2 ${detailOnly() ? narrowWindow() ? "pl-2 pt-1" : "pl-2 pt-10" : "pt-2"}`}>
+      <View style={continuousSurface(18)} class="flex-1 h-full bg-background border border-border/75 overflow-hidden">
       {activeView() === "chat" && peekRoom() ? (
-        <ThreadPanel notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={peekRoom} messages={peekMessages} draft={peekDraft}
-          label={() => roomLabel(peekRoom(), rooms())} historyId={peekRun} onLatest={() => peekRun.set("")}
+        <ThreadPanel rooms={rooms} notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={peekRoom} messages={peekMessages} draft={peekDraft}
+          label={() => labelFor(peekRoom())} historyId={peekRun} onLatest={() => peekRun.set("")}
           submitting={() => getRoomState(peekId()).phase === "submitting"}
           onDraft={(s) => writeDraft(peekId(), s)}
           routing={routing} onSend={() => sendInRoom(peekRoom())}
@@ -2122,7 +2265,7 @@ export function App() {
       {terminalView(false)}
 
       {showTaskHistory() ? (
-        <TaskPanel onQuote={addDiff} initialRun={viewedTask} onTile={openTaskTiles} onReview={showInbox} room={activeRoom} rooms={rooms} terminalRevision={terminals.revision}
+        <TaskPanel onQuote={addDiff} initialRun={viewedTask} canTile={() => windowWidth() >= 790} onTile={openTaskTiles} onReview={showInbox} room={activeRoom} rooms={rooms} terminalRevision={terminals.revision}
           onTerminal={(t) => visitTerminal(t,false)} onPeek={openPeek} onDetach={detachRoom} onClose={() => tasksOpen.set(false)} />
       ) : null}
 
@@ -2174,7 +2317,7 @@ export function App() {
       </ResizablePanelGroup>
       {terminalView(true)}
       <AttachmentViewer viewer={fileViewer} />
-      {choosePane() && tiles().length ? <ConversationPicker mode="tile" room={activeRoom} rooms={rooms}
+      {choosePane() && tileIds().length ? <ConversationPicker mode="tile" room={activeRoom} rooms={rooms}
         selected={tileIds} onChoose={(id) => toggleTile(id)} onClose={() => choosePane.set(false)} /> : null}
 
       {citation() ? (
@@ -2221,9 +2364,10 @@ export function App() {
       <PickerDialog
         open={() => pickerOpen() && !agentFormOpen()}
         mode={pickerMode}
+        initialSelection={() => home.people().map(agent => agent.id)}
         agents={agents}
         existingAgentIds={existingAgentIds}
-        onClose={() => pickerOpen.set(false)}
+        onClose={() => { pickerOpen.set(false); pickerMode.set("create"); }}
         onCreateAgent={(pick) => {
           pickCreatedAgent = pick;
           editingAgent.set(null);

@@ -22,14 +22,15 @@ export function engineName(engine: EngineKind) {
 }
 
 export function memberSubtitle(member: Member) {
-  return [engineName(member.engine), member.model !== member.alias ? member.model : ""]
+  const engine = engineName(member.engine);
+  return [engine, member.model !== member.alias && member.model !== engine ? member.model : ""]
     .filter(Boolean)
     .join(" · ");
 }
 
 export function agentSubtitle(a: AgentProfile): string {
   const engine = engineName(a.engine);
-  return [engine, a.model && a.model !== a.name ? a.model : "", a.effort ? tr().thinkingShort(a.effort) : ""]
+  return [engine, a.model && a.model !== a.name && a.model !== engine ? a.model : "", a.effort ? tr().thinkingShort(a.effort) : ""]
     .filter(Boolean)
     .join(" · ");
 }

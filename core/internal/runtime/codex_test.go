@@ -11,6 +11,30 @@ type rpcBuffer struct{ bytes.Buffer }
 
 func (*rpcBuffer) Close() error { return nil }
 
+func TestCodexSignInFailureDoesNotExposeRequestDetails(t *testing.T) {
+	c := newCodexAppClient()
+	var stage string
+	turn := &codexTurnState{done: make(chan error, 1), emit: func(v Chunk) { stage = v.Stage }}
+	c.turns["test"] = turn
+	const raw = "unexpected status 401 Unauthorized: authentication failed, request id: private"
+	const expected = "Codex 登录验证失败（401）。请确认本机已登录后重试。"
+	c.handleNotification("error", json.RawMessage(`{"threadId":"test","message":"`+raw+`"}`))
+	c.handleNotification("turn/completed", json.RawMessage(`{"threadId":"test","turn":{"status":"failed","error":{"message":"`+raw+`"}}}`))
+	select {
+	case err := <-turn.done:
+		if err == nil || err.Error() != expected || stage != expected {
+			t.Fatal("authentication failure not translated consistently")
+		}
+	default:
+		t.Fatal("missing failed turn")
+	}
+	for _, ordinary := range []string{"unexpected status 4012", "discuss 401", "context deadline exceeded"} {
+		if codexErrorText(ordinary) != ordinary {
+			t.Error("unrelated error was reinterpreted")
+		}
+	}
+}
+
 func TestCodexAcceptsApproval(t *testing.T) {
 	c := newCodexAppClient()
 	for _, method := range []string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "unknown"} {

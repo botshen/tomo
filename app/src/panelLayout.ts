@@ -1,10 +1,11 @@
+import { development } from "./api";
 import { signal, Storage } from "nsh";
 
 // The native split group owns the drag. Persist only user resize events,
 // never the transient sizes reported by a window or a hidden panel.
 const defaults = { sidebar: 268, preview: 372, tasks: 350, settings: 328, terminal: 500, dock: 500 };
 type Panel = keyof typeof defaults;
-const key = "tomo.splitters.v1";
+const key = (development ? "dev." : "") + "tomo.splitters.v1";
 type Layout = Partial<Record<Panel, number>> & { ratios?: Record<string, number[]> };
 
 export const handleClass =

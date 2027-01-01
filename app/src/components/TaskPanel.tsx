@@ -10,7 +10,7 @@ import type { Room, RunListItem, RunRecord } from "../types";
 import { activityClock, eventLabel, progressLabel, resultLabel, resultStatus } from "../activity";
 import { TaskTrail } from "./TaskTrail";
 import { ChangesButton } from "./Changes";
-import { RunControls } from "./RunControls";
+import { ReviewCommand, RunStopButton } from "./RunControls";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
 
@@ -23,6 +23,7 @@ export function TaskPanel(props: {
   onClose: () => void;
   onReview: () => void;
   onTerminal: (item: LocalTerminal) => void;
+  canTile: () => boolean;
   onTile: (runs: RunRecord[]) => void;
   initialRun?: () => string;
   terminalRevision: () => number;
@@ -202,7 +203,7 @@ export function TaskPanel(props: {
 
   return (
     <View class="flex-1 w-full bg-sidebar border-l border-sidebar-border">
-      <View class="shrink-0 h-[52px] pl-4 pr-3 flex-row items-center justify-between border-b border-sidebar-border">
+      <View class="shrink-0 h-[58px] pl-4 pr-3 flex-row items-center justify-between border-b border-border/80 bg-card">
         <Text class="flex-1 text-sm font-semibold text-foreground">{word("history")}</Text>
         <ToolbarAction label={word("closePane")} icon="close" onPress={props.onClose} />
       </View>
@@ -232,7 +233,7 @@ export function TaskPanel(props: {
               <View class="gap-2">
                 <View class="flex-row items-center justify-between">
                   <Text class="text-xs font-medium text-muted-foreground">{word("progress")}</Text>
-                  {tree().length > 1 && tree()[0].id === focus()?.root_id ? (
+                  {props.canTile() && tree().length > 1 && tree()[0].id === focus()?.root_id ? (
                     <View
                       role="button"
                       accessibilityLabel={word("taskTiles")}
@@ -288,13 +289,10 @@ export function TaskPanel(props: {
                           ) : null}
                         </View>
                         {live(run()) ? (
-                          <RunControls
-                            compact
-                            actionsOnly
-                            onReview={props.onReview}
-                            run={run}
-                            onError={(s) => issue.set(s)}
-                          />
+                          <View class="flex-row items-center gap-1.5">
+                            <ReviewCommand run={run} onReview={props.onReview} />
+                            <RunStopButton variant="task" rooms={props.rooms} run={run} onError={(s) => issue.set(s)} />
+                          </View>
                         ) : null}
                       </View>
                       {run().room_id !== id() ? (

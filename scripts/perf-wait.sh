@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# Exercise the real macOS compositor with mock data. Instrument a disposable
+# Exercise the macOS host offscreen with mock data. Instrument a disposable
 # copy so the monitor never ships, affects dev reload, or touches live chats.
 set -euo pipefail
 peers="${1:-1}"
 seconds="${2:-10}"
-if [[ ( "$peers" != --stream && ! "$peers" =~ ^[1-8]$ ) || ! "$seconds" =~ ^[1-9][0-9]{1,2}$ ]] || ((seconds > 300)); then
-  echo 'Usage: scripts/perf-wait.sh [1-8 waiting members | --stream] [10-300 seconds]' >&2
+if [[ ( "$peers" != --stream && "$peers" != --home && ! "$peers" =~ ^[1-8]$ ) || ! "$seconds" =~ ^[1-9][0-9]{1,2}$ ]] || ((seconds > 300)); then
+  echo 'Usage: scripts/perf-wait.sh [1-8 waiting members | --stream | --home] [10-300 seconds]' >&2
   exit 2
 fi
 max_fps=10
 stream_probe=false
-if [[ "$peers" == --stream ]]; then
+home_probe=false
+if [[ "$peers" == --home ]]; then
+  home_probe=true
+  peers=1
+  max_fps=2
+  echo "Idle home with landscape and floating composer over $seconds seconds"
+elif [[ "$peers" == --stream ]]; then
   stream_probe=true
   peers=8
   max_fps=35
@@ -37,10 +43,19 @@ effect(() => {
 });
 TS
 
-printf '\nconst waitPeers = %d, waitSeconds = %d, streamProbe = %s;\n' "$peers" "$seconds" "$stream_probe" >> Collaboration.test.ts
+printf '\nconst waitPeers = %d, waitSeconds = %d, streamProbe = %s, homeProbe = %s;\n' "$peers" "$seconds" "$stream_probe" "$home_probe" >> Collaboration.test.ts
 cat >> Collaboration.test.ts <<'TS'
 
 test("native frame budget for replies", async () => {
+  if (homeProbe) {
+    const app = await openGroup();
+    await app.waitFor("发消息给 root…");
+    await app.press("首页");
+    await app.waitFor("首页输入框");
+    await app.wait(waitSeconds * 1000);
+    expect(app.shows("继续工作")).toBe(true);
+    return;
+  }
   if (streamProbe) {
     const steps = Math.round(waitSeconds * 1000 / 56);
     const app = await openReplyGroup(steps, true, true);
@@ -57,18 +72,20 @@ test("native frame budget for replies", async () => {
 TS
 
 # Ignore startup and the one-shot animation. Allow for scheduling noise.
-nsh test --offline --target macos --filter 'native frame budget' 2>&1 |
-  awk -v duration="$seconds" -v ceiling="$max_fps" '
+nsh test --offline --target macos --headless --filter 'native frame budget' 2>&1 |
+  awk -v duration="$seconds" -v ceiling="$max_fps" -v streaming="$stream_probe" '
     $1 != "TOMO_FRAME_RATE" { print; next }
     ++samples == 1 { print "Startup rate", $2; next }
     $2 ~ /^[0-9]+([.][0-9]+)?$/ {
       n++
+      if ($2 > 0) rendered++
       if ($2 >= ceiling) high++
       rates = rates sprintf(" %.1f", $2)
     }
     END {
       print "NSH fps after startup" rates
       if (n < duration / 2) { print "Insufficient samples"; exit 1 }
+      if (streaming == "true" && !rendered) { print "No frames recorded during streaming"; exit 1 }
       if (high * 2 >= n) { print "Frame rate budget exceeded", ceiling; exit 1 }
     }
   '

@@ -1,3 +1,4 @@
+import { development } from "./api";
 import { computed, signal, Storage, windowSize } from "nsh";
 import { descendants } from "./collaboration";
 import { word } from "./collabText";
@@ -5,7 +6,7 @@ import type { Message, Room, RunRecord } from "./types";
 
 type Layout = { ids: string[]; grid: boolean; chosen?: boolean };
 type Boards = Record<string, Layout>;
-const layoutKey = "tomo.panes.v1";
+const layoutKey = (development ? "dev." : "") + "tomo.panes.v1";
 
 // Legacy layouts were limited to one branch. Only layouts explicitly pinned
 // by the user in the new UI may restore a mix of unrelated conversations.

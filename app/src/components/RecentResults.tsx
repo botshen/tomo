@@ -1,7 +1,7 @@
 import { computed, effect, signal, Text, View } from "nsh";
 import { fetchOutcomes } from "../api";
 import { plainPreview } from "../collaboration";
-import { word, statusDotClass } from "../collabText";
+import { failureText, word, statusDotClass } from "../collabText";
 import { eventLabel, resultLabel, resultStatus } from "../activity";
 import type { Outcome, Room } from "../types";
 import { continuousSurface } from "../ui/glass";
@@ -117,7 +117,7 @@ export function RecentResults(props: {
               <Text
                 class={`text-[13px] line-clamp-3 ${row().status === "error" ? "text-destructive" : "text-muted-foreground"}`}
               >
-                {plainPreview(row().preview)}
+                {plainPreview(row().status === "error" ? failureText(row().preview) : row().preview)}
               </Text>
             ) : null}
             <View class="flex-row items-center gap-2 flex-wrap">

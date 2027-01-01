@@ -1,4 +1,5 @@
 import { locale, tr } from "./i18n";
+import type { Room } from "./types";
 
 const labels = {
   projectTools: ["本机工具", "Local tools"],
@@ -20,6 +21,7 @@ const labels = {
   projectTermNotice: ["适用于本项目所有会话，重启后保留。仅控制 Tomo 终端，模型内置工具另行管理。", "Applies to all project chats across restarts. Controls only Tomo terminals, separately from built-in tools."],
   oldDenied: ["旧版协作任务只允许读取和搜索。一次工具请求被拒绝，模型没有给出答复。", "A tool was denied under the old read-only assignment policy. The model sent no answer."],
   oldTimeout: ["上次执行超时，未收到完整答复。", "The previous attempt timed out before returning a complete answer."],
+  codexAuth: ["上次请求未通过 Codex 登录验证（401）。请确认本机已登录后重试。", "The last Codex request failed authentication (401). Check your local sign-in and try again."],
   resizeSidebar: ["调整侧栏宽度", "Resize sidebar"],
   resizePanel: ["调整右侧面板宽度", "Resize side panel"],
   resizeColumn: ["调整会话分栏", "Resize conversation columns"],
@@ -320,6 +322,7 @@ const labels = {
   stopping: ["正在停止", "Stopping"],
   stop: ["停止", "Stop"],
   stopTree: ["全部停止", "Stop all"],
+  stopRelated: ["停止这个任务和它发起的协作", "Stop this task and its related work"],
   stopConfirm: ["确认停止", "Confirm stop"],
   resume: ["继续任务", "Resume"],
   retry: ["重试", "Retry"],
@@ -403,17 +406,24 @@ export const word = (key: keyof typeof labels) => labels[key][locale() === "zh" 
 // Older daemons did not include a public failure category. Only match
 // their exact messages, never diagnose arbitrary words in a model reply.
 export function legacyIssue(text = "") {
+  if (text === "Codex 登录验证失败（401）。请确认本机已登录后重试。" ||
+    /^unexpected status 401(?:[ :]|$)/.test(text.trimStart())) return "auth";
   if (text === "当前权限未允许该操作，模型未返回其他结果") return "permission";
   if (text === "context deadline exceeded") return "timeout";
   return "";
 }
 export function failureText(text = "") {
   const issue = legacyIssue(text);
+  if (issue === "auth") return word("codexAuth");
   if (issue === "permission") return word("oldDenied");
   if (text === "服务重启，回复已中断，请重新发送。" || text === "服务重启，任务已中断。可在对话里要求继续未完成的部分。")
     return locale() === "zh" ? "服务已重启，可直接要求继续未完成的部分。" : "Service restarted. Ask to resume the unfinished work.";
   if (issue === "timeout") return word("oldTimeout");
   return text;
+}
+export function roomPreview(room: Pick<Room, "status" | "last_preview">) {
+  const preview = room.last_preview || "";
+  return room.status === "error" ? failureText(preview) : preview;
 }
 export function statusLabel(status?: string) {
   switch (status) {
