@@ -14,8 +14,10 @@ export function ToolTrail(props: { message: () => Message }) {
   const visible = computed(() => open() ? rows() : live() ? rows().slice(-3) : []);
   const label = () => total() ? local("工具调用 " + total() + " 次", total() + " tool calls")
     : local("最近操作", "Recent activity");
+  const hasTrace = computed(() => !!props.message().trace);
+  const hasFallback = computed(() => !hasTrace() && (rows().length > 0 || total() > 0));
   return (
-    <>{props.message().trace ? <ExecutionDetails message={props.message} /> : rows().length || total() ? <View class="gap-1 min-w-0">
+    <>{hasTrace() ? <ExecutionDetails message={props.message} /> : hasFallback() ? <View class="gap-1 min-w-0">
       <View role="button" accessibilityLabel={rows().length ? local("查看执行记录", "Show activity") : local("查看调用统计", "Show usage")}
         onPress={() => open.update(v => !v)}
         class="self-start flex-row items-center gap-1.5 py-0.5 rounded-md hover:bg-muted">

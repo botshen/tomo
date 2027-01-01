@@ -97,6 +97,7 @@ import { createTerminalDeck, TerminalPanel } from "./src/components/TerminalPane
 import { TaskPanel } from "./src/components/TaskPanel";
 import { WorkflowPicker } from "./src/components/WorkflowPicker";
 import { applyWorkflowPrompt, directApiWorkspaceWarning, engineShortBadge, isDirectApiEngine } from "./src/workflows";
+import { createScrollAnchorState, evaluateChatScroll } from "./src/scrollGuard";
 import { local, locale, tr } from "./src/i18n";
 import { engineName, memberSubtitle } from "./src/components/AgentIdentity";
 import type {
@@ -347,11 +348,14 @@ export function App() {
     chatListRef?.scrollToEnd({ animated });
   };
 
+  let scrollAnchor = createScrollAnchorState();
   const handleChatScroll = (e: ScrollEvent) => {
-    const dist = e.contentSize.height - (e.offset.y + e.size.height);
-    const nearBottom = dist <= 80 || e.contentSize.height <= e.size.height + 24;
-    if (pinnedToBottom() !== nearBottom) {
-      pinnedToBottom.set(nearBottom);
+    const res = evaluateChatScroll(scrollAnchor, pinnedToBottom(), e);
+    if (pinnedToBottom() !== res.pinned) {
+      pinnedToBottom.set(res.pinned);
+    }
+    if (res.followBottom) {
+      scrollToBottom(false);
     }
   };
 
@@ -365,8 +369,13 @@ export function App() {
       composerInputRef?.setSelection(text.length);
     },
   });
-  // Keep the task history and its open rows mounted as room summaries stream in.
+  // Memoize structural booleans so room_updated SSE events never remount the
+  // chat transcript List, composer, side thread panel, or settings drawer.
   const showTaskHistory = computed(() => activeView() === "chat" && tasksOpen() && !!activeRoom());
+  const showDrawer = computed(() => activeView() === "chat" && drawerOpen() && !!activeRoom());
+  const hasContextShelf = computed(() => (activeRoom()?.context_count ?? 0) > 0);
+  const hasCopyBase = computed(() => !!activeRoom()?.copy_base);
+  const isMultiMember = computed(() => (activeRoom()?.members.length ?? 0) > 1);
   const activeRoomState = computed(() => {
     const rm = activeRoom();
     return rm ? getRoomState(rm.id) : createInitialChatState();
@@ -396,6 +405,16 @@ export function App() {
   };
   const roomQuestion = computed(() => activeRoom()?.active_runs?.find((r) => r.status === "waiting_input" && r.id !== currentRun()?.id));
   const waiting = computed(() => relatedQuestion(rooms(), activeRoom()));
+  const showPeekPanel = computed(() => activeView() === "chat" && !!peekRoom());
+  const showStopAction = computed(() => !!currentRun() && !hasDraft(activeRoomId()));
+  const directApiHintText = computed(() =>
+    directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en"),
+  );
+  const hasDirectApiHint = computed(() => !!directApiHintText());
+  const showWaitingBanner = computed(
+    () => !!waiting() && (waiting()?.room.id !== peekId() || (!!peekRun() && peekRun() !== waiting()?.run.id)),
+  );
+  const showRoomQuestionBanner = computed(() => !!roomQuestion() && !currentRun()?.question);
   const canSendNow = computed(() => !pendingRoom() && !loadingMessages() && (noteCommand(draft()) ? !notes.read(activeRoomId()).pending :
     !!audience().length && currentRun()?.status !== "stopping" &&
     attachments.ready(activeRoomId()) && (connected()
@@ -436,6 +455,7 @@ export function App() {
     const pid = turn().source || activeRoom()?.parent_id;
     return pid ? rooms().find((r) => r.id === pid) : undefined;
   });
+  const hasOriginRoom = computed(() => !!originRoom());
   const relatedRooms = computed(() => {
     const rm = activeRoom();
     if (!rm) return [];
@@ -464,6 +484,12 @@ export function App() {
   const metadataRevision = signal(0);
   const opening = computed(() => !preview() && !activeRoom() &&
     (!roomsLoaded() || !rosterLoaded()));
+  const mainSurface = computed<"opening" | "home" | "tiles" | "chat">(() => {
+    if ((activeView() === "home" && !rosterLoaded() && !preview()) || opening()) return "opening";
+    if (activeView() === "home" || !activeRoom()) return "home";
+    if (tileIds().length > 0) return "tiles";
+    return "chat";
+  });
   let disconnected = false;
   effect(() => {
     let alive = true;
@@ -1671,7 +1697,7 @@ export function App() {
         <ResizablePanelGroup handleAccessibilityLabel={word("resizePanel")} handleClass={handleClass} handleThumbClass={thumbClass}>
           <ResizablePanel visible={!detailOnly()} minSize={narrowWindow() ? 0 : tileIds().length ? 710 : 395}
             onLayout={({bounds}) => chatWidth.set(bounds.size.width)}>
-      {(activeView() === "home" && !rosterLoaded() && !preview()) || opening() ? (
+      {mainSurface() === "opening" ? (
         <View class="flex-1 h-full py-2 pr-2">
           <View style={continuousSurface(18)} class="flex-1 bg-background border border-border/75 items-center justify-center">
             <Text class="text-[13px] text-muted-foreground">
@@ -1679,13 +1705,13 @@ export function App() {
             </Text>
           </View>
         </View>
-      ) : activeView() === "home" || !activeRoom() ? (
+      ) : mainSurface() === "home" ? (
         <Home agents={agents} rooms={rooms} tasks={activeTasks} unread={unreadResults}
           state={home} compact={compact} connected={()=>connected() && !reconnecting()}
           attachments={attachments} viewer={fileViewer}
           pick={()=>{pickerMode.set(connected() ? "home" : "create");pickerOpen.set(true);}} create={newAgent}
           send={()=>void startFromHome()} resume={switchChat} visit={visitRun} inbox={showInbox} search={switchView} />
-      ) : tileIds().length > 0 && activeRoom() ? (
+      ) : mainSurface() === "tiles" ? (
         <View class="flex-1 h-full bg-sidebar px-1 pb-1">
           <View class="shrink-0 flex-row items-center gap-2 h-[48px] pl-[78px] pr-2.5">
             <ToolbarAction label={word("back")} icon="chevron-left" text={word("back")} onPress={board.close} />
@@ -1771,9 +1797,9 @@ export function App() {
         <View style={continuousSurface(18)} class="flex-1 min-w-0 h-full flex-col bg-background border border-border/75 overflow-hidden">
           <View class={`shrink-0 h-[58px] px-4 gap-2 flex-row items-center justify-between border-b border-border/80 bg-card ${hideSidebar() && !narrowWindow() ? "pt-3" : ""}`}>
             {hideSidebar() && !narrowWindow() ? <View class="w-[64px]" /> : null}
-            {originRoom() ? (
+            {hasOriginRoom() ? (
               <ToolbarAction icon="chevron-left" label={turn().source ? word("goToCaller") : tr().backToParent}
-                text={compact() ? undefined : word("source")} onPress={() => selectRoom(originRoom()!.id)} />
+                text={compact() ? undefined : word("source")} onPress={() => { const orig = originRoom(); if (orig) selectRoom(orig.id); }} />
             ) : null}
             <View class="flex-1 min-w-0 flex-row items-center gap-1">
               <View class="flex-row items-center">
@@ -1837,7 +1863,7 @@ export function App() {
             </View>
           </View>
 
-          {activeRoom()?.context_count ? <ContextShelf room={activeRoom} onSource={selectRoom} /> : null}
+          {hasContextShelf() ? <ContextShelf room={activeRoom} onSource={selectRoom} /> : null}
 
           {/* A short fade behind the controls avoids masking the entire scrolling layer. */}
           <View class="flex-1 min-h-0 relative">
@@ -1853,6 +1879,7 @@ export function App() {
                 // from the previous list could otherwise move this one.
                 const saved = readingAt.get(id());
                 const start = saved ? timeline().findIndex(row => row.id === saved) : -1;
+                scrollAnchor = createScrollAnchorState();
                 let first = "";
                 return <List
               testID="chat-transcript"
@@ -1877,7 +1904,7 @@ export function App() {
               keyExtractor={(m) => m.id}
               initialScrollAtEnd={start < 0}
               initialScrollIndex={start < 0 ? undefined : start}
-              maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
+              maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 96 }}
               estimatedItemSize={108}
               onViewableItemsChange={({ viewableItems }) => {
                 if (id() !== activeRoomId() || !viewableItems.length) return;
@@ -2097,8 +2124,8 @@ export function App() {
                     <Text class="text-xs text-destructive line-clamp-3">{warning()}</Text>
                   </View>
                 ) : null}
-                {waiting() && (waiting()?.room.id !== peekId() || (peekRun() && peekRun() !== waiting()?.run.id)) ? (
-                  <View role="button" accessibilityLabel={word("reply")} onPress={() => openPeek(waiting()!.room.id, waiting()!.run.id)}
+                {showWaitingBanner() ? (
+                  <View role="button" accessibilityLabel={word("reply")} onPress={() => { const w = waiting(); if (w) openPeek(w.room.id, w.run.id); }}
                     style={continuousSurface(14)}
                     class="flex-row gap-2 items-center border border-amber-500/30 bg-amber-500/12 px-3 py-2">
                     <View class="w-2 h-2 rounded-full bg-amber-500" />
@@ -2110,9 +2137,9 @@ export function App() {
                     <Icon name="chevron-right" size={12} tone="foreground" />
                   </View>
                 ) : null}
-                {roomQuestion() && !currentRun()?.question ? (
+                {showRoomQuestionBanner() ? (
                   <View role="button" accessibilityLabel={word("reply") + " " + roomQuestion()?.alias}
-                    onPress={() => { choose(roomQuestion()!.member_id); }}
+                    onPress={() => { const q = roomQuestion(); if (q) choose(q.member_id); }}
                     style={continuousSurface(14)}
                     class="flex-row gap-2 items-center border border-amber-500/30 bg-amber-500/12 px-3 py-2">
                     <Text class="text-xs font-medium text-foreground">{roomQuestion()?.alias}</Text>
@@ -2165,14 +2192,14 @@ export function App() {
                       class="text-[15px] text-foreground"
                     />
                   </View>
-                  {directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en") ? (
+                  {hasDirectApiHint() ? (
                     <View
                       style={continuousSurface(8)}
                       class="px-2.5 py-1 bg-amber-500/10 border border-amber-500/20 flex-row items-center gap-1.5"
                     >
                       <Icon name="lightbulb" size={12} tone="amber" />
                       <Text class="flex-1 text-[11px] text-amber-700 dark:text-amber-400 line-clamp-1">
-                        {directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en")}
+                        {directApiHintText()}
                       </Text>
                     </View>
                   ) : null}
@@ -2188,7 +2215,7 @@ export function App() {
                         composerInputRef?.focus();
                       }}
                     />
-                    {(activeRoom()?.members.length ?? 0) > 1 ? (
+                    {isMultiMember() ? (
                       <Recipients room={activeRoom} target={target} draft={draft} compact={compact}
                         onTarget={(id) => {choose(id); composerInputRef?.focus();}} />
                     ) : (
@@ -2217,7 +2244,7 @@ export function App() {
                         </View>
                       </View>
                     )}
-                    {activeRoom()?.copy_base ? <ChangesButton onQuote={addDiff} room={activeRoom} /> : (
+                    {hasCopyBase() ? <ChangesButton onQuote={addDiff} room={activeRoom} /> : (
                       <View
                         role="button"
                         accessibilityLabel={tr().workDirLabel}
@@ -2235,7 +2262,7 @@ export function App() {
                         <Icon name="chevron-down" size={11} tone="muted" />
                       </View>
                     )}
-                    {currentRun() && !hasDraft(activeRoomId()) ? (
+                    {showStopAction() ? (
                       <RunStopButton variant="main" rooms={rooms} justSubmitted={routing.justSubmitted} run={currentRun} onError={(s) => warning.set(s)} />
                     ) : (
                       <View
@@ -2274,7 +2301,7 @@ export function App() {
             onResize={({size}) => panels.resize(rightPanel(),size)}>
       <View class={`flex-1 h-full pb-2 pr-2 ${detailOnly() ? narrowWindow() ? "pl-2 pt-1" : "pl-2 pt-10" : "pt-2"}`}>
       <View style={continuousSurface(18)} class="flex-1 h-full bg-background border border-border/75 overflow-hidden">
-      {activeView() === "chat" && peekRoom() ? (
+      {showPeekPanel() ? (
         <ThreadPanel rooms={rooms} notes={notes} attachments={attachments} actions={chatActions} onQuote={addDiff} onReview={showInbox} focusTarget={focusTarget} onLocate={target => focusTarget.set(target)} room={peekRoom} messages={peekMessages} draft={peekDraft}
           label={() => labelFor(peekRoom())} historyId={peekRun} onLatest={() => peekRun.set("")}
           submitting={() => getRoomState(peekId()).phase === "submitting"}
@@ -2292,7 +2319,7 @@ export function App() {
       ) : null}
 
       {/* Right Room Settings Drawer */}
-      {activeView() === "chat" && drawerOpen() && activeRoom() ? (
+      {showDrawer() ? (
         <Drawer
           onQuote={addDiff}
           room={activeRoom}
