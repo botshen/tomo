@@ -1,3 +1,5 @@
+import { toolTrail } from "./src/ui/toolTrail";
+import { ToolTrail } from "./src/components/ToolTrail";
 import { usageDetails } from "./src/usage";
 import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import tomoIcon from "./assets/icon.png";
@@ -310,6 +312,7 @@ export function App() {
   const workspaceOpen = signal(false);
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
+  const fullThinking = signal<Record<string, boolean>>({});
   const pinnedToBottom = signal(true);
 
   let chatListRef: ListRef | null = null;
@@ -320,6 +323,10 @@ export function App() {
     roomStates()[roomId] ?? createInitialChatState();
 
   const dispatchRoom = (roomId: string, event: ChatEvent) => {
+    if (event.type === "MESSAGE_UPSERT") toolTrail.observe(event.message);
+    if (event.type === "SNAPSHOT" || event.type === "SERVER_SYNC") {
+      for (const m of event.messages) toolTrail.observe(m);
+    }
     const existing = roomStates()[roomId];
     const cur = existing ?? createInitialChatState();
     const res = transitionChatState(cur, event);
@@ -1970,6 +1977,7 @@ export function App() {
                             />
                           ) : null}
 
+                          <ToolTrail message={msg} />
                           {shape.progress() ? <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} /> : null}
                           {shape.thinking() ? (
                             <View class="gap-1.5">
@@ -1989,7 +1997,15 @@ export function App() {
                               </View>
                               {expandedThinking()[msg().id] ? (
                                 <View style={continuousSurface(12)} class="px-3 py-2 bg-muted/50 border-l-2 border-border">
-                                  <Text class="text-xs text-muted-foreground">{msg().thinking}</Text>
+                                  <Text class="text-xs text-muted-foreground">{(msg().thinking?.length ?? 0) > 650 && !fullThinking()[msg().id]
+                                    ? "…" + msg().thinking!.slice(-600) : msg().thinking}</Text>
+                                  {(msg().thinking?.length ?? 0) > 650 ? (
+                                    <View role="button" class="self-start pt-2"
+                                      onPress={() => fullThinking.update(prev => ({...prev, [msg().id]: !prev[msg().id]}))}>
+                                      <Text class="text-xs text-muted-foreground">{fullThinking()[msg().id]
+                                        ? local("只看最近片段", "Show latest only") : local("查看完整思考", "Show full reasoning")}</Text>
+                                    </View>
+                                  ) : null}
                                 </View>
                               ) : null}
                             </View>

@@ -1,3 +1,4 @@
+import { ToolTrail } from "./ToolTrail";
 import { computed, effect, List, signal, Text, token, View } from "nsh";
 import type { InputRef, ListRef } from "nsh";
 import { Input, TextView } from "nsh/base";
@@ -366,6 +367,7 @@ export function ThreadPanel(props: {
                       <CitationButton message={msg} actions={props.actions} />
                     </View>
                     {shape.kind() === "relay" ? <MessageAttachments message={msg} viewer={viewer} /> : null}
+                    <ToolTrail message={msg} />
                     {shape.progress() ? (
                       <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} />
                     ) : null}

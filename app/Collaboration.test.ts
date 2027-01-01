@@ -2548,3 +2548,70 @@ test("a failed setup is not counted as a returned opinion and its raw provider e
   expect(failureText("ACP 切换模型 (demo) 失败: ACP error -32602: Unknown model ID: demo")).toBe("服务未识别所选模型，请检查成员的模型设置。");
   expect(failureText("API 401", "auth").includes("Codex")).toBe(false);
 });
+
+test("tool trail survives thinking and shows only reported totals after completion", async () => {
+  const bot: Message = { ...messages[0], id: "tool-trail", author_name: "Lead", author_kind: "bot",
+    status: "streaming", content: "", stage: "思考中…", thinking: "hidden thoughts" };
+  const update = (patch: Partial<Message>) =>
+    "data: " + JSON.stringify({type: "message_upsert", room_id: "root", message: {...bot, ...patch}}) + "\n\n";
+  const stream = [
+    {delay: 800, body: update({stage: "正在执行 git diff…"}) + update({stage: "正在执行 git diff…"})},
+    {delay: 500, body: update({stage: "正在执行 go test…"}) + update({thinking:"still hidden"})},
+    {delay: 2800, body: update({status:"done", stage:undefined, content:"评审结束", usage:{tool_calls:145}})},
+  ];
+  const app = await openGroup(room("root"), 1180, [], [...messages, bot], false, [], undefined, stream);
+  await app.clock!.runFor(2000);
+  await app.waitFor("go test");
+  expect(app.count("git diff")).toBe(1);
+  expect(app.shows("go test")).toBe(true);
+  expect(app.shows("still hidden")).toBe(false);
+  await app.clock!.runFor(3000);
+  await app.waitFor("工具调用 145 次");
+  expect(app.shows("go test")).toBe(false);
+  await app.press("查看执行记录");
+  await app.waitFor("go test");
+  expect(app.shows("git diff")).toBe(true);
+}, 15000);
+
+test("tool trail historical totals do not invent steps and long thoughts open as a preview", async () => {
+  const thinking = "开头" + "甲".repeat(700) + "结尾";
+  const bot: Message = { ...messages[0], id: "old-reply", author_name: "Lead", author_kind: "bot",
+    status: "done", content: "已回复", thinking, usage: {tool_calls: 145} };
+  const app = await openGroup(room("root"), 1180, [], [...messages, bot]);
+  await app.waitFor("工具调用 145 次");
+  expect(app.shows("查看执行记录")).toBe(false);
+  await app.press("查看调用统计");
+  await app.waitFor("旧消息只保存了统计，无法还原逐条操作。");
+  await app.press("查看调用统计");
+  await app.press("思考过程");
+  await app.waitFor("查看完整思考");
+  expect(app.texts().includes(thinking)).toBe(false);
+  await app.press("查看完整思考");
+  await app.waitFor("只看最近片段");
+  expect(app.texts().includes(thinking)).toBe(true);
+});
+
+test("persistent execution details reopen from history after an idle retry", async () => {
+  const started = messages[0].created_at;
+  const bot: Message = { ...messages[0], id:"persisted", author_kind:"bot", author_name:"Lead",
+    content:"评审结果", usage:{tool_calls:9}, trace:{
+      requests:[
+        {started, engine:"openai",model:"review",gateway:"gateway.test",round:1,attempt:1,phase:"sent",sent_ms:12,elapsed_ms:300001,issue:"idle_timeout"},
+        {started, engine:"openai",model:"review",gateway:"gateway.test",round:1,attempt:2,phase:"output",status:200,first_ms:481,elapsed_ms:698},
+      ],
+      tools:Array.from({length:9},(_,i)=>({id:String(i),name:"tomo_files",started,target:"file"+i+".go",state:"completed",elapsed_ms:17,result_bytes:245})),
+    }};
+  const app = await openGroup(room("root"),1180,[],[...messages,bot]);
+  await app.waitFor("工具调用 9 次");
+  await app.press("查看执行记录");
+  await app.waitFor("请求诊断");
+  const text=()=>app.texts().join("\n");
+  expect(text().includes("gateway.test")).toBe(true);
+  expect(text().includes("连续 5 分钟无新输出")).toBe(true);
+  expect(text().includes("HTTP 200")).toBe(true);
+  expect(text().includes("file8.go")).toBe(true);
+  await app.press("更早");
+  expect(text().includes("file0.go")).toBe(true);
+  await app.press("查看执行记录");
+  expect(app.shows("请求诊断")).toBe(false);
+});

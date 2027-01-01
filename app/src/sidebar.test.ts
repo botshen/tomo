@@ -33,6 +33,40 @@ describe("sidebar project filter", () => {
     expect(list("/personal/app").primary.map(r => r.id)).toEqual(["b"]);
   });
 
+  test("hides running temporary delegated subthreads until opened, failed, or needing human attention", () => {
+    const parent = mkRoom("main", { work_dir: "/team/app" });
+    const runningChild = mkRoom("sub-run", {
+      parent_id: "main",
+      temporary: true,
+      status: "working",
+      work_dir: "/team/app",
+      active_runs: [{
+        id: "run_child", root_id: "run_root", parent_id: "run_root", room_id: "sub-run",
+        member_id: "m1", alias: "A", status: "running", title: "work", step: 1,
+        auto_resume: false,
+      }],
+    });
+    const failedChild = mkRoom("sub-err", { parent_id: "main", temporary: true, status: "error", work_dir: "/team/app" });
+    const askingChild = mkRoom("sub-ask", {
+      parent_id: "main",
+      temporary: true,
+      status: "waiting_input",
+      work_dir: "/team/app",
+      active_runs: [{
+        id: "run_1", root_id: "run_root", parent_id: "run_root", room_id: "sub-ask",
+        member_id: "m1", alias: "A", status: "waiting_input", title: "ask", step: 1,
+        question: "Approve merge?", auto_resume: false,
+      }],
+    });
+    const rooms = [parent, runningChild, failedChild, askingChild];
+    const sections = sidebarSections(rooms, { project: "/team/app", shown: [], drafts: {} });
+    expect(sections.primary.map(r => r.id)).toEqual(["main", "sub-err", "sub-ask"]);
+    expect(sections.filed.map(r => r.id)).toEqual(["sub-run"]);
+
+    const opened = sidebarSections(rooms, { project: "/team/app", shown: ["sub-run"], drafts: {} });
+    expect(opened.primary.map(r => r.id)).toEqual(["main", "sub-run", "sub-err", "sub-ask"]);
+  });
+
   test("precomputed labels match individual room labels even outside the visible project", () => {
     const rooms = [
       mkRoom("room_1234", { title: "Build" }),

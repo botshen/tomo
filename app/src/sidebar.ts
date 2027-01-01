@@ -36,8 +36,27 @@ export interface SidebarGroup {
 
 // Visibility is independent of permission inheritance and task ancestry.
 // A reusable chat, a manual branch or a changed working copy stays visible.
+// Delegated temporary child threads stay hidden inside their parent task card
+// while running silently, surfacing whenever they fail, need human input or
+// approval, are explicitly opened, or have a user draft.
 export function canFile(room: Room) {
-  if (!room.temporary || room.copy_base || room.linked_room_ids?.length || isBusy(room)) return false;
+  if (!room.temporary || room.copy_base || room.linked_room_ids?.length) return false;
+  if (
+    room.status === "waiting_input" ||
+    room.status === "waiting_approval" ||
+    room.active_runs?.some(needsAttention)
+  ) {
+    return false;
+  }
+  if (room.status === "error" && room.resolution !== "recovered") return false;
+  if (
+    room.parent_id &&
+    (room.status === "working" || room.status === "waiting_children" || room.status === "waiting_dependencies") &&
+    (!room.active_runs?.length || room.active_runs.every((r) => Boolean(r.parent_id)))
+  ) {
+    return true;
+  }
+  if (isBusy(room)) return false;
   return room.status === "done" || room.status === "cancelled" || room.resolution === "recovered";
 }
 
@@ -47,7 +66,7 @@ export function sidebarSections(rooms: Room[], context: SidebarContext) {
   const filed: Room[] = [];
   for (const room of rooms) {
     if (context.project !== undefined && (room.work_dir ?? "") !== context.project) continue;
-    if (shown.has(room.id) || isBusy(room) || context.drafts[room.id]?.trim()) {
+    if (shown.has(room.id) || (isBusy(room) && !canFile(room)) || context.drafts[room.id]?.trim()) {
       primary.push(room);
     } else if (!context.focused) {
       (canFile(room) ? filed : primary).push(room);

@@ -127,6 +127,7 @@ export interface Attachment {
 }
 
 export interface Message {
+  trace?: import("./ui/toolTrail").TurnTrace;
   id: string;
   room_id: string;
   attachments?: Attachment[];
@@ -139,6 +140,8 @@ export interface Message {
   reply_message_id?: string;
   peer_question?: boolean;
   in_reply_to?: string;
+  answered_by?: string;
+  machine_answered?: boolean;
   delivery_targets?: { run_id: string; alias: string }[];
   deliveries?: Record<string, "queued" | "delivered" | "steered" | "restarted" | "cancelled">;
   delivery?: "queued" | "delivered" | "steered" | "restarted" | "cancelled" | "partial";
@@ -211,6 +214,10 @@ export interface RunEvent {
 
 export interface RunSummary {
   analysis_only?: boolean;
+  host_outcome?: "done" | "failed" | "needs_verification" | "cancelled";
+  tokens_used?: number;
+  elapsed_ms?: number;
+  budget_paused?: boolean;
   progress?: string;
   activity?: string;
   activity_seq?: number;
@@ -271,6 +278,9 @@ export interface RunRecord extends RunSummary {
   events?: RunEvent[];
   checkpoint?: { summary: string; next?: string; step: number; at: string };
   evidence?: { path?: string; line?: number; contains?: string; job_id?: string }[];
+  proof_head?: string;
+  proof_sum?: string;
+  proof_stale?: boolean;
   finding?: string;
   subject_id?: string;
   retry_of?: string;
@@ -286,6 +296,8 @@ export interface RunRecord extends RunSummary {
   review?: boolean;
   used?: number;
   budget: number;
+  token_limit?: number;
+  duration_limit_ms?: number;
   result?: string;
   error?: string;
   created_at: string;

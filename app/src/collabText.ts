@@ -417,6 +417,8 @@ export function legacyIssue(text = "") {
   return "";
 }
 export function failureText(text = "", cause?: string) {
+  if (text.includes("连续 5 分钟没有新输出")) return locale() === "zh" ? "连续 5 分钟没有新输出或工具活动，本次执行已停止。" : "Stopped after 5 minutes without output or tool activity.";
+  if (text.includes("模型连续调用工具")) return locale() === "zh" ? "工具调用轮次已用完，模型尚未给出最终结果。" : "Tool round limit reached without a final answer.";
   const issue = legacyIssue(text);
   if (issue === "auth") return word("codexAuth");
   if (issue === "permission") return word("oldDenied");
