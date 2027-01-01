@@ -4,6 +4,7 @@ import type { Message } from "../types";
 import { usageDetails } from "../usage";
 import { local } from "../i18n";
 import { Icon } from "../ui/Icon";
+import { continuousSurface } from "../ui/glass";
 import { toolTrail } from "../ui/toolTrail";
 
 export function ToolTrail(props: { message: () => Message }) {
@@ -17,28 +18,30 @@ export function ToolTrail(props: { message: () => Message }) {
   const hasTrace = computed(() => !!props.message().trace);
   const hasFallback = computed(() => !hasTrace() && (rows().length > 0 || total() > 0));
   return (
-    <>{hasTrace() ? <ExecutionDetails message={props.message} /> : hasFallback() ? <View class="gap-1 min-w-0">
+    <>{hasTrace() ? <ExecutionDetails message={props.message} /> : hasFallback() ? <View class="gap-1.5 min-w-0">
       <View role="button" accessibilityLabel={rows().length ? local("查看执行记录", "Show activity") : local("查看调用统计", "Show usage")}
         onPress={() => open.update(v => !v)}
-        class="self-start flex-row items-center gap-1.5 py-0.5 rounded-md hover:bg-muted">
+        style={continuousSurface(8)}
+        class="self-start flex-row items-center gap-1.5 px-1.5 py-1 hover:bg-muted/70 active:bg-accent">
         <Icon name={rows().length ? "history" : "terminal"} size={13} tone="muted" />
-        <Text class="text-xs text-muted-foreground">{label()}</Text>
+        <Text class="text-xs font-medium text-muted-foreground">{label()}</Text>
         <Icon name={open() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
       </View>
       {open() && !rows().length ? (
-        <View class="ml-1.5 pl-3 border-l border-border gap-1">
+        <View style={continuousSurface(12)} class="bg-muted/30 border border-border/55 px-3 py-2 gap-1">
           <Text class="text-xs text-muted-foreground">{local("旧消息只保存了统计，无法还原逐条操作。", "Only usage totals were saved for this older message.")}</Text>
-          <Text class="text-xs text-muted-foreground">{props.message().usage ? usageDetails(props.message().usage!) : ""}</Text>
+          <Text class="text-xs font-mono text-muted-foreground">{props.message().usage ? usageDetails(props.message().usage!) : ""}</Text>
         </View>
       ) : null}
       {visible().length ? (
-        <View class="ml-1.5 pl-3 border-l border-border gap-1">
-          {open() ? <Text class="text-xs text-muted-foreground">{local("本窗口最近收到的操作", "Recent activity observed in this window")}</Text> : null}
+        <View style={continuousSurface(12)} class="bg-muted/30 border border-border/55 px-3 py-2 gap-1">
+          {open() ? <Text class="text-[11px] text-muted-foreground pb-0.5">{local("本窗口最近收到的操作", "Recent activity observed in this window")}</Text> : null}
           <Each of={visible()} key={(_, i) => String(i)}>
             {(row) => (
-              <View class="flex-row items-center gap-2 min-w-0">
-                <Text class="text-xs text-muted-foreground">{row().at}</Text>
-                <Text class="text-xs text-foreground shrink line-clamp-1">{row().title}</Text>
+              <View class="flex-row items-center gap-2 py-0.5 min-w-0">
+                <View class="shrink-0 w-1.5 h-1.5 rounded-full bg-muted-foreground/50" />
+                <Text class="text-xs text-foreground/90 flex-1 min-w-0 line-clamp-1">{row().title}</Text>
+                <Text class="shrink-0 text-[10px] font-mono text-muted-foreground/75">{row().at}</Text>
               </View>
             )}
           </Each>

@@ -1,5 +1,6 @@
 import { toolTrail } from "./src/ui/toolTrail";
 import { ToolTrail } from "./src/components/ToolTrail";
+import { ThinkingBlock } from "./src/components/ThinkingBlock";
 import { usageDetails } from "./src/usage";
 import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import tomoIcon from "./assets/icon.png";
@@ -2009,35 +2010,24 @@ export function App() {
                           <ToolTrail message={msg} />
                           {shape.progress() ? <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} /> : null}
                           {shape.thinking() ? (
-                            <View class="gap-1.5">
-                              <View
-                                role="button"
-                                onPress={() =>
-                                  expandedThinking.update((prev) => ({
-                                    ...prev,
-                                    [msg().id]: !prev[msg().id],
-                                  }))
-                                }
-                                style={continuousSurface(8)}
-                                class="self-start flex-row items-center gap-1 py-0.5 hover:bg-muted active:bg-accent"
-                              >
-                                <Text class="text-xs text-muted-foreground">{tr().thinking}</Text>
-                                <Icon name={expandedThinking()[msg().id] ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
-                              </View>
-                              {expandedThinking()[msg().id] ? (
-                                <View style={continuousSurface(12)} class="px-3 py-2 bg-muted/50 border-l-2 border-border">
-                                  <Text class="text-xs text-muted-foreground">{(msg().thinking?.length ?? 0) > 650 && !fullThinking()[msg().id]
-                                    ? "…" + msg().thinking!.slice(-600) : msg().thinking}</Text>
-                                  {(msg().thinking?.length ?? 0) > 650 ? (
-                                    <View role="button" class="self-start pt-2"
-                                      onPress={() => fullThinking.update(prev => ({...prev, [msg().id]: !prev[msg().id]}))}>
-                                      <Text class="text-xs text-muted-foreground">{fullThinking()[msg().id]
-                                        ? local("只看最近片段", "Show latest only") : local("查看完整思考", "Show full reasoning")}</Text>
-                                    </View>
-                                  ) : null}
-                                </View>
-                              ) : null}
-                            </View>
+                            <ThinkingBlock
+                              thinking={() => msg().thinking ?? ""}
+                              live={() => shape.status() === "streaming" && !shape.content()}
+                              expanded={() => !!expandedThinking()[msg().id]}
+                              full={() => !!fullThinking()[msg().id]}
+                              onToggle={() =>
+                                expandedThinking.update((prev) => ({
+                                  ...prev,
+                                  [msg().id]: !prev[msg().id],
+                                }))
+                              }
+                              onToggleFull={() =>
+                                fullThinking.update((prev) => ({
+                                  ...prev,
+                                  [msg().id]: !prev[msg().id],
+                                }))
+                              }
+                            />
                           ) : null}
 
                           {shape.content() ? (
