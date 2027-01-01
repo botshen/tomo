@@ -10,9 +10,151 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	defaultChatHeaderTimeout = 90 * time.Second
+	defaultChatStreamIdle    = 90 * time.Second
+)
+
+var (
+	chatHeaderTimeout       = defaultChatHeaderTimeout
+	chatStreamIdleTimeout   = defaultChatStreamIdle
+	chatEndpointConcurrency = 2
+	chatRetryBackoff        = time.Second
+	chatSourceMaxRounds     = 20
+	errChatStreamIdle       = errors.New("模型流式响应超时，网关长时间无返回")
+)
+
+var (
+	chatClientOnce    sync.Once
+	defaultChatClient *http.Client
+)
+
+func getChatHTTPClient() *http.Client {
+	if chatHeaderTimeout == defaultChatHeaderTimeout {
+		chatClientOnce.Do(func() {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.ResponseHeaderTimeout = defaultChatHeaderTimeout
+			defaultChatClient = &http.Client{Transport: tr}
+		})
+		return defaultChatClient
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = chatHeaderTimeout
+	return &http.Client{Transport: tr}
+}
+
+var chatEndpoints = struct {
+	mu    sync.Mutex
+	limit int
+	slots map[string]chan struct{}
+}{slots: map[string]chan struct{}{}}
+
+func endpointSlotKey(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.Path
+}
+
+func acquireEndpointSlot(ctx context.Context, rawURL string, emit func(Chunk)) (func(), error) {
+	limit := chatEndpointConcurrency
+	if limit <= 0 {
+		return func() {}, nil
+	}
+	key := endpointSlotKey(rawURL)
+	chatEndpoints.mu.Lock()
+	if chatEndpoints.limit != limit {
+		chatEndpoints.limit = limit
+		chatEndpoints.slots = map[string]chan struct{}{}
+	}
+	ch := chatEndpoints.slots[key]
+	if ch == nil {
+		ch = make(chan struct{}, limit)
+		chatEndpoints.slots[key] = ch
+	}
+	chatEndpoints.mu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	default:
+	}
+	emit(Chunk{Stage: "正在排队等待模型网关…"})
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type idleTimeoutReader struct {
+	rc       io.ReadCloser
+	pulse    chan struct{}
+	done     chan struct{}
+	once     sync.Once
+	timedOut atomic.Bool
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration) *idleTimeoutReader {
+	r := &idleTimeoutReader{
+		rc:    rc,
+		pulse: make(chan struct{}, 1),
+		done:  make(chan struct{}),
+	}
+	if timeout > 0 {
+		go func() {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-r.done:
+					return
+				case <-r.pulse:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(timeout)
+				case <-timer.C:
+					r.timedOut.Store(true)
+					_ = rc.Close()
+					return
+				}
+			}
+		}()
+	}
+	return r
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		select {
+		case r.pulse <- struct{}{}:
+		default:
+		}
+	}
+	if err != nil && r.timedOut.Load() {
+		return n, errChatStreamIdle
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReader) Close() error {
+	r.once.Do(func() { close(r.done) })
+	return r.rc.Close()
+}
 
 // OpenAI streams function arguments as JSON string fragments, Ollama sends
 // complete JSON objects. Only committed tool calls can change room state.
@@ -37,11 +179,12 @@ type chatCall struct {
 }
 
 type chatStream struct {
-	counts   tokenCounts
-	calls    []chatCall
-	text     strings.Builder
-	tokens   int
-	complete bool
+	counts       tokenCounts
+	calls        []chatCall
+	text         strings.Builder
+	tokens       int
+	toolArgBytes int
+	complete     bool
 }
 
 func (s *chatStream) add(d callDelta, ollama bool) error {
@@ -69,8 +212,10 @@ func (s *chatStream) add(d callDelta, ollama bool) error {
 				return err
 			}
 			c.args += part
+			s.toolArgBytes += len(part)
 		} else {
 			c.args += string(data)
+			s.toolArgBytes += len(data)
 		}
 	}
 	if len(c.args) > 512<<10 || len(c.name) > 128 {
@@ -144,9 +289,16 @@ func (s *chatStream) read(body io.Reader, ollama bool, emit func(Chunk)) error {
 			emit(Chunk{Stage: "回复中…", TextDelta: d.Content, CompletionTokens: estimate})
 		}
 		s.tokens = max(estimate, actual)
-		for _, call := range d.Calls {
-			if err := s.add(call, ollama); err != nil {
-				return err
+		if len(d.Calls) > 0 {
+			prevCalls := len(s.calls)
+			prevBucket := s.toolArgBytes / 256
+			for _, call := range d.Calls {
+				if err := s.add(call, ollama); err != nil {
+					return err
+				}
+			}
+			if prevCalls == 0 || len(s.calls) != prevCalls || s.toolArgBytes/256 > prevBucket {
+				emit(Chunk{ToolDelta: true})
 			}
 		}
 		if ev.Done {
@@ -174,17 +326,22 @@ func readOllamaStream(body io.Reader, start time.Time, emit func(Chunk)) (Result
 	return finishMetrics(start, s.tokens), err
 }
 
-func chatRequest(ctx context.Context, url, model, key string, ollama bool, messages []map[string]any, team *Team) (*http.Response, error) {
+func chatRequest(ctx context.Context, url, model, key string, ollama bool, messages []map[string]any, team *Team, toolChoice string) (*http.Response, error) {
 	payload := map[string]any{"model": model, "messages": messages, "stream": true}
 	if !ollama {
 		payload["stream_options"] = map[string]any{"include_usage": true}
 	}
 	var tools []map[string]any
-	for _, spec := range team.Tools() {
-		tools = append(tools, map[string]any{"type": "function", "function": spec})
+	if team != nil {
+		for _, spec := range NormalizeTools(team.Tools(), !ollama) {
+			tools = append(tools, map[string]any{"type": "function", "function": spec})
+		}
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
+		if !ollama && toolChoice != "" {
+			payload["tool_choice"] = toolChoice
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -198,7 +355,100 @@ func chatRequest(ctx context.Context, url, model, key string, ollama bool, messa
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return http.DefaultClient.Do(req)
+	return getChatHTTPClient().Do(req)
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errChatStreamIdle) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func retryDelay(attempt int, retryAfter time.Duration) time.Duration {
+	delay := chatRetryBackoff * time.Duration(1<<min(attempt, 3))
+	if retryAfter > 0 && retryAfter <= 10*time.Second {
+		delay = max(delay, retryAfter)
+	}
+	return delay
+}
+
+func runChatRound(ctx context.Context, url, id, key string, ollama bool, messages []map[string]any, team *Team, toolChoice string, round int, emit func(Chunk)) (chatStream, error, bool, bool) {
+	maxAttempts := 1
+	if round > 0 {
+		maxAttempts = 3
+	} else {
+		// On round 0, retry once ONLY on transport/header timeout when no text
+		// was emitted. HTTP status errors still return immediately so the room
+		// scheduler handles BeforeWork replay and Retry-After semantics.
+		maxAttempts = 2
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			emit(Chunk{Stage: "网关波动，正在重试本轮…"})
+		}
+		release, err := acquireEndpointSlot(ctx, url, emit)
+		if err != nil {
+			return chatStream{}, err, false, false
+		}
+		res, err := chatRequest(traceHTTP(ctx, emit, url, id, round+1), url, id, key, ollama, messages, team, toolChoice)
+		if err != nil {
+			release()
+			var op *net.OpError
+			notSent := errors.As(err, &op) && op.Op == "dial"
+			canRetry := ctx.Err() == nil && attempt+1 < maxAttempts && (isTimeoutErr(err) || (round > 0 && (notSent || Diagnose(err).Issue == "transport")))
+			if canRetry {
+				if sleepErr := sleepCtx(ctx, retryDelay(attempt, 0)); sleepErr != nil {
+					return chatStream{}, sleepErr, notSent, false
+				}
+				continue
+			}
+			return chatStream{}, err, notSent, false
+		}
+		emit(Chunk{Request: &RequestEvent{Phase: "headers", Round: round + 1, Status: res.StatusCode}})
+		if res.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+			res.Body.Close()
+			release()
+			problem := httpFailure(res.StatusCode, raw, res.Header.Get("Retry-After"))
+			f := Diagnose(problem)
+			if round == 0 && team != nil && toolChoice == "" && (res.StatusCode == 400 || res.StatusCode == 422) &&
+				f.Issue == "unknown" && f.RetryAfter == 0 && unsupportedTools(raw) {
+				return chatStream{}, problem, true, true
+			}
+			transientStatus := res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusBadGateway ||
+				res.StatusCode == http.StatusServiceUnavailable || res.StatusCode == http.StatusGatewayTimeout
+			if round > 0 && transientStatus && ctx.Err() == nil && attempt+1 < maxAttempts {
+				if sleepErr := sleepCtx(ctx, retryDelay(attempt, f.RetryAfter)); sleepErr != nil {
+					return chatStream{}, sleepErr, true, false
+				}
+				continue
+			}
+			return chatStream{}, problem, true, false
+		}
+		idleBody := newIdleTimeoutReader(res.Body, chatStreamIdleTimeout)
+		var stream chatStream
+		err = stream.read(idleBody, ollama, emit)
+		_ = idleBody.Close()
+		release()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if err != nil && stream.text.Len() == 0 && len(stream.calls) == 0 && ctx.Err() == nil && attempt+1 < maxAttempts {
+			if isTimeoutErr(err) || (round > 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || Diagnose(err).Issue == "transport")) {
+				if sleepErr := sleepCtx(ctx, retryDelay(attempt, 0)); sleepErr != nil {
+					return stream, sleepErr, false, false
+				}
+				continue
+			}
+		}
+		return stream, err, false, false
+	}
+	return chatStream{}, errors.New("请求重试次数已用尽"), false, false
 }
 
 // Only negotiate away tools when the server explicitly rejects the
@@ -220,10 +470,14 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 	promptBytes := 0
 	tokens := 0
 	maxRounds := 4
-	if req.Team != nil && req.Team.CanTerminal {
-		maxRounds = 12
+	if req.Team != nil && (req.Team.CanTerminal || req.Room.WorkDir != "") {
+		maxRounds = max(4, chatSourceMaxRounds)
 	}
+	guard := newChatLoopGuard(maxRounds)
 	var progress []string
+	wrapStage := "工具调用已达上限，正在整理最终结论…"
+	wrapPrompt := "工具调用已达本轮上限。请不要再调用任何工具，直接基于目前已经读取到的代码、diff 与工具结果，给出完整、明确的最终结论（如有未核实完的部分请简短说明）。"
+	wrapRound := maxRounds
 	for round := 0; round < maxRounds; round++ {
 		if len(messages) == 0 {
 			parts := splitPrompt(req, "")
@@ -233,38 +487,23 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 			promptBytes = len(system) + len(user)
 			messages = []map[string]any{{"role": "system", "content": system}, chatInput(req, ollama, user)}
 		}
+		prepared, compacted := prepareChatMessages(messages, chatKeepRecentToolMsgs, chatContextCompactChars)
+		if compacted {
+			increment(&meter.compactions)
+			emit(Chunk{Stage: "上下文较长，已自动折叠早期工具输出…"})
+		}
 		meter.bytes += promptBytes
-		res, err := chatRequest(ctx, url, id, key, ollama, messages, req.Team)
-		if err != nil {
-			// A response timeout is ambiguous: the server may already have
-			// accepted this POST. A failed dial is safe before any first turn.
-			var op *net.OpError
-			notSent := errors.As(err, &op) && op.Op == "dial"
-			return meter.finish(finishMetrics(start, tokens)), chatFailure(err, round, notSent)
+		stream, err, rejected, dropTools := runChatRound(ctx, url, id, key, ollama, prepared, req.Team, "", round, emit)
+		if dropTools {
+			req.Team = nil
+			messages = nil
+			emit(Chunk{Stage: "此模型不支持工具，正在直接回答…"})
+			continue
 		}
-		if res.StatusCode >= 300 {
-			raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-			res.Body.Close()
-			problem := httpFailure(res.StatusCode, raw, res.Header.Get("Retry-After"))
-			if f := Diagnose(problem); round == 0 && req.Team != nil && (res.StatusCode == 400 || res.StatusCode == 422) &&
-				f.Issue == "unknown" && f.RetryAfter == 0 && unsupportedTools(raw) {
-				req.Team = nil
-				messages = nil
-				emit(Chunk{Stage: "此模型不支持工具，正在直接回答…"})
-				continue
-			}
-			return meter.finish(finishMetrics(start, tokens)), chatFailure(problem, round, true)
-		}
-		var stream chatStream
-		err = stream.read(res.Body, ollama, emit)
-		res.Body.Close()
 		tokens += stream.tokens
 		meter.add(stream.counts)
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
 		if err != nil || len(stream.calls) == 0 {
-			return meter.finish(finishMetrics(start, tokens)), chatFailure(err, round, false)
+			return meter.finish(finishMetrics(start, tokens)), chatFailure(err, round, rejected)
 		}
 		if req.Team == nil {
 			return meter.finish(finishMetrics(start, tokens)), errors.New("当前会话未启用协作工具")
@@ -275,17 +514,31 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 		}
 		var calls, replies []map[string]any
 		yield := false
+		allFailed := true
 		for i, c := range stream.calls {
 			if err := ctx.Err(); err != nil {
 				return meter.finish(finishMetrics(start, tokens)), err
 			}
-			emit(Chunk{Stage: "正在联系同伴…"})
+			c.args = repairToolCallArgs(c.name, c.args)
+			stream.calls[i].args = c.args
+			stage := "正在联系同伴…"
+			if c.name == "tomo_files" {
+				stage = "正在查阅源码…"
+			}
+			key := fmt.Sprintf("%d/%d", round, i)
+			ch := Chunk{Stage: stage, Tool: toolEvent(key, c.name, "running")}
+			ch.toolInput([]byte(c.args))
+			emit(ch)
 			increment(&meter.tools)
 			receipt, callErr := req.Team.Invoke(c.name, []byte(c.args))
+			emit(toolResult(key, c.name, callErr != nil, len(receipt)))
 			if callErr != nil {
 				receipt = callErr.Error()
-			} else if c.name == "tomo_delegate" || c.name == "tomo_ask_user" || c.name == "tomo_handoff" || c.name == "tomo_retry" || c.name == "tomo_verify" {
-				yield = true
+			} else {
+				allFailed = false
+				if c.name == "tomo_delegate" || c.name == "tomo_ask_user" || c.name == "tomo_handoff" || c.name == "tomo_retry" || c.name == "tomo_verify" {
+					yield = true
+				}
 			}
 			if c.id == "" {
 				c.id = fmt.Sprintf("tool_%d_%d", round, i)
@@ -300,8 +553,52 @@ func runHTTPChat(ctx context.Context, req Request, emit func(Chunk), start time.
 		if yield {
 			return meter.finish(finishMetrics(start, tokens)), nil
 		}
+		guard.recordRound(stream.calls, allFailed)
+		stopStage, stopPrompt, shouldStop := guard.stopReason(round, &meter, tokens)
+		if !shouldStop && len(replies) > 0 {
+			if hint := guard.budgetHint(round, &meter, tokens); hint != "" {
+				replies[len(replies)-1]["content"] = fmt.Sprint(replies[len(replies)-1]["content"]) + hint
+			}
+		}
 		messages = append(messages, map[string]any{"role": "assistant", "content": stream.text.String(), "tool_calls": calls})
 		messages = append(messages, replies...)
+		if shouldStop {
+			wrapStage = stopStage
+			wrapPrompt = stopPrompt
+			wrapRound = round + 1
+			break
+		}
+	}
+
+	// Graceful wrap-up round: regardless of which stopWhen guard fired (round
+	// budget, token budget, or doom-loop), force a final answer without tools.
+	emit(Chunk{Stage: wrapStage})
+	prepared, compacted := prepareChatMessages(messages, chatKeepRecentToolMsgs, chatContextCompactChars)
+	if compacted {
+		increment(&meter.compactions)
+	}
+	wrapMessages := append(prepared, map[string]any{
+		"role":    "user",
+		"content": wrapPrompt,
+	})
+	meter.bytes += promptBytes
+	wrapTeam, wrapChoice := req.Team, "none"
+	if ollama {
+		wrapTeam, wrapChoice = nil, ""
+	}
+	stream, err, rejected, _ := runChatRound(ctx, url, id, key, ollama, wrapMessages, wrapTeam, wrapChoice, wrapRound, emit)
+	if err != nil && !ollama && rejected && ctx.Err() == nil && stream.text.Len() == 0 {
+		// Some OpenAI-compatible gateways reject tool_choice="none"; fall back
+		// to omitting tools completely on the wrap-up request.
+		stream, err, rejected, _ = runChatRound(ctx, url, id, key, ollama, wrapMessages, nil, "", wrapRound, emit)
+	}
+	tokens += stream.tokens
+	meter.add(stream.counts)
+	if err != nil {
+		return meter.finish(finishMetrics(start, tokens)), chatFailure(err, wrapRound, rejected)
+	}
+	if stream.text.Len() > 0 || len(stream.calls) == 0 {
+		return meter.finish(finishMetrics(start, tokens)), nil
 	}
 	return meter.finish(finishMetrics(start, tokens)), errors.New("模型连续调用工具，已达到本轮上限")
 }
