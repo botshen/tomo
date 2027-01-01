@@ -1,6 +1,7 @@
 import { describe, expect, test } from "nsh/test";
 import {
   cleanToolTarget,
+  describeLiveActivity,
   formatByteSize,
   formatCharCount,
   formatThinkingPreview,
@@ -39,5 +40,40 @@ describe("toolTrail formatting helpers", () => {
     expect(out.preview.startsWith("… ")).toBe(true);
     // Must not start mid-word like "…ation"
     expect(out.preview.startsWith("… Verification") || !/^… [a-z]{1,4}\b/.test(out.preview)).toBe(true);
+  });
+
+  test("describeLiveActivity surfaces active tool, thinking, stage, or writing instead of generic Generating", () => {
+    const running = describeLiveActivity(
+      {
+        stage: "回复中…",
+        created_at: "2027-01-02T01:54:00Z",
+        trace: {
+          tools: [
+            { id: "1", name: "read", target: "a.go", started: "2027-01-02T01:54:10Z", state: "completed" },
+            { id: "2", name: "execute", target: "go test", started: "2027-01-02T01:55:15Z", state: "running" },
+          ],
+        },
+      },
+      false,
+    );
+    expect(running).toEqual({ kind: "tool", label: "正在执行 go test", since: "2027-01-02T01:55:15Z" });
+
+    const thinking = describeLiveActivity(
+      { stage: "思考中…", created_at: "2027-01-02T01:54:00Z" },
+      false,
+    );
+    expect(thinking).toEqual({ kind: "thinking", label: "思考中…", since: "2027-01-02T01:54:00Z" });
+
+    const retrying = describeLiveActivity(
+      { stage: "网关波动，正在重试本轮…", created_at: "2027-01-02T01:54:00Z" },
+      false,
+    );
+    expect(retrying).toEqual({ kind: "connecting", label: "网关波动，正在重试本轮…", since: "2027-01-02T01:54:00Z" });
+
+    const writing = describeLiveActivity(
+      { stage: "回复中…", created_at: "2027-01-02T01:54:00Z" },
+      false,
+    );
+    expect(writing).toEqual({ kind: "writing", label: "正在回复…", since: "2027-01-02T01:54:00Z" });
   });
 });

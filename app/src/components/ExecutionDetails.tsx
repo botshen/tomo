@@ -1,6 +1,7 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { local } from "../i18n";
 import type { Message } from "../types";
+import { motionInWindow, onElapsedSecond } from "../ui/motion";
 import {
   cleanToolTarget,
   formatByteSize,
@@ -111,6 +112,18 @@ export function ExecutionDetails(props: { message: () => Message }) {
   const total = computed(() => props.message().usage?.tool_calls ?? tools().length + (trace()?.dropped ?? 0));
   const failedCount = computed(() => tools().filter((t) => t.state === "failed").length);
   const runningTool = computed(() => tools().find((t) => t.state === "running"));
+  const motion = motionInWindow();
+  const now = signal(Date.now());
+  effect(() => {
+    if (!motion.visible() || !runningTool()) return;
+    return onElapsedSecond((ts) => now.set(ts));
+  });
+  const runningElapsed = (started?: string) => {
+    const start = Date.parse(started ?? "");
+    if (!Number.isFinite(start)) return "";
+    const ms = Math.max(0, now() - start);
+    return ms >= 1000 ? formatToolDuration(ms) : "";
+  };
   const label = () =>
     total() ? local("工具调用 " + total() + " 次", total() + " tool calls") : local("请求详情", "Request details");
 
@@ -161,7 +174,7 @@ export function ExecutionDetails(props: { message: () => Message }) {
           {open() && tools().length > pageSize ? (
             <View class="flex-row items-center justify-between pb-1 border-b border-border/45">
               <Text class="text-[11px] text-muted-foreground">
-                {local("按时间正序展示", "Chronological")} · {page() + 1} / {Math.ceil(tools().length / pageSize)}
+                {local("最新记录", "Latest first")} · {page() + 1} / {Math.ceil(tools().length / pageSize)}
               </Text>
               <View class="flex-row items-center gap-2">
                 {older() ? (
@@ -241,7 +254,11 @@ export function ExecutionDetails(props: { message: () => Message }) {
                     {dur() ? (
                       <Text class="text-[11px] font-mono text-muted-foreground">{dur()}</Text>
                     ) : row().state === "running" ? (
-                      <Text class="text-[11px] text-sky-600">{local("运行中", "Running")}</Text>
+                      <Text class="text-[11px] font-mono text-sky-600">
+                        {runningElapsed(row().started)
+                          ? local("运行中 ", "Running ") + runningElapsed(row().started)
+                          : local("运行中", "Running")}
+                      </Text>
                     ) : null}
                     {open() && row().started ? (
                       <Text class="text-[10px] font-mono text-muted-foreground/65">

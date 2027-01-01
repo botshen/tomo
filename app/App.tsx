@@ -69,7 +69,7 @@ import { restoreAppearance } from "./src/ui/Appearance";
 import { Drawer } from "./src/components/Drawer";
 import { MemberModal } from "./src/components/MemberModal";
 import { DeliveryReceipt } from "./src/components/DeliveryReceipt";
-import { PendingPill } from "./src/components/PendingPill";
+import { LiveActivityBar, PendingPill } from "./src/components/PendingPill";
 import { PickerDialog } from "./src/components/PickerDialog";
 import { SettingsDialog } from "./src/components/SettingsDialog";
 import { WorkspaceDialog } from "./src/components/WorkspaceDialog";
@@ -2012,7 +2012,10 @@ export function App() {
                           {shape.thinking() ? (
                             <ThinkingBlock
                               thinking={() => msg().thinking ?? ""}
-                              live={() => shape.status() === "streaming" && !shape.content()}
+                              live={() =>
+                                shape.status() === "streaming" &&
+                                (!shape.content() || /思考|thinking/i.test(msg().stage ?? ""))
+                              }
                               expanded={() => !!expandedThinking()[msg().id]}
                               full={() => !!fullThinking()[msg().id]}
                               onToggle={() =>
@@ -2050,10 +2053,7 @@ export function App() {
                         </View>
 
                         {shape.writing() ? (
-                          <View class="flex-row items-center gap-1.5">
-                            <View class="w-1.5 h-1.5 rounded-full bg-indigo-500" />
-                            <Text class="text-[11px] text-muted-foreground">{tr().streamingHint}</Text>
-                          </View>
+                          <LiveActivityBar message={msg} />
                         ) : null}
 
                         {shape.status() === "done" || (msg().error && msg().run_id) ? (

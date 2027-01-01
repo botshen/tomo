@@ -34,6 +34,22 @@ func TestNativeToolRecords(t *testing.T) {
 	}
 }
 
+func TestCompoundCommandLabel(t *testing.T) {
+	cases := map[string]string{
+		`export PATH="$HOME/.local/go/bin:$PATH" && cd /secret/repo/core && go vet ./... && go test -race ./internal/room/...`: "go test",
+		`cd /secret/dir && nsh check && echo done`: "nsh check",
+		`FOO=secret_token git diff --stat`:         "git diff",
+		`bash -c "cd app && nsh test"`:             "nsh test",
+		`curl https://example.com/?token=secret`:   "",
+		`cd /private && echo secret`:               "",
+	}
+	for cmd, want := range cases {
+		if got := commandLabel(cmd); got != want {
+			t.Fatalf("commandLabel(%q) = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
 func TestCLITraceDetails(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)

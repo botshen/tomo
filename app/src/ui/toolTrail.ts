@@ -127,3 +127,54 @@ export function formatThinkingPreview(
   const body = rawTail.slice(start).trimStart();
   return { preview: "… " + body, truncated: true };
 }
+
+export interface LiveActivity {
+  kind: "tool" | "thinking" | "connecting" | "writing";
+  label: string;
+  since?: string;
+}
+
+/**
+ * Resolves what a streaming message is actually doing right now so the UI
+ * never falls back to a blind "Generating…" dot while waiting on a shell
+ * command, tool call, reasoning pass, or gateway retry.
+ */
+export function describeLiveActivity(
+  msg: Pick<Message, "stage" | "created_at" | "trace">,
+  english: boolean,
+  formatStage: (stage: string) => string = (s) => s,
+): LiveActivity {
+  const tools = msg.trace?.tools ?? [];
+  for (let i = tools.length - 1; i >= 0; i--) {
+    const t = tools[i];
+    if (t.state !== "running") continue;
+    const rawName = (t.name || "").replace(/^mcp__tomo__/, "").toLowerCase();
+    const target = cleanToolTarget(t.target) || rawName || (english ? "tool" : "工具");
+    let label: string;
+    if (rawName === "read" || rawName === "tomo_files" || rawName === "view" || rawName === "list" || rawName === "ls") {
+      label = english ? `Reading ${target}` : `正在读取 ${target}`;
+    } else if (rawName === "grep" || rawName === "search" || rawName === "find" || rawName === "glob") {
+      label = english ? `Searching ${target}` : `正在搜索 ${target}`;
+    } else if (rawName === "execute" || rawName === "bash" || rawName === "shell" || rawName === "tomo_terminal" || rawName === "run") {
+      label = english ? `Running ${target}` : `正在执行 ${target}`;
+    } else if (rawName === "edit" || rawName === "write" || rawName === "patch" || rawName === "replace") {
+      label = english ? `Editing ${target}` : `正在修改 ${target}`;
+    } else if (rawName === "tomo_delegate") {
+      label = english ? "Delegating tasks" : "正在委派协作";
+    } else if (rawName === "tomo_verify") {
+      label = english ? "Verifying evidence" : "正在复核证据";
+    } else {
+      label = english ? `Calling ${target}` : `正在调用 ${target}`;
+    }
+    return { kind: "tool", label, since: t.started || msg.created_at };
+  }
+
+  const stage = (msg.stage ?? "").trim();
+  if (/思考|thinking/i.test(stage)) {
+    return { kind: "thinking", label: formatStage(stage), since: msg.created_at };
+  }
+  if (!stage || stage === "回复中…" || stage === "正在回复…" || /^writing/i.test(stage)) {
+    return { kind: "writing", label: english ? "Writing…" : "正在回复…", since: msg.created_at };
+  }
+  return { kind: "connecting", label: formatStage(stage), since: msg.created_at };
+}
