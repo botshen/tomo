@@ -1,4 +1,5 @@
 import { computed, effect, List, Scroll, signal, Text, View, type ListRef } from "nsh";
+import { budgetUsage } from "../budget";
 import { RunAvatar } from "./Avatar";
 import { ToolbarAction, hint } from "../ui/Actions";
 import { TextView } from "nsh/base";
@@ -368,7 +369,9 @@ export function TaskPanel(props: {
                   {policy().parse_error
                     ? local("配置异常", "Invalid")
                     : policy().active
-                      ? local("已生效", "Active")
+                      ? policy().deny_commands?.length || policy().ask_first?.length || policy().protected_paths?.length
+                        ? local("已生效 · 命令门禁", "Active · Command Gates")
+                        : local("已生效 · 策略规则", "Active · Rules")
                       : local("未配置", "Off")}
                 </Text>
               </View>
@@ -401,6 +404,18 @@ export function TaskPanel(props: {
                     {policy().rules!.length}
                   </Text>
                 ) : null}
+                {policy().max_repeat_steps ? (
+                  <Text class="text-xs text-muted-foreground">
+                    {local("重复步数上限：", "Max repeat steps: ")}
+                    {policy().max_repeat_steps}
+                  </Text>
+                ) : null}
+                <Text class="text-[11px] text-muted-foreground/80 pt-0.5">
+                  {local(
+                    "命令门禁强制拦截 tomo_terminal；规则同步注入各引擎提示词。",
+                    "Command gates enforce tomo_terminal; rules are also injected into engine prompts.",
+                  )}
+                </Text>
               </View>
             ) : (
               <Text class="text-xs text-muted-foreground">
@@ -568,12 +583,16 @@ export function TaskPanel(props: {
                           ) : null}
                           <View class="flex-1" />
                           <View
-                            class={`w-1.5 h-1.5 rounded-full ${run().next_phase_id ? "bg-slate-300" : run().verdict === "revise" ? "bg-amber-500" : statusDotClass(run().question ? "waiting_input" : resultStatus(run()))}`}
+                            class={`w-1.5 h-1.5 rounded-full ${run().next_phase_id ? "bg-slate-300" : run().proof_stale || run().host_outcome === "needs_verification" || run().verdict === "revise" ? "bg-amber-500" : statusDotClass(run().question ? "waiting_input" : resultStatus(run()))}`}
                           />
                           <Text
-                            class={`text-xs max-w-[54%] line-clamp-1 font-medium ${run().resolution === "recovering" ? "text-sky-600" : run().resolution === "recovered" || run().verdict === "pass" ? "text-emerald-600" : run().verdict === "revise" && !run().next_phase_id ? "text-amber-600" : run().error ? "text-destructive" : "text-muted-foreground"}`}
+                            class={`text-xs max-w-[54%] line-clamp-1 font-medium ${run().proof_stale || run().host_outcome === "needs_verification" ? "text-amber-600" : run().resolution === "recovering" ? "text-sky-600" : run().resolution === "recovered" || run().verdict === "pass" ? "text-emerald-600" : run().verdict === "revise" && !run().next_phase_id ? "text-amber-600" : run().error ? "text-destructive" : "text-muted-foreground"}`}
                           >
-                            {label(run())}
+                            {run().proof_stale
+                              ? local("证据已失效", "Proof stale")
+                              : run().host_outcome === "needs_verification" && run().status === "done"
+                                ? local("待核实", "Needs verification")
+                                : label(run())}
                           </Text>
                           {long(run()) ? (
                             <Icon
@@ -650,6 +669,12 @@ export function TaskPanel(props: {
                                 : eventLabel("outcome")}
                           </Text>
                           <TextView markdown={details(run())} selectable />
+                        </View>
+                      ) : null}
+                      {!run().parent_id && (run().token_limit || run().budget_reason) ? (
+                        <View class="gap-1 border-l border-border pl-2">
+                          <Text class="text-[11px] leading-[17px] text-muted-foreground">{budgetUsage(run())}</Text>
+                          {run().budget_reason ? <Text class="text-xs text-amber-600">{run().budget_reason}</Text> : null}
                         </View>
                       ) : null}
                       <Each of={run().jobs ?? []} key={(job) => job.id}>

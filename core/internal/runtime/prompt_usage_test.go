@@ -107,6 +107,9 @@ func TestCLIUsageEvents(t *testing.T) {
 		if u == nil || *u.InputTokens != 22 || *u.OutputTokens != 3 || *u.CacheReadTokens != 5 || *u.CacheWriteTokens != 2 || u.FirstTextMS == nil || u.PromptBytes != 6 {
 			t.Fatal(tc.name, u)
 		}
+		if res.CompletionTokens != 3 || res.TPS != model.OutputTPS(3, res.ElapsedMS) || u.FirstOutputMS == nil || *u.FirstOutputMS > *u.FirstTextMS || *u.FirstTextMS > res.ElapsedMS {
+			t.Fatalf("%s inconsistent reply timing or counters: %+v", tc.name, res)
+		}
 	}
 }
 
@@ -115,7 +118,10 @@ func TestThreadUsageSnapshots(t *testing.T) {
 	turn := &codexTurnState{}
 	c.turns["t"] = turn
 	for range 2 {
-		c.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"t","tokenUsage":{"total":{"inputTokens":121,"cachedInputTokens":12,"cacheWriteInputTokens":5,"outputTokens":40},"last":{"outputTokens":4}}}`))
+		c.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"t","tokenUsage":{"total":{"inputTokens":121,"cachedInputTokens":12,"cacheWriteInputTokens":5,"outputTokens":40,"reasoningOutputTokens":16},"last":{"outputTokens":4}}}`))
+	}
+	if turn.reasoning == nil || *turn.reasoning != 16 || turn.total.Output == nil || *turn.total.Output != 40 {
+		t.Fatal("reasoning should be a subset of the cumulative output")
 	}
 	delta := turn.total.since(tokenCounts{Input: counter(100), Read: counter(12), Write: counter(1), Output: counter(50)})
 	if *delta.Input != 21 || *delta.Read != 0 || *delta.Write != 4 || delta.Output != nil || turn.realTokens != 4 {

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tomo.dev/core/internal/drafts"
@@ -29,12 +30,15 @@ var (
 
 type persistedState struct {
 	StorageVersion      int                          `json:"storage_version,omitempty"`
+	Generation          uint64                       `json:"generation,omitempty"`
 	DangerMode          *bool                        `json:"danger_mode,omitempty"`
 	Observer            observer.Store               `json:"observer,omitempty"`
 	ConversationVersion int                          `json:"conversation_version,omitempty"`
 	ProjectAccess       map[string]terminalPolicy    `json:"project_access,omitempty"`
 	Waiters             map[string]checkpoint        `json:"waiters,omitempty"`
 	Rooms               []model.Room                 `json:"rooms"`
+	RoomShards          map[string]string            `json:"room_shards,omitempty"`
+	RunBuckets          map[string]string            `json:"run_buckets,omitempty"`
 	Runs                map[string]*model.Run        `json:"runs,omitempty"`
 	References          map[string][]model.Reference `json:"references,omitempty"`
 	Messages            map[string][]model.Message   `json:"messages,omitempty"`
@@ -75,6 +79,7 @@ type SpawnSubthreadRequest struct {
 // Service manages the unified Session tree (direct chats, groups, child sub-threads),
 // parallel bot execution, cross-agent waking, and live SSE broadcasts.
 type Service struct {
+	pricing         priceBook
 	observations    observer.Store
 	checks          map[string]*observation
 	observerNotices map[string]string
@@ -90,12 +95,18 @@ type Service struct {
 	rooms           map[string]model.Room
 	messages        map[string][]model.Message
 	subs            map[chan model.StreamEvent]subscription
+	throughput      outputThroughput
 	active          map[string]int // in-flight bot turns per room
 	runner          runtime.Runner
 	idleLimit       time.Duration
 	stateDir        string
 	store           stateStore
+	writer          *snapshotWriter
+	dirty           dirtyState
+	runBuckets      [runBucketCount]map[string]*model.Run
 	storageIssue    string // "" (ok), "pending" (save failed) or "unreadable" (protect original file)
+	storageIssueSeq uint64
+	issueActive     atomic.Bool
 	runs            map[string]*model.Run
 	live            map[string]*execution
 	references      map[string][]model.Reference
@@ -104,6 +115,26 @@ type Service struct {
 	retrySlots      map[providerKey]time.Time
 	changed         chan struct{}
 	roster          func() []model.Member
+	nowFn           func() time.Time
+	afterFn         func(time.Duration, func()) *time.Timer
+	lockProf        *lockProfiler
+	persistMetrics  *persistenceMetrics
+	artifacts       *ArtifactStore
+	contextPacks    *ContextPackStore
+}
+
+func (s *Service) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Service) afterFunc(d time.Duration, fn func()) *time.Timer {
+	if s.afterFn != nil {
+		return s.afterFn(d, fn)
+	}
+	return time.AfterFunc(d, fn)
 }
 
 // NewService creates a room service backed by an optional stateDir JSON file.
@@ -112,6 +143,7 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		runner = runtime.NewMultiRunner(nil)
 	}
 	s := &Service{
+		pricing:    loadPrices(stateDir),
 		dangerMode: true,
 		checks:     make(map[string]*observation), checkSlots: make(chan struct{}, 1),
 		observerNotices: make(map[string]string),
@@ -131,7 +163,10 @@ func NewService(stateDir string, runner runtime.Runner) *Service {
 		roomErrors: make(map[string]bool),
 		slots:      make(chan struct{}, 8),
 		changed:    make(chan struct{}),
+		dirty:      newDirtyState(),
 	}
+	s.artifacts = newArtifactStore(stateDir, s.now)
+	s.contextPacks = newContextPackStore(stateDir, s.now)
 	s.terminals.SetOnExit(s.terminalExited)
 	s.loadLocked()
 	return s
@@ -242,6 +277,7 @@ func (s *Service) CreateRoom(title string, members []model.Member, workDir strin
 	s.applyAccessLocked(&rm)
 	s.rooms[rm.ID] = rm
 	s.messages[rm.ID] = nil
+	s.markRoomDirtyLocked(rm.ID)
 	s.saveLocked()
 	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: rm.ID, Room: ptr(cloneRoom(rm))})
 	return cloneRoom(rm)
@@ -375,7 +411,7 @@ func (s *Service) childLocked(parent model.Room, chosen model.Member, req SpawnS
 		Members:       []model.Member{childMember},
 		StewardID:     childMember.ID,
 		WorkDir:       workDir,
-		HandoffBudget: parent.HandoffBudget,
+		BudgetProfile: parent.BudgetProfile, HandoffBudget: parent.HandoffBudget,
 		ContextMode:   cmp.Or(req.Context, "relevant"),
 		ContextCount:  len(refs),
 		ContextCutoff: req.Cutoff,
@@ -454,11 +490,12 @@ func (s *Service) postCardLocked(parent, child model.Room, childMember model.Mem
 		cardMsg.CallerAlias = caller.Alias
 	}
 	s.messages[parentID] = append(s.messages[parentID], cardMsg)
+	s.markRoomDirtyLocked(parentID)
 	parent.LastPreview = fmt.Sprintf("%s · %s", childMember.Alias, title)
 	parent.UpdatedAt = now
 	s.rooms[parentID] = parent
 	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: parentID, Room: ptr(cloneRoom(parent))})
-	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: parentID, Message: ptr(cardMsg)})
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: parentID, Message: ptr(cloneMessage(cardMsg))})
 	return cardMsg
 }
 
@@ -495,11 +532,12 @@ func (s *Service) PostCrossAgentMessage(roomID, authorName, content string) (mod
 		CreatedAt:   now,
 	}
 	s.messages[roomID] = append(s.messages[roomID], msg)
+	s.markRoomDirtyLocked(roomID)
 	rm.LastPreview = authorName + ": " + truncateRunes(content, 80)
 	rm.UpdatedAt = now
 	s.rooms[roomID] = rm
 	s.saveLocked()
-	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(msg)})
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: roomID, Message: ptr(cloneMessage(msg))})
 	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: roomID, Room: ptr(cloneRoom(rm))})
 	return msg, nil
 }
@@ -541,7 +579,7 @@ func (s *Service) WaitRoomFor(ctx context.Context, roomID string, untilInput boo
 }
 
 // UpdateRoom patches a room's title, steward, handoff budget, or workDir.
-func (s *Service) UpdateRoom(roomID string, title *string, stewardID *string, budget *int, workDir *string, codexWrite *bool) (model.Room, error) {
+func (s *Service) UpdateRoom(roomID string, title *string, stewardID *string, budget *int, workDir *string, codexWrite *bool, profile ...*string) (model.Room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rm, ok := s.rooms[roomID]
@@ -567,6 +605,16 @@ func (s *Service) UpdateRoom(roomID string, title *string, stewardID *string, bu
 		}
 		rm.StewardID = *stewardID
 	}
+	if len(profile) > 0 && profile[0] != nil {
+		if s.active[roomID] > 0 {
+			return model.Room{}, ErrRoomBusy
+		}
+		if _, ok := presets[*profile[0]]; !ok {
+			return model.Room{}, ErrInvalid
+		}
+		rm.BudgetProfile = *profile[0]
+		rm.HandoffBudget = 0
+	}
 	if budget != nil {
 		if s.active[roomID] > 0 {
 			return model.Room{}, ErrRoomBusy
@@ -591,6 +639,10 @@ func (s *Service) UpdateRoom(roomID string, title *string, stewardID *string, bu
 				}
 				s.unlinkAllLocked(&rm)
 				s.resetObservationLocked(roomID)
+				if previousDir != "" {
+					s.artifacts.InvalidateDir(previousDir)
+					s.contextPacks.InvalidateDir(previousDir)
+				}
 				clearAddress(&rm)
 				rm.Temporary = false
 				rm.CopyGrant = ""
@@ -727,7 +779,7 @@ func (s *Service) ListMessages(roomID string) ([]model.Message, error) {
 	if _, ok := s.rooms[roomID]; !ok {
 		return nil, ErrRoomNotFound
 	}
-	return slices.Clone(s.messages[roomID]), nil
+	return s.viewMessagesLocked(roomID), nil
 }
 
 // The task ID, not a conversation's latest activity, owns a progress card.
@@ -759,7 +811,8 @@ func (s *Service) syncParentSubthreadCardLocked(child model.Room, status, previe
 		if r := s.runs[card.RunID]; r != nil {
 			liveMsg := s.messageLocked(r.RoomID, r.MessageID)
 			startedAt, liveTokens, liveElapsed, liveTPS, toolCalls, overview := subthreadLiveMetrics(r, liveMsg)
-			changed = card.TaskActivityAt != r.ActivityAt || card.TaskVerdict != r.Verdict || card.TaskIssue != r.Issue ||
+			changed = syncOutputSample(card, liveMsg) || card.TPS != liveTPS ||
+				card.TaskActivityAt != r.ActivityAt || card.TaskVerdict != r.Verdict || card.TaskIssue != r.Issue ||
 				card.AuthorName != r.Alias || card.TaskForwarded != (r.NextPhaseID != "") ||
 				card.CompletionTokens != liveTokens || card.TaskToolCalls != toolCalls ||
 				card.TaskOverview != overview || card.ElapsedMS != liveElapsed
@@ -891,9 +944,9 @@ func (s *Service) subscribe(sub subscription) (<-chan model.StreamEvent, func())
 	if sub.view {
 		histories := make(map[string][]model.Message, len(sub.secondary))
 		for id := range sub.secondary {
-			histories[id] = slices.Clone(s.messages[id])
+			histories[id] = s.viewMessagesLocked(id)
 		}
-		ch <- model.StreamEvent{Type: "snapshot", Storage: s.storageIssue, RoomID: sub.roomID, Rooms: s.listRoomsLocked(""), Messages: slices.Clone(s.messages[sub.roomID]), Histories: histories, ObserverRooms: s.visibleNotesLocked(sub)}
+		ch <- model.StreamEvent{Type: "snapshot", Storage: s.storageIssue, RoomID: sub.roomID, Rooms: s.listRoomsLocked(""), Messages: s.viewMessagesLocked(sub.roomID), Histories: histories, ObserverRooms: s.visibleNotesLocked(sub)}
 	}
 	return ch, func() {
 		s.mu.Lock()
@@ -1157,6 +1210,7 @@ func (s *Service) loadLocked() {
 		}
 		now := time.Now()
 		clearPeerWait(run)
+		run.BudgetChoice = ""
 		run.Status, run.Error, run.FinishedAt, run.UpdatedAt = model.RunInterrupted, interrupted, &now, now
 		run.Issue = "interrupted"
 		milestone(run, "interrupted", "interrupted")
@@ -1198,7 +1252,22 @@ func (s *Service) loadLocked() {
 		}
 	}
 	s.syncRepairsLocked()
+	s.rebuildRunBucketsLocked()
+	for id, msgs := range s.messages {
+		s.dirty.knownRooms[id] = len(msgs)
+	}
+	for id := range s.rooms {
+		if _, ok := s.dirty.knownRooms[id]; !ok {
+			s.dirty.knownRooms[id] = len(s.messages[id])
+		}
+	}
+	if migrated {
+		s.dirty.needsFull = true
+	}
 	if recovered {
+		if !migrated {
+			s.markAllDirtyLocked()
+		}
 		s.saveLocked()
 	}
 }
@@ -1206,7 +1275,15 @@ func (s *Service) loadLocked() {
 func cloneRoom(r model.Room) model.Room {
 	r.Members = slices.Clone(r.Members)
 	r.LinkedRoomIDs = slices.Clone(r.LinkedRoomIDs)
-	r.ActiveRuns = slices.Clone(r.ActiveRuns)
+	if len(r.ActiveRuns) > 0 {
+		runs := make([]model.RunSummary, len(r.ActiveRuns))
+		for i, rs := range r.ActiveRuns {
+			rs.ActivityAt = cloneTimePtr(rs.ActivityAt)
+			rs.WaitingSince = cloneTimePtr(rs.WaitingSince)
+			runs[i] = rs
+		}
+		r.ActiveRuns = runs
+	}
 	return r
 }
 

@@ -95,6 +95,7 @@ export interface Room {
   temporary?: boolean;
   linked_room_ids?: string[];
   handoff_budget: number;
+  budget_profile?: BudgetProfile;
   work_dir?: string;
   copy_grant?: string;
   copy_base?: string;
@@ -163,6 +164,8 @@ export interface Message {
   error?: string;
   elapsed_ms?: number;
   completion_tokens?: number;
+  live_tps?: number;
+  live_at_ms?: number;
   usage?: {
     conditions?: {
       access: "danger" | "shared" | "project" | "readonly" | "copy";
@@ -172,10 +175,16 @@ export interface Message {
     prompt_bytes?: number;
     input_tokens?: number;
     output_tokens?: number;
+    reasoning_tokens?: number;
+    generation_tps?: number;
+    generation_source?: "provider" | "stream";
+    generation_samples?: number;
+    generation_requests?: number;
     cache_read_tokens?: number;
     cache_write_tokens?: number;
     context_used?: number;
     first_text_ms?: number;
+    first_output_ms?: number;
     tool_calls?: number;
     compactions?: number;
   };
@@ -223,6 +232,9 @@ export interface RunSummary {
   tokens_used?: number;
   elapsed_ms?: number;
   budget_paused?: boolean;
+  budget_choice?: string;
+  budget_profile?: BudgetProfile;
+  budget_reason?: string;
   progress?: string;
   activity?: string;
   activity_seq?: number;
@@ -277,6 +289,8 @@ export interface Outcome {
   declined: number;
 }
 
+export type BudgetProfile = "daily" | "coding" | "deep";
+
 export interface RunRecord extends RunSummary {
   resolution?: Resolution;
   failures?: number;
@@ -301,6 +315,13 @@ export interface RunRecord extends RunSummary {
   review?: boolean;
   used?: number;
   budget: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  estimated_usd?: number;
+  cost_limit_usd?: number;
+  unpriced?: boolean;
   token_limit?: number;
   duration_limit_ms?: number;
   result?: string;

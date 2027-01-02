@@ -129,6 +129,9 @@ func (s *Service) advanceLocked(e *execution) {
 		}
 	}
 	if len(e.wave) > 0 || len(r.Jobs) > e.jobStart {
+		if s.pauseBudgetLocked(e) {
+			return
+		}
 		batch := s.participationLocked(e.wave)
 		summary := s.resultsLocked(e.wave) + jobResults(r.Jobs[e.jobStart:])
 		waveJobs := r.Jobs[e.jobStart:]
@@ -283,8 +286,8 @@ func (s *Service) completeLocked(e *execution, status model.RunStatus, result, p
 	}
 	now := time.Now()
 	r.Status, r.Result, r.Error, r.FinishedAt = status, result, problem, &now
-	r.HostOutcome = adjudicateOutcome(r, s.repairsLocked())
 	r.Question = ""
+	r.BudgetChoice = ""
 	clearPeerWait(r)
 	for _, m := range e.notes {
 		s.markDeliveryLocked(r.ID, m, "cancelled")
@@ -299,6 +302,7 @@ func (s *Service) completeLocked(e *execution, status model.RunStatus, result, p
 	delete(s.live, r.ID)
 	s.active[r.RoomID]--
 	s.nextPhaseLocked(e, s.live[r.ParentID])
+	r.HostOutcome = adjudicateOutcome(r, s.repairsLocked())
 	if r.Status == model.RunError {
 		s.roomErrors[r.RoomID] = true
 	}
@@ -393,20 +397,31 @@ func (s *Service) interjectLocked(e *execution, note model.Message, immediate bo
 			r.CorrectionIDs = slices.Delete(r.CorrectionIDs, 0, 1)
 		}
 		// Human input is never blocked by stop-loss; extend the window on follow-up.
-		if root := s.runs[r.RootID]; root != nil && root.BudgetPaused {
+		if r.BudgetChoice != "" && len(note.Deliveries) <= 1 {
+			// A written correction is not an authorization to buy another window.
+			r.BudgetChoice = ""
+			for _, pv := range e.pendingPhases {
+				if prev := s.runs[pv.FromID]; prev != nil && prev.NextPhaseID == "" {
+					stopReview(prev, "收到新指令，已停止待恢复复核。")
+				}
+			}
+			e.pendingPhases = nil
+			e.summarizing = true
+		} else if root := s.runs[r.RootID]; root != nil && root.BudgetPaused && root.BudgetChoice == "" && preset(root.BudgetProfile).name == "daily" && root.CostLimitUSD == 0 {
 			if root.TokenLimit <= 0 {
-				root.TokenLimit = defaultTokenLimit
+				root.TokenLimit = dailyTokenLimit
 			}
 			if root.TokensUsed >= root.TokenLimit {
-				root.TokenLimit = root.TokensUsed + defaultTokenLimit
+				root.TokenLimit = root.TokensUsed + dailyTokenLimit
 			}
 			if root.DurationLimitMS <= 0 {
-				root.DurationLimitMS = defaultDurationLimitMS
+				root.DurationLimitMS = dailyDurationLimitMS
 			}
 			if root.ElapsedMS >= root.DurationLimitMS {
-				root.DurationLimitMS = root.ElapsedMS + defaultDurationLimitMS
+				root.DurationLimitMS = root.ElapsedMS + dailyDurationLimitMS
 			}
 			root.BudgetPaused = false
+			root.BudgetReason = ""
 		}
 		milestone(r, "update", "")
 	}
@@ -424,7 +439,12 @@ func (s *Service) interjectLocked(e *execution, note model.Message, immediate bo
 			if !e.answered {
 				break
 			}
-			s.continueLocked(e, "请根据用户的答复继续执行。")
+			if e.summarizing {
+				r.Question = ""
+				s.advanceLocked(e)
+			} else {
+				s.continueLocked(e, "请根据用户的答复继续执行。")
+			}
 			return *s.messageLocked(r.RoomID, r.MessageID)
 		case model.RunChildren, model.RunBlocked, model.RunApproval:
 			if immediate && (r.Status != model.RunBlocked || r.Step > 0) {
@@ -551,6 +571,7 @@ func (s *Service) Stop(id string) (model.Run, error) {
 }
 
 func (s *Service) GetRun(id string) (model.Run, error) {
+	s.refreshFreshness(id)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r := s.runs[id]
@@ -588,6 +609,19 @@ func (s *Service) RunHistory(roomID string) ([]model.RunListItem, error) {
 }
 
 func (s *Service) Runs(roomID, rootID string, active bool) []model.Run {
+	s.mu.RLock()
+	var checkIDs []string
+	for _, r := range s.runs {
+		if r == nil || roomID != "" && r.RoomID != roomID || rootID != "" && r.RootID != rootID || active && r.Status.Terminal() {
+			continue
+		}
+		if r.ProofSum != "" && !r.ProofStale {
+			checkIDs = append(checkIDs, r.ID)
+		}
+	}
+	s.mu.RUnlock()
+	s.refreshFreshness(checkIDs...)
+
 	s.mu.RLock()
 	out := make([]model.Run, 0)
 	repairs := s.repairsLocked()

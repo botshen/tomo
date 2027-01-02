@@ -332,6 +332,8 @@ func TestRestoreLegacyAccessDenialDoesNotRetryOrRewriteHistory(t *testing.T) {
 			card.TaskActivity, card.TaskActivityAt, card.TaskIssue = "", nil, ""
 		}
 	}
+	s.markRunDirtyLocked(id)
+	s.markRoomDirtyLocked(rm.ID)
 	s.saveLocked()
 	s.mu.Unlock()
 	restored := restartAfterCheckpoint(s, calls)

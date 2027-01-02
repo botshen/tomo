@@ -107,6 +107,7 @@ type Room struct {
 	FollowRunID    string       `json:"follow_run_id,omitempty"`
 	Temporary      bool         `json:"temporary,omitempty"`
 	LinkedRoomIDs  []string     `json:"linked_room_ids,omitempty"`
+	BudgetProfile  string       `json:"budget_profile,omitempty"`
 	HandoffBudget  int          `json:"handoff_budget"`
 	CodexWrite     bool         `json:"codex_write,omitempty"` // legacy display flag, never authorizes changes
 	CodexSandbox   string       `json:"codex_sandbox,omitempty"`
@@ -184,6 +185,8 @@ type Message struct {
 	Usage            *ModelUsage       `json:"usage,omitempty"`
 	CompletionTokens int               `json:"completion_tokens,omitempty"`
 	TPS              float64           `json:"tps,omitempty"`
+	LiveTPS          float64           `json:"live_tps,omitempty"`
+	LiveAtMS         int64             `json:"live_at_ms,omitempty"`
 	RunID            string            `json:"run_id,omitempty"`
 	Step             int               `json:"step,omitempty"`
 	SourceMessageID  string            `json:"source_message_id,omitempty"`
@@ -221,6 +224,8 @@ type Message struct {
 
 // StreamEvent is broadcast over SSE whenever a room or message updates.
 type StreamEvent struct {
+	OutputTPS     float64              `json:"output_tps,omitempty"`
+	OutputAtMS    int64                `json:"output_at_ms,omitempty"`
 	ObserverRooms []string             `json:"observer_rooms,omitempty"`
 	MessageID     string               `json:"message_id,omitempty"`
 	Storage       string               `json:"storage,omitempty"`

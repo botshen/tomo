@@ -120,6 +120,9 @@ func (s *Service) handoffLocked(caller *execution, raw json.RawMessage) (any, er
 	}
 	r := src.run
 	root := s.runs[r.RootID]
+	if s.stopLossReasonLocked(root) != "" {
+		return nil, ErrStopLoss
+	}
 	if root.Used >= root.Budget || r.Transfers >= 3 {
 		return nil, ErrLimit
 	}
@@ -177,8 +180,13 @@ func (s *Service) switchMemberLocked(e *execution) {
 			s.refreshLocked(child, "")
 		}
 	}
-	s.appendLocked(model.Message{ID: newID("msg"), RoomID: r.RoomID, RunID: r.ID, AuthorKind: "system", AuthorName: "Tomo", Status: model.StatusDone,
-		Content: fmt.Sprintf("%s 已接手 %s 的工作", next.Alias, r.PriorAlias), CreatedAt: *r.ActivityAt})
+	sysMsg := model.Message{ID: newID("msg"), RoomID: r.RoomID, RunID: r.ID, AuthorKind: "system", AuthorName: "Tomo", Status: model.StatusDone,
+		Content: fmt.Sprintf("%s 已接手 %s 的工作", next.Alias, r.PriorAlias), CreatedAt: *r.ActivityAt}
+	s.appendLocked(sysMsg)
+	if r.ProjectDir != "" && r.ProjectDir != rm.WorkDir {
+		e.historyAfter = sysMsg.ID
+		e.revokedDir = r.ProjectDir
+	}
 	header := fmt.Sprintf("你已接手 %s 的任务。保留原目标和用户约束，先核对已有成果、文件与执行状态，不得重复执行已开始的操作。\n", r.PriorAlias)
 	// Build a deterministic Store Checkpoint directly from persisted room/run
 	// state without ever calling the old model to summarize.
@@ -235,25 +243,41 @@ func (s *Service) SwitchMember(ctx context.Context, runID, memberKey, note strin
 	if s.memberBusyLocked(rm.ID, to.ID) {
 		return model.Run{}, ErrRoomBusy
 	}
+	revokedDir := ""
+	if previous.ProjectDir != "" && previous.ProjectDir != rm.WorkDir {
+		revokedDir = previous.ProjectDir
+	}
+	redactedGoal := redactRevokedDir(previous.Goal, revokedDir)
+	redactedTitle := redactRevokedDir(previous.Title, revokedDir)
 	text := cmp.Or(note, fmt.Sprintf("由 %s 接手 %s 的未完任务。", to.Alias, previous.Alias))
 	msg := model.Message{ID: newID("msg"), RoomID: rm.ID, AuthorKind: "system", AuthorName: "Tomo", Content: fmt.Sprintf("%s 已通过确定性快照接手 %s 的工作", to.Alias, previous.Alias), Status: model.StatusDone, SourceRunID: runID, CreatedAt: time.Now()}
-	e := s.newRunLocked(ctx, rm, to, previous.Goal, previous.Title, msg.ID, nil)
+	e := s.newRunLocked(ctx, rm, to, redactedGoal, redactedTitle, msg.ID, nil)
 	e.run.ResumedFrom = runID
 	e.run.PriorAlias = previous.Alias
 	e.run.AnalysisOnly = e.run.AnalysisOnly || previous.AnalysisOnly || (!e.copyAllowed && !rm.SharedTools && previous.ParentID != "")
 	if e.run.AnalysisOnly {
 		e.terminalAllowed = false
+		e.frozenTerminal = false
 	}
 	msg.RunID = e.run.ID
 	s.appendLocked(msg)
+	if revokedDir != "" {
+		e.historyAfter = msg.ID
+		e.revokedDir = revokedDir
+	}
 	if failed(previous) {
 		s.syncRepairsLocked()
 	}
 	cpText, cpRefs := s.deterministicCheckpointLocked(previous, text)
-	prompt := "原任务：" + previous.Goal + "\n" + cpText + s.failedHintLocked(previous.Children)
+	prompt := "原任务：" + redactedGoal + "\n" + cpText + s.failedHintLocked(previous.Children)
 	if previous.Result != "" {
-		prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
+		if revokedDir != "" {
+			prompt += "\n已有结果：原工作区已撤权，相关结果已省略。"
+		} else {
+			prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
+		}
 	}
+	prompt = redactRevokedDir(prompt, revokedDir)
 	milestone(e.run, "handoff", previous.Alias)
 	s.scheduleLocked(e, prompt, msg.ID, cpRefs...)
 	s.saveLocked()

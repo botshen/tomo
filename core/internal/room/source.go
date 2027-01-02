@@ -57,8 +57,12 @@ func sourcePath(dir, path, goal string, full bool) (string, string, error) {
 
 func inspectSource(ctx context.Context, dir string, full bool, goal string, raw json.RawMessage) (string, error) {
 	var a struct {
-		Action, Path, Query string
-		Line                int
+		Action     string `json:"action"`
+		Path       string `json:"path"`
+		Query      string `json:"query"`
+		Line       int    `json:"line"`
+		Limit      int    `json:"limit"`
+		ArtifactID string `json:"artifact_id"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return "", err
@@ -69,8 +73,11 @@ func inspectSource(ctx context.Context, dir string, full bool, goal string, raw 
 	if a.Path == "" {
 		return "", fmt.Errorf("%w: tomo_files requires path (use \".\" for project root)", ErrInvalid)
 	}
-	if a.Line < 0 {
-		return "", fmt.Errorf("%w: tomo_files line must be >= 0", ErrInvalid)
+	if a.Line < 0 || a.Limit < 0 {
+		return "", fmt.Errorf("%w: tomo_files line and limit must be >= 0", ErrInvalid)
+	}
+	if a.Limit > artifactMaxLimit {
+		a.Limit = artifactMaxLimit
 	}
 	if len(a.Query) > 512 {
 		return "", fmt.Errorf("%w: tomo_files query must be <= 512 bytes", ErrInvalid)
@@ -173,6 +180,8 @@ func inspectSource(ctx context.Context, dir string, full bool, goal string, raw 
 			}
 			return nil
 		}
+		readLines := 0
+		limitHit := false
 		for n := 1; len(data) > 0; n++ {
 			line, rest, _ := bytes.Cut(data, []byte("\n"))
 			data = rest
@@ -186,9 +195,19 @@ func inspectSource(ctx context.Context, dir string, full bool, goal string, raw 
 				line = []byte(strings.ToValidUTF8(string(line[:1200]), "") + "…")
 			}
 			fmt.Fprintf(&out, "%d:%s\n", n, line)
+			readLines++
+			if a.Action == "read" && a.Limit > 0 && readLines >= a.Limit {
+				if len(data) > 0 {
+					limitHit = true
+				}
+				return fs.SkipAll
+			}
 			if out.Len() >= 16000 {
 				return fs.SkipAll
 			}
+		}
+		if limitHit {
+			return fs.SkipAll
 		}
 		return nil
 	})
@@ -196,7 +215,7 @@ func inspectSource(ctx context.Context, dir string, full bool, goal string, raw 
 		return "", err
 	}
 	if remaining < 0 || entries < 0 || out.Len() >= 16000 {
-		out.WriteString("[truncated: narrow the path or continue with line]\n")
+		out.WriteString("[truncated: narrow the path or continue with line and limit]\n")
 	}
 	if out.Len() == 0 {
 		return "(no results)", nil

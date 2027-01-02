@@ -3,10 +3,11 @@ import { Menu, MenuItem, MenuSeparator, Tooltip } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { continuousSurface, floatingGlass, isDarkAppearance } from "./glass";
 
-export function hint(label: string) {
+// A getter keeps a live tooltip mounted as its contents change.
+export function hint(label: string | (() => string)) {
   return (
     <Tooltip delay={480} offset={6} class="px-2.5 py-1.5 bg-foreground rounded-lg shadow-sm max-w-[360px]">
-      <Text class="text-xs text-background">{label}</Text>
+      <Text class="text-xs text-background">{typeof label === "function" ? label() : label}</Text>
     </Tooltip>
   );
 }

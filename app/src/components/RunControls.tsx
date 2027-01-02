@@ -2,7 +2,8 @@ import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Icon } from "../ui/Icon";
 import { hint } from "../ui/Actions";
 import { glassMainAction, isDarkAppearance } from "../ui/glass";
-import { fetchContext, stopRun } from "../api";
+import { profileHint, defaultProfile, profileName, profiles } from "../budget";
+import { fetchContext, stopRun, resolveBudget } from "../api";
 import { shortTitle, stopScope } from "../collaboration";
 import { local } from "../i18n";
 import { countLabel, word } from "../collabText";
@@ -94,6 +95,23 @@ export function RunNotice(props: RunTarget & {
   messages: () => Message[];
   onReview: () => void;
 }) {
+  const pending = signal(false);
+  const error = signal("");
+  const adjusting = signal(false);
+  const current = () => props.run()?.budget_profile || defaultProfile;
+  effect(() => {
+    props.run()?.budget_choice;
+    adjusting.set(false);
+    error.set("");
+  });
+  const decide = async (action: string) => {
+    const r = props.run();
+    if (!r?.budget_choice || pending()) return;
+    pending.set(true);
+    try { await resolveBudget(r.id, r.step, r.budget_choice, action); }
+    catch (e) { error.set(String(e)); }
+    finally { pending.set(false); }
+  };
   const question = computed(() => {
     const r = props.run();
     if (!r?.question) return "";
@@ -104,7 +122,29 @@ export function RunNotice(props: RunTarget & {
   });
   return (
     <>
-      {question() ? (
+      {props.run()?.budget_choice ? (
+        <View class="gap-2 px-3 py-2 rounded-xl border border-border bg-card">
+          <Text class="text-sm font-medium text-foreground">{props.run()?.question}</Text>
+          <Text class="text-xs text-muted-foreground">{local("追加额度可能增加费用", "Extra work may incur charges")} · {profileHint(current())}</Text>
+          <View class="flex-row flex-wrap gap-2">
+            <View role="button" onPress={() => void decide(current())} class="rounded-lg bg-primary px-3 py-1.5">
+              <Text class="text-xs font-medium text-primary-foreground">{local("追加预算并继续", "Extend and continue")}</Text>
+            </View>
+            <View role="button" onPress={() => adjusting.update(v => !v)} class="rounded-lg bg-muted px-3 py-1.5">
+              <Text class="text-xs text-foreground">{local("调整预算", "Change budget")}</Text>
+            </View>
+            <View role="button" onPress={() => void decide("finish")} class="rounded-lg bg-muted px-3 py-1.5">
+              <Text class="text-xs text-foreground">{local("结束并汇总", "Finish with results")}</Text>
+            </View>
+          </View>
+          {adjusting() ? profiles.map(key => (
+            <View role="button" class="rounded-lg bg-muted p-2" onPress={() => void decide(key)}>
+              <Text class="text-xs text-foreground">{profileName(key)} · {profileHint(key)}</Text>
+            </View>
+          )) : null}
+          {error() ? <Text class="text-xs text-destructive">{error()}</Text> : null}
+        </View>
+      ) : question() ? (
         <View class="self-start max-w-full bg-card border border-border rounded-xl px-3 py-2">
           <Text class="text-sm font-medium text-foreground line-clamp-3">{question()}</Text>
         </View>

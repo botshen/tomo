@@ -326,6 +326,7 @@ func (s *Server) routes() {
 		var body struct {
 			Title         *string `json:"title"`
 			StewardID     *string `json:"steward_id"`
+			BudgetProfile *string `json:"budget_profile"`
 			HandoffBudget *int    `json:"handoff_budget"`
 			CodexWrite    *bool   `json:"codex_write"`
 			WorkDir       *string `json:"work_dir"`
@@ -334,7 +335,7 @@ func (s *Server) routes() {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		rm, err := s.rooms.UpdateRoom(id, body.Title, body.StewardID, body.HandoffBudget, body.WorkDir, body.CodexWrite)
+		rm, err := s.rooms.UpdateRoom(id, body.Title, body.StewardID, body.HandoffBudget, body.WorkDir, body.CodexWrite, body.BudgetProfile)
 		if errors.Is(err, room.ErrRoomNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return

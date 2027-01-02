@@ -25,25 +25,27 @@ import (
 
 // Request carries normalized context for a single bot turn.
 type Request struct {
-	ObserverOnly     bool `json:"-"`
-	observerProvider string
-	Attachments      []attachment.Input `json:"-"`
-	PreviousFiles    bool
-	OmittedFiles     int
-	Following        []string // visible input and answer of the preceding direct exchange
-	WritableCopy     bool
-	Room             model.Room
-	Member           model.Member
-	History          []model.Message
-	Prompt           string
-	Continuation     *Continuation
-	InputID          string
-	Included         []string // message IDs already embedded in this continuation
-	References       []model.Reference
-	PolicyRules      []string
-	Team             *Team
-	Steering         <-chan Steering
-	OnSteered        func(string)
+	ObserverOnly         bool `json:"-"`
+	observerProvider     string
+	Attachments          []attachment.Input `json:"-"`
+	PreviousFiles        bool
+	OmittedFiles         int
+	Following            []string // visible input and answer of the preceding direct exchange
+	WritableCopy         bool
+	Room                 model.Room
+	Member               model.Member
+	History              []model.Message
+	Prompt               string
+	Continuation         *Continuation
+	InputID              string
+	Included             []string // message IDs already embedded in this continuation
+	References           []model.Reference
+	SharedContext        string // optional verified Tier A/B read-only context pack for parallel batches
+	PolicyRules          []string
+	PolicyMaxRepeatSteps int
+	Team                 *Team
+	Steering             <-chan Steering
+	OnSteered            func(string)
 }
 
 // ReplyText separates public progress from the answer forwarded to peers.
@@ -69,6 +71,7 @@ type Chunk struct {
 	ProgressDelta    string
 	Snapshot         *ReplyText
 	CompletionTokens int
+	ReportedOutput   bool // cumulative usage arrived with this stream update
 }
 
 // Result summarizes the completed turn metrics.
@@ -105,19 +108,34 @@ func NewMultiRunner(cfg *config.Store) *MultiRunner {
 
 func (r *MultiRunner) Run(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
 	start := time.Now()
-	var first atomic.Int64
+	var firstText, firstOutput atomic.Int64
 	result, err := r.run(ctx, req, func(ch Chunk) {
-		if ch.TextDelta != "" || ch.ProgressDelta != "" || ch.Snapshot != nil && (ch.Snapshot.Answer != "" || ch.Snapshot.Progress != "") {
-			first.CompareAndSwap(0, time.Since(start).Nanoseconds()+1)
+		text := ch.TextDelta != "" || ch.ProgressDelta != "" || ch.Snapshot != nil && (ch.Snapshot.Answer != "" || ch.Snapshot.Progress != "")
+		if text || ch.ThinkingDelta != "" || ch.ToolDelta {
+			ns := time.Since(start).Nanoseconds() + 1
+			firstOutput.CompareAndSwap(0, ns)
+			if text {
+				firstText.CompareAndSwap(0, ns)
+			}
 		}
 		emit(ch)
 	})
+	// All elapsed values exposed by the runner use this clock, including
+	// time spent choosing a provider or falling back from an unavailable CLI.
+	if result.ElapsedMS > 0 {
+		result.ElapsedMS = max(1, time.Since(start).Milliseconds())
+		result.TPS = model.OutputTPS(result.CompletionTokens, result.ElapsedMS)
+	}
 	if result.Usage != nil {
 		result.Usage.Conditions = usageConditions(req)
-	}
-	if ns := first.Load(); ns != 0 && result.Usage != nil {
-		ms := time.Duration(ns - 1).Milliseconds()
-		result.Usage.FirstTextMS = &ms
+		if ns := firstOutput.Load(); ns != 0 {
+			ms := time.Duration(ns - 1).Milliseconds()
+			result.Usage.FirstOutputMS = &ms
+		}
+		if ns := firstText.Load(); ns != 0 {
+			ms := time.Duration(ns - 1).Milliseconds()
+			result.Usage.FirstTextMS = &ms
+		}
 	}
 	if err == nil || ctx.Err() != nil {
 		return result, err
@@ -314,8 +332,9 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 128*1024), 4*1024*1024)
-	tokens := 0
-	realTokens := 0
+	offset := 0
+	estimate := newOutputCounter(req.Member)
+	window := generationWindow{start: start}
 	failure := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -347,7 +366,7 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 		if ev.Type == "tool_execution_start" || ev.Type == "tool_execution_end" {
 			if ev.Type == "tool_execution_start" {
 				increment(&meter.tools)
-				ch := Chunk{Tool: toolEvent(ev.ToolCallID, ev.ToolName, "running"), Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.ToolName)}
+				ch := Chunk{Tool: toolEvent(ev.ToolCallID, ev.ToolName, "running"), Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.ToolName), CompletionTokens: offset, ReportedOutput: meter.counts.Output != nil}
 				ch.toolInput(ev.Args)
 				emit(ch)
 			} else {
@@ -355,25 +374,43 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 				ch.Stage = "正在处理工具结果…"
 				emit(ch)
 			}
+		} else if ev.Type == "message_start" && ev.Message != nil && ev.Message.Role == "assistant" {
+			window.start = time.Now()
 		} else if ev.Type == "message_update" && ev.AssistantMessageEvent != nil {
-			switch ev.AssistantMessageEvent.Type {
-			case "thinking_delta":
-				if d := ev.AssistantMessageEvent.Delta; d != "" {
-					tokens += max(1, len([]rune(d))/2)
-					emit(Chunk{Stage: "思考中…", ThinkingDelta: d, CompletionTokens: tokens})
-				}
-			case "text_delta":
-				if d := ev.AssistantMessageEvent.Delta; d != "" {
-					tokens += max(1, len([]rune(d))/2)
-					emit(Chunk{Stage: "回复中…", TextDelta: d, CompletionTokens: tokens})
-				}
+			event := ev.AssistantMessageEvent
+			if event.Delta == "" {
+				continue
 			}
+			var ch Chunk
+			switch event.Type {
+			case "thinking_delta":
+				ch.Stage, ch.ThinkingDelta = "思考中…", event.Delta
+			case "text_delta":
+				ch.Stage, ch.TextDelta = "回复中…", event.Delta
+			case "toolcall_delta":
+				ch.ToolDelta = true
+			default:
+				continue
+			}
+			window.observe(time.Now(), ch.ThinkingDelta != "", nil)
+			estimate.add(event.Delta)
+			ch.CompletionTokens = offset + estimate.count()
+			emit(ch)
 		} else if ev.Type == "message_end" && ev.Message != nil && ev.Message.Role == "assistant" {
 			u := ev.Message.Usage
 			meter.add(tokenCounts{u.Input, u.Output, u.CacheRead, u.CacheWrite}.totalInput())
-			if u.Output != nil && *u.Output > 0 {
-				realTokens = *u.Output
+			if u.Output != nil && *u.Output >= 0 {
+				offset += *u.Output
+			} else {
+				offset += estimate.count()
 			}
+			window.end = time.Now()
+			if ev.Message.StopReason != "error" && ev.Message.StopReason != "aborted" {
+				estimate.learn(u.Output)
+				meter.generation.add(window, u.Output, nil)
+			}
+			window = generationWindow{start: window.end}
+			estimate = newOutputCounter(req.Member)
 			// Pi ends a failed provider call with an error message and exit 0.
 			// Only the final assistant message decides; earlier ones were retried.
 			failure = ""
@@ -387,13 +424,18 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 			increment(&meter.compactions)
 		}
 	}
+	if estimate.bytes > 0 {
+		// Output arrived after the last completed call. Its usage is missing.
+		meter.counts.Output = nil
+		offset += estimate.count()
+	}
 	if err := cmd.Wait(); err != nil {
-		return meter.finish(finishMetrics(start, max(realTokens, tokens))), cliErr(err, stderr.String())
+		return meter.finish(finishMetrics(start, offset)), cliErr(err, stderr.String())
 	}
 	if failure != "" {
-		return meter.finish(finishMetrics(start, max(realTokens, tokens))), errors.New(truncate(failure, 260))
+		return meter.finish(finishMetrics(start, offset)), errors.New(truncate(failure, 260))
 	}
-	return meter.finish(finishMetrics(start, max(realTokens, tokens))), scanner.Err()
+	return meter.finish(finishMetrics(start, offset)), scanner.Err()
 }
 
 // runCodex streams real token-by-token deltas via a persistent warm `codex app-server`
@@ -468,8 +510,9 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 128*1024), 4*1024*1024)
-	tokens := 0
-	realTokens := 0
+	estimate := newOutputCounter(req.Member)
+	window := generationWindow{start: start}
+	var callOutput *int
 	streamed := false
 	toolNames := map[string]string{}
 	for scanner.Scan() {
@@ -481,14 +524,18 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 			Type  string `json:"type"`
 			Event *struct {
 				Type  string `json:"type"`
+				Usage *struct {
+					Output *int `json:"output_tokens"`
+				} `json:"usage"`
 				Block struct {
 					Type, Name, ID string
 					Input          json.RawMessage
 				} `json:"content_block"`
 				Delta *struct {
-					Type     string `json:"type"`
-					Text     string `json:"text"`
-					Thinking string `json:"thinking"`
+					Type        string `json:"type"`
+					Text        string `json:"text"`
+					Thinking    string `json:"thinking"`
+					PartialJSON string `json:"partial_json"`
 				} `json:"delta"`
 			} `json:"event"`
 			Result  string `json:"result"`
@@ -525,42 +572,67 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 		if ev.Type == "system" && ev.Subtype == "compact_boundary" {
 			increment(&meter.compactions)
 		}
+		if ev.Type == "stream_event" && ev.Event != nil {
+			switch ev.Event.Type {
+			case "message_start":
+				window, callOutput = generationWindow{start: time.Now()}, nil
+			case "message_delta":
+				if ev.Event.Usage != nil {
+					// Claude deltas carry cumulative samples for this message.
+					callOutput = ev.Event.Usage.Output
+				}
+			case "message_stop":
+				window.end = time.Now()
+				meter.generation.add(window, callOutput, nil)
+			}
+		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Type == "content_block_start" && ev.Event.Block.Type == "tool_use" {
+			window.observe(time.Now(), false, nil)
+			estimate.add(ev.Event.Block.Name)
 			increment(&meter.tools)
 			if ev.Event.Block.ID != "" {
 				toolNames[ev.Event.Block.ID] = ev.Event.Block.Name
 			}
-			ch := Chunk{Tool: toolEvent(ev.Event.Block.ID, ev.Event.Block.Name, "running"), Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.Event.Block.Name)}
+			ch := Chunk{Tool: toolEvent(ev.Event.Block.ID, ev.Event.Block.Name, "running"), ToolDelta: true, Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.Event.Block.Name), CompletionTokens: estimate.count()}
 			ch.toolInput(ev.Event.Block.Input)
 			emit(ch)
 		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Delta != nil {
-			if ev.Event.Delta.Thinking != "" {
-				tokens += max(1, len([]rune(ev.Event.Delta.Thinking))/2)
-				emit(Chunk{Stage: "思考中…", ThinkingDelta: ev.Event.Delta.Thinking, CompletionTokens: tokens})
+			d := ev.Event.Delta
+			if d.Thinking != "" || d.Text != "" || d.PartialJSON != "" {
+				window.observe(time.Now(), d.Thinking != "", nil)
 			}
-			if ev.Event.Delta.Text != "" {
+			if d.PartialJSON != "" {
+				// Only emit the counter. Arguments can contain private data.
+				estimate.add(d.PartialJSON)
+				emit(Chunk{ToolDelta: true, CompletionTokens: estimate.count()})
+			}
+			if d.Thinking != "" {
+				estimate.add(d.Thinking)
+				emit(Chunk{Stage: "思考中…", ThinkingDelta: d.Thinking, CompletionTokens: estimate.count()})
+			}
+			if d.Text != "" {
 				streamed = true
-				tokens += max(1, len([]rune(ev.Event.Delta.Text))/2)
-				emit(Chunk{Stage: "回复中…", TextDelta: ev.Event.Delta.Text, CompletionTokens: tokens})
+				estimate.add(d.Text)
+				emit(Chunk{Stage: "回复中…", TextDelta: d.Text, CompletionTokens: estimate.count()})
 			}
 		} else if ev.Type == "result" {
 			if !streamed && ev.Result != "" {
-				tokens += max(1, len([]rune(ev.Result))/2)
-				emit(Chunk{TextDelta: ev.Result, CompletionTokens: tokens})
+				estimate.add(ev.Result)
+				emit(Chunk{TextDelta: ev.Result, CompletionTokens: estimate.count()})
 			}
 			if u := ev.Usage; u != nil {
 				meter.counts = tokenCounts{u.Input, u.OutputTokens, u.Read, u.Write}.totalInput()
-				if u.OutputTokens != nil && *u.OutputTokens > 0 {
-					realTokens = *u.OutputTokens
-				}
 			}
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		return meter.finish(finishMetrics(start, max(realTokens, tokens))), cliErr(err, stderr.String())
+		return meter.finish(finishMetrics(start, estimate.count())), cliErr(err, stderr.String())
 	}
-	return meter.finish(finishMetrics(start, max(realTokens, tokens))), scanner.Err()
+	if scanner.Err() == nil && streamed {
+		estimate.learn(meter.counts.Output)
+	}
+	return meter.finish(finishMetrics(start, estimate.count())), scanner.Err()
 }
 
 // runAgy streams via the official Antigravity ACP v1 stdio JSON-RPC server (`agy acp`),
@@ -677,7 +749,6 @@ func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chun
 			return res, err
 		}
 		emit(Chunk{Stage: "Pi 编码引擎未能启动，已切换内置引擎…"})
-		start = time.Now()
 	}
 
 	emit(Chunk{Stage: "正在连接 OpenAI 兼容接口…"})
@@ -692,7 +763,7 @@ func (r *MultiRunner) runOpenAIViaPi(ctx context.Context, req Request, emit func
 	var mu sync.Mutex
 	var produced atomic.Bool
 	safeEmit := func(ch Chunk) {
-		if ch.TextDelta != "" || ch.ThinkingDelta != "" || ch.Tool != nil {
+		if ch.TextDelta != "" || ch.ThinkingDelta != "" || ch.ToolDelta || ch.Tool != nil {
 			produced.Store(true)
 		}
 		mu.Lock()
@@ -708,6 +779,7 @@ func (r *MultiRunner) runOpenAIViaPi(ctx context.Context, req Request, emit func
 		}
 	}
 	caps := inferBridgeModelCaps(modelID, req.Member.Effort)
+	req.Member.Model = modelID
 	res, err := r.runPiWith(ctx, req, safeEmit, &piBridge{
 		baseURL:       bridgeBaseURL(base),
 		token:         token,
@@ -759,7 +831,9 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 	}
 
 	thought := fmt.Sprintf("已读取群上下文（共 %d 位成员），准备回复（当前为内置离线演示引擎）。", len(req.Room.Members))
-	emit(Chunk{Stage: "思考中…", ThinkingDelta: thought})
+	var estimate outputCounter
+	estimate.add(thought)
+	emit(Chunk{Stage: "思考中…", ThinkingDelta: thought, CompletionTokens: estimate.count()})
 	if err := sleepCtx(ctx, r.DemoDelay*3); err != nil {
 		return Result{}, err
 	}
@@ -768,7 +842,6 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 
 	runes := []rune(reply)
 	emit(Chunk{Stage: "回复中…"})
-	tokens := 0
 	step := 3
 	for i := 0; i < len(runes); i += step {
 		if err := sleepCtx(ctx, r.DemoDelay); err != nil {
@@ -776,10 +849,10 @@ func (r *MultiRunner) runDemo(ctx context.Context, req Request, emit func(Chunk)
 		}
 		end := min(len(runes), i+step)
 		piece := string(runes[i:end])
-		tokens += max(1, (end-i)/2+1)
-		emit(Chunk{TextDelta: piece, CompletionTokens: tokens})
+		estimate.add(piece)
+		emit(Chunk{TextDelta: piece, CompletionTokens: estimate.count()})
 	}
-	return finishMetrics(start, tokens), nil
+	return finishMetrics(start, estimate.count()), nil
 }
 
 // Continuations contain routing IDs, tool output and internal instructions.
@@ -812,11 +885,10 @@ func finishMetrics(start time.Time, tokens int) Result {
 	if ms < 1 {
 		ms = 1
 	}
-	tps := float64(tokens) * 1000.0 / float64(ms)
 	return Result{
 		ElapsedMS:        ms,
 		CompletionTokens: tokens,
-		TPS:              tps,
+		TPS:              model.OutputTPS(tokens, ms),
 	}
 }
 

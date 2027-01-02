@@ -1,35 +1,19 @@
-export type BotShape =
-  | "visor"
-  | "pod"
-  | "core"
-  | "prism"
-  | "neko"
-  | "nimbus"
-  | "cube"
-  | "halo";
-
+export type BotShape = "visor" | "pod" | "core" | "prism" | "neko" | "nimbus" | "cube" | "halo";
 export type BotEyeStyle = "cyber" | "orbit" | "classic" | "spark" | "smile";
-
 export type BotFinish = "3d" | "2d";
+export type BotMood = "idle" | "thinking" | "working" | "speaking" | "waiting" | "happy" | "error";
 
-export type BotMood = "idle" | "thinking" | "speaking" | "happy" | "error";
-
+// These IDs live in profiles, room members and historical message snapshots.
+// Keep the wire format and ordering independent of the artwork.
 export type BotPresetId =
-  | "obsidian-visor"
-  | "mint-pod"
-  | "violet-halo"
-  | "coral-neko"
-  | "glacier-core"
-  | "amber-cube"
-  | "indigo-prism"
-  | "titanium-nimbus";
+  | "obsidian-visor" | "mint-pod" | "violet-halo" | "coral-neko"
+  | "glacier-core" | "amber-cube" | "indigo-prism" | "titanium-nimbus";
 
 export interface BotLook {
   shape: BotShape;
   eyes: BotEyeStyle;
   finish: BotFinish;
   color: string;
-  /** When set, renders the handcrafted 3D Studio Companion portrait for this preset. */
   presetId?: BotPresetId;
 }
 
@@ -41,87 +25,50 @@ export interface BotPreset {
 }
 
 export const BOT_SHAPES: ReadonlyArray<{ id: BotShape; zh: string; en: string }> = [
-  { id: "visor", zh: "护目机甲", en: "Visor" },
-  { id: "pod", zh: "耳机胶囊", en: "Pod" },
-  { id: "core", zh: "星环球体", en: "Core" },
-  { id: "prism", zh: "棱镜晶体", en: "Prism" },
-  { id: "neko", zh: "猫耳终端", en: "Neko" },
-  { id: "nimbus", zh: "云核精灵", en: "Nimbus" },
-  { id: "cube", zh: "方块智核", en: "Cube" },
-  { id: "halo", zh: "光环智灵", en: "Halo" },
+  { id: "visor", zh: "气泡", en: "Bubble" },
+  { id: "pod", zh: "萌芽", en: "Seed" },
+  { id: "halo", zh: "行星", en: "Planet" },
+  { id: "neko", zh: "猫耳", en: "Cat" },
+  { id: "core", zh: "鲸鱼", en: "Whale" },
+  { id: "cube", zh: "方舟", en: "Rover" },
+  { id: "prism", zh: "星芒", en: "Star" },
+  { id: "nimbus", zh: "积云", en: "Cloud" },
 ];
 
 export const BOT_EYES: ReadonlyArray<{ id: BotEyeStyle; zh: string; en: string }> = [
-  { id: "classic", zh: "胶囊", en: "Pill" },
-  { id: "cyber", zh: "光条", en: "Visor" },
+  { id: "classic", zh: "圆润", en: "Oval" },
+  { id: "cyber", zh: "光柱", en: "Beam" },
   { id: "orbit", zh: "双星", en: "Orbit" },
-  { id: "spark", zh: "星芒", en: "Spark" },
+  { id: "spark", zh: "闪耀", en: "Spark" },
   { id: "smile", zh: "弯月", en: "Smile" },
 ];
 
 export const BOT_COLORS: ReadonlyArray<{ hex: string; zh: string; en: string }> = [
-  { hex: "#1B1C22", zh: "曜石黑", en: "Obsidian" },
-  { hex: "#F2EFE8", zh: "暖陶白", en: "Ivory" },
-  { hex: "#6FA894", zh: "鼠尾草", en: "Sage" },
-  { hex: "#5C9BB0", zh: "冰川蓝", en: "Glacier" },
-  { hex: "#9A8DC2", zh: "鸢尾紫", en: "Iris" },
-  { hex: "#E06B60", zh: "珊瑚陶", en: "Coral" },
-  { hex: "#D99438", zh: "琥珀金", en: "Amber" },
-  { hex: "#3B4774", zh: "深靛蓝", en: "Indigo" },
-  { hex: "#8A8D96", zh: "钛银灰", en: "Titanium" },
-  { hex: "#3F7D58", zh: "松林绿", en: "Pine" },
+  { hex: "#1543F3", zh: "群青", en: "Ultramarine" },
+  { hex: "#25C59D", zh: "薄荷", en: "Mint" },
+  { hex: "#9771F4", zh: "藤紫", en: "Lilac" },
+  { hex: "#FF7254", zh: "珊瑚", en: "Coral" },
+  { hex: "#309DF0", zh: "海蓝", en: "Azure" },
+  { hex: "#FFB333", zh: "琥珀", en: "Amber" },
+  { hex: "#4654EC", zh: "钴蓝", en: "Cobalt" },
+  { hex: "#C6D5EB", zh: "月白", en: "Pearl" },
+  { hex: "#FC86AE", zh: "山茶", en: "Bloom" },
+  { hex: "#267678", zh: "松青", en: "Lagoon" },
 ];
 
-/** Handcrafted 3D Studio Companion presets (Grok-Bot minimalism × tactile ceramic & titanium). */
+function preset(id: BotPresetId, zh: string, en: string, shape: BotShape, eyes: BotEyeStyle, color: string): BotPreset {
+  return { id, zh, en, look: { presetId: id, shape, eyes, finish: "3d", color } };
+}
+
 export const BOT_PRESETS: ReadonlyArray<BotPreset> = [
-  {
-    id: "obsidian-visor",
-    zh: "曜石护目",
-    en: "Obsidian",
-    look: { presetId: "obsidian-visor", shape: "visor", eyes: "cyber", finish: "3d", color: "#1B1C22" },
-  },
-  {
-    id: "mint-pod",
-    zh: "鼠尾草耳机",
-    en: "Sage Pod",
-    look: { presetId: "mint-pod", shape: "pod", eyes: "classic", finish: "3d", color: "#6FA894" },
-  },
-  {
-    id: "violet-halo",
-    zh: "鸢尾光环",
-    en: "Iris Halo",
-    look: { presetId: "violet-halo", shape: "halo", eyes: "orbit", finish: "3d", color: "#9A8DC2" },
-  },
-  {
-    id: "coral-neko",
-    zh: "珊瑚猫耳",
-    en: "Coral Neko",
-    look: { presetId: "coral-neko", shape: "neko", eyes: "smile", finish: "3d", color: "#E06B60" },
-  },
-  {
-    id: "glacier-core",
-    zh: "冰川星核",
-    en: "Glacier",
-    look: { presetId: "glacier-core", shape: "core", eyes: "orbit", finish: "3d", color: "#5C9BB0" },
-  },
-  {
-    id: "amber-cube",
-    zh: "琥珀机甲",
-    en: "Amber",
-    look: { presetId: "amber-cube", shape: "cube", eyes: "cyber", finish: "3d", color: "#D99438" },
-  },
-  {
-    id: "indigo-prism",
-    zh: "靛蓝圆镜",
-    en: "Indigo",
-    look: { presetId: "indigo-prism", shape: "prism", eyes: "spark", finish: "3d", color: "#3B4774" },
-  },
-  {
-    id: "titanium-nimbus",
-    zh: "钛银云核",
-    en: "Cloud",
-    look: { presetId: "titanium-nimbus", shape: "nimbus", eyes: "classic", finish: "3d", color: "#8A8D96" },
-  },
+  preset("obsidian-visor", "灵光", "Glim", "visor", "cyber", "#1543F3"),
+  preset("mint-pod", "初芽", "Sprig", "pod", "classic", "#25C59D"),
+  preset("violet-halo", "星环", "Astra", "halo", "orbit", "#9771F4"),
+  preset("coral-neko", "绯耳", "Ember", "neko", "smile", "#FF7254"),
+  preset("glacier-core", "潮汐", "Tide", "core", "orbit", "#309DF0"),
+  preset("amber-cube", "小满", "Pico", "cube", "cyber", "#FFB333"),
+  preset("indigo-prism", "极星", "Polaris", "prism", "spark", "#4654EC"),
+  preset("titanium-nimbus", "云絮", "Cirrus", "nimbus", "classic", "#C6D5EB"),
 ];
 
 const LEGACY_PRESET_COLORS: Record<BotPresetId, ReadonlyArray<string>> = {
@@ -153,15 +100,8 @@ function hashString(input: string): number {
   return Math.abs(h);
 }
 
-/**
- * Decodes `avatar_glyph` + `avatar_color` into a full BotLook.
- * - `v2:studio:<presetId>` -> renders the handcrafted 3D Studio Companion portrait.
- * - Legacy built-in `v1:<shape>:<eyes>:3d` presets seamlessly upgrade to their matching 3D portrait.
- * - Custom `v1:...` looks use the upgraded procedural Canvas studio renderer.
- * - Legacy Unicode glyphs (`◉`, `◇`, etc.) map deterministically to a distinct 3D Studio Companion.
- */
 export function resolveBotLook(glyph?: string, color?: string, seedHint?: string): BotLook {
-  const safeColor = color && color.startsWith("#") ? color : "#1B1C22";
+  const safeColor = color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#1B1C22";
   const raw = (glyph ?? "").trim();
 
   if (raw.startsWith("v2:studio:")) {
@@ -193,29 +133,16 @@ export function resolveBotLook(glyph?: string, color?: string, seedHint?: string
   return { ...preset.look };
 }
 
-export function randomBotLook(exclude?: BotShape | BotPresetId): BotLook {
-  const candidates = BOT_PRESETS.filter((p) => p.id !== exclude && p.look.shape !== exclude);
-  const pick = candidates[Math.floor(Math.random() * candidates.length)] ?? BOT_PRESETS[0];
-  return { ...pick.look };
+function pick<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
 }
 
-/** Lighten or darken a #RRGGBB hex color for 3D specular / shadow stops. */
-export function shiftHex(hex: string, amount: number): string {
-  const clean = hex.replace("#", "");
-  if (clean.length !== 6) return hex;
-  const r = Math.max(0, Math.min(255, parseInt(clean.slice(0, 2), 16) + amount));
-  const g = Math.max(0, Math.min(255, parseInt(clean.slice(2, 4), 16) + amount));
-  const b = Math.max(0, Math.min(255, parseInt(clean.slice(4, 6), 16) + amount));
-  const toHex = (n: number) => n.toString(16).padStart(2, "0");
-  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
-}
-
-export function isDarkHex(hex: string): boolean {
-  const clean = hex.replace("#", "");
-  if (clean.length !== 6) return true;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-  return lum < 138;
+// The stored glyph and color fully specify a generated look on any device.
+export function randomBotLook(current: BotLook): BotLook {
+  return {
+    shape: pick(BOT_SHAPES.filter(s => s.id !== current.shape)).id,
+    eyes: pick(BOT_EYES).id,
+    color: pick(BOT_COLORS.filter(c => c.hex.toLowerCase() !== current.color.toLowerCase())).hex,
+    finish: current.finish,
+  };
 }

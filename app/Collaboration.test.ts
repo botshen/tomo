@@ -824,6 +824,50 @@ test("finished reply shows copy button and hides unused quote button", async () 
   expect(app.texts().some((t) => t.includes("12.4s") && t.includes("185 tok/s"))).toBe(true);
 });
 
+test("total throughput updates under the pointer and expires after silence", async () => {
+  const start = Date.now();
+  const sample = (at: number, rate: number) => "data: " + JSON.stringify({
+    type: "output_rate", room_id: "", output_at_ms: start + at, output_tps: rate,
+  }) + "\n\n";
+  const app = await open("./App.tsx", {
+    platform: "macos", width: 1180, height: 780,
+    network: {
+      "GET */api/health": { body: { ok: true } },
+      "GET */api/config": { body: { config: { locale: "zh" } } },
+      "GET */api/events*": {
+        body: 'data: {"type":"snapshot","room_id":"","rooms":[]}\n\n',
+        headers: { "content-type": "text/event-stream" },
+        parts: [
+          { delay: 250, body: sample(250, 125) },
+          { delay: 1800, body: sample(2050, 300) },
+        ],
+        open: true,
+      },
+      "GET */api/*": { body: {} },
+    },
+  });
+  await app.waitFor("协作中心");
+  await app.hover("协作中心");
+  await app.waitFor("全部机器人 · 近 3 秒合计 ≈125.0 tok/s");
+  const second = "全部机器人 · 近 3 秒合计 ≈300.0 tok/s";
+  await app.waitFor(second);
+  expect(app.accessibility("协作中心")?.description).toBe(second);
+  await app.waitFor(second, { state: "gone" });
+  expect(app.accessibility("协作中心")?.description).toBe("协作中心");
+}, 12000);
+
+test("finished telemetry uses the actual output count even with a legacy speed", async () => {
+  const reply: Message = {
+    ...messages[0], id: "reply-usage", author_name: "A", author_kind: "bot", status: "done",
+    content: "完成统计", elapsed_ms: 24818, completion_tokens: 446, tps: 299.731,
+    usage: { output_tokens: 2411, first_text_ms: 23330, tool_calls: 1 },
+  };
+  const app = await openGroup(room("root"), 1180, [], [...messages, reply]);
+  await app.waitFor("完成统计");
+  expect(app.texts().some((t) => t.includes("24.8s · 2.4k tok · 均速 97.1 tok/s"))).toBe(true);
+  expect(app.texts().some((t) => t.includes("300 tok/s"))).toBe(false);
+});
+
 test("a chat quote is constrained to its original group and a peer reply points to the question", () => {
   const root = room("root"),
     worker = room("worker", "root"),
@@ -1596,7 +1640,7 @@ test("an unaddressed follow-up targets the last human choice even when the defau
 });
 
 
-const shot = () => new URL("./assets/bots/amber-cube.jpg", import.meta.url).href;
+const shot = () => new URL("./assets/mark.png", import.meta.url).href;
 const chatFile = () => new URL("./nsh.json", import.meta.url).href;
 test("attachment paste previews image + file, keeps ordinary text and survives a failed delivery", async () => {
   const app = await openGroup();
@@ -1605,7 +1649,7 @@ test("attachment paste previews image + file, keeps ordinary text and survives a
   await app.paste(field, {text:"请查看图片"});
   expect(app.value(field)).toBe("请查看图片");
   await app.paste(field,{files:[shot()],text:"clipboard-fallback"});
-  const picture = app.shows("移除附件 image.jpg") ? "image.jpg" : "amber-cube.jpg";
+  const picture = app.shows("移除附件 image.png") ? "image.png" : "mark.png";
   await app.paste(field,{uris:[chatFile()]});
   await app.waitFor("移除附件 nsh.json");
   expect(app.value(field)).toBe("请查看图片");
@@ -1636,7 +1680,7 @@ test("attachment-only drafts stay with their room and clear only on success", as
   await app.press("已收纳的协作");
   await app.press("临时图片");
   await app.paste("发消息给 临时图片…",{files:[shot()]});
-  const picture = app.shows("移除附件 image.jpg") ? "image.jpg" : "amber-cube.jpg";
+  const picture = app.shows("移除附件 image.png") ? "image.png" : "mark.png";
   await app.waitFor("移除附件 " + picture);
   await app.press("root");
   await app.waitFor("发消息给 root…");
@@ -1718,7 +1762,7 @@ test("a mixed clipboard keeps the extra Finder document and only one copy of the
   await app.waitFor(field);
   await app.paste(field, {files:[shot()], uris:[shot(),chatFile()], text:"native fallback"});
   await app.waitFor("移除附件 nsh.json");
-  expect(app.count("移除附件 amber-cube.jpg") + app.count("移除附件 image.jpg")).toBe(1);
+  expect(app.count("移除附件 mark.png") + app.count("移除附件 image.png")).toBe(1);
   expect(app.value(field)).toBe("");
   expect(app.requests().some(r => r.method === "POST")).toBe(false);
 });
@@ -1734,19 +1778,19 @@ test("inbox files persist through dismissal and only answer their own question",
   await app.press("协作中心");
   await app.waitFor("请发图。");
   await app.paste("回复问题 A root", {uris:[shot()]});
-  await app.waitFor("放大图片 amber-cube.jpg");
-  await app.press("放大图片 amber-cube.jpg");
+  await app.waitFor("放大图片 mark.png");
+  await app.press("放大图片 mark.png");
   await app.waitFor("切换图片缩放");
   await app.press("关闭预览");
   await app.waitFor("请发图。");
   await app.press("取消");
   await app.waitFor("协作中心");
   await app.press("协作中心");
-  await app.waitFor("移除附件 amber-cube.jpg");
+  await app.waitFor("移除附件 mark.png");
   expect(app.enabled("回复并继续 Alice root")).toBe(false);
   expect(app.enabled("回复并继续 A root")).toBe(true);
   await app.press("回复并继续 A root");
-  await app.waitUntil(() => !app.shows("移除附件 amber-cube.jpg"));
+  await app.waitUntil(() => !app.shows("移除附件 mark.png"));
   expect(app.requests().filter(r => r.method === "POST").map(r => r.url.split("/api/")[1])).toEqual(["runs/ask1/reply"]);
 });
 
@@ -1937,7 +1981,7 @@ test("a clipboard image with a matching file URL fills the last slot without a s
   await app.paste(field, { files: [shot()], uris: [shot()] });
   await app.waitFor("正在读取文件…", { state: "gone" });
   expect(app.shows("关闭附件提示")).toBe(false);
-  expect(app.count("移除附件 amber-cube.jpg") + app.count("移除附件 image.jpg")).toBe(1);
+  expect(app.count("移除附件 mark.png") + app.count("移除附件 image.png")).toBe(1);
   expect(app.enabled("Send")).toBe(true);
 });
 
@@ -1947,7 +1991,7 @@ test("a clipboard representation can only match one selected file", async () => 
   await app.waitFor(field);
   await app.paste(field, { files: [shot()], uris: [shot(), shot()] });
   await app.waitFor("正在读取文件…", { state: "gone" });
-  expect(app.count("移除附件 amber-cube.jpg") + app.count("移除附件 image.jpg")).toBe(2);
+  expect(app.count("移除附件 mark.png") + app.count("移除附件 image.png")).toBe(2);
 });
 
 test("agent directory filters, opens direct chats and only removes a confirmed profile", async () => {

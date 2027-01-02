@@ -2,7 +2,7 @@ import { ExecutionDetails } from "./ExecutionDetails";
 import { computed, signal, Text, View } from "nsh";
 import type { Message } from "../types";
 import { usageDetails } from "../usage";
-import { local } from "../i18n";
+import { local, locale } from "../i18n";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
 import { toolTrail } from "../ui/toolTrail";
@@ -34,7 +34,7 @@ export function ToolTrail(props: {
       {open() && !rows().length ? (
         <View class="ml-[5px] pl-3.5 pr-1 py-1 border-l border-border/75 gap-1 min-w-0">
           <Text class="text-xs text-muted-foreground">{local("旧消息只保存了统计，无法还原逐条操作。", "Only usage totals were saved for this older message.")}</Text>
-          <Text class="text-xs font-mono text-muted-foreground">{props.message().usage ? usageDetails(props.message().usage!) : ""}</Text>
+          <Text class="text-xs font-mono text-muted-foreground">{props.message().usage ? usageDetails(props.message().usage!, locale() === "en") : ""}</Text>
         </View>
       ) : null}
       {visible().length ? (

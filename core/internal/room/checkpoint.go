@@ -4,11 +4,18 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"tomo.dev/core/internal/model"
 )
+
+type pendingVerification struct {
+	FromID string       `json:"from_id"`
+	Flow   verification `json:"flow"`
+}
 
 // A waiting checkpoint contains just enough information to continue after the
 // next human message. No process handles, provider credentials, or tool grants.
@@ -18,6 +25,7 @@ type checkpoint struct {
 	// Restoration intersects it with the current project policy.
 	TerminalAllowed    bool                        `json:"terminal_allowed,omitempty"`
 	TerminalAsk        bool                        `json:"terminal_ask,omitempty"`
+	FrozenTerminal     bool                        `json:"frozen_terminal,omitempty"`
 	AutoResumeExplicit bool                        `json:"auto_resume_explicit,omitempty"`
 	WaveCalls          map[string][]model.Dispatch `json:"wave_calls,omitempty"`
 	JobStart           int                         `json:"job_start,omitempty"`
@@ -25,6 +33,11 @@ type checkpoint struct {
 	Notes              []string                    `json:"notes,omitempty"`
 	Follow             string                      `json:"follow,omitempty"`
 	ReviewPending      bool                        `json:"review_pending,omitempty"`
+	PendingPhases      []pendingVerification       `json:"pending_phases,omitempty"`
+	Summarizing        bool                        `json:"summarizing,omitempty"`
+	LastBatch          string                      `json:"last_batch,omitempty"`
+	HistoryAfter       string                      `json:"history_after,omitempty"`
+	RevokedDir         string                      `json:"revoked_dir,omitempty"`
 }
 
 func (s *Service) checkpointsLocked() map[string]checkpoint {
@@ -36,11 +49,39 @@ func (s *Service) checkpointsLocked() map[string]checkpoint {
 		if out == nil {
 			out = make(map[string]checkpoint)
 		}
-		cp := checkpoint{Check: e.check, TerminalAllowed: e.terminalAllowed, TerminalAsk: e.terminalAsk, AutoResumeExplicit: e.autoResumeExplicit, JobStart: e.jobStart, Wave: e.wave, WaveCalls: e.waveCalls, Follow: e.follow, ReviewPending: e.reviewPending}
+		cp := checkpoint{
+			Check: e.check, TerminalAllowed: e.terminalAllowed, TerminalAsk: e.terminalAsk,
+			FrozenTerminal:     e.frozenTerminal,
+			AutoResumeExplicit: e.autoResumeExplicit, JobStart: e.jobStart, Wave: e.wave,
+			WaveCalls: e.waveCalls, Follow: e.follow, ReviewPending: e.reviewPending,
+			PendingPhases: slices.Clone(e.pendingPhases), Summarizing: e.summarizing,
+			LastBatch: e.lastBatch, HistoryAfter: e.historyAfter, RevokedDir: e.revokedDir,
+		}
 		for _, m := range e.notes {
 			cp.Notes = append(cp.Notes, m.ID)
 		}
 		out[id] = cp
+	}
+	return out
+}
+
+// redactRevokedDir replaces raw, cleaned, and symlink-resolved forms of a
+// revoked workspace path so handoff/resume prompts never leak revoked paths.
+func redactRevokedDir(text, revokedDir string) string {
+	if revokedDir == "" || text == "" {
+		return text
+	}
+	variants := []string{revokedDir}
+	if cleaned := filepath.Clean(revokedDir); cleaned != "" && !slices.Contains(variants, cleaned) {
+		variants = append(variants, cleaned)
+	}
+	if resolved, err := filepath.EvalSymlinks(revokedDir); err == nil && resolved != "" && !slices.Contains(variants, resolved) {
+		variants = append(variants, resolved)
+	}
+	slices.SortFunc(variants, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	out := text
+	for _, v := range variants {
+		out = strings.ReplaceAll(out, v, "[已撤权工作区]")
 	}
 	return out
 }
@@ -55,10 +96,7 @@ func (s *Service) deterministicCheckpointLocked(r *model.Run, handoffNote string
 		revokedDir = r.ProjectDir
 	}
 	redact := func(text string) string {
-		if revokedDir == "" || text == "" {
-			return text
-		}
-		return strings.ReplaceAll(text, revokedDir, "[已撤权工作区]")
+		return redactRevokedDir(text, revokedDir)
 	}
 	var b strings.Builder
 	b.WriteString("[确定性状态快照 · 零模型摘要交接]\n")
@@ -81,7 +119,7 @@ func (s *Service) deterministicCheckpointLocked(r *model.Run, handoffNote string
 	var pendingApprovals []string
 	for _, a := range s.approvals {
 		if a.RunID == r.ID {
-			pendingApprovals = append(pendingApprovals, fmt.Sprintf("%s (%s)", a.Title, a.ID))
+			pendingApprovals = append(pendingApprovals, fmt.Sprintf("%s (%s)", redact(a.Title), a.ID))
 		}
 	}
 	slices.Sort(pendingApprovals)
@@ -121,10 +159,14 @@ func (s *Service) deterministicCheckpointLocked(r *model.Run, handoffNote string
 		b.WriteString("之前的引擎已报告工具操作，结果可能不完整。先核对现场，不得重复执行。\n")
 	}
 	// Include last public output when resuming a terminal run (live runs carry
-	// pendingAnswer directly in continueLocked).
+	// pendingAnswer directly in continueLocked), unless the workspace was revoked.
 	if m := s.messageLocked(r.RoomID, r.MessageID); r.Status.Terminal() && m != nil && m.AuthorKind == "bot" {
 		if text := strings.TrimSpace(m.Content); text != "" && text != r.Result {
-			fmt.Fprintf(&b, "此前尚未完成的公开回复（仅作参考）：%s\n", redact(truncateRunes(text, 2400)))
+			if revokedDir != "" {
+				b.WriteString("此前在已撤权工作区的公开回复已省略。\n")
+			} else {
+				fmt.Fprintf(&b, "此前尚未完成的公开回复（仅作参考）：%s\n", redact(truncateRunes(text, 2400)))
+			}
 		}
 	}
 	var updates strings.Builder
@@ -132,7 +174,7 @@ func (s *Service) deterministicCheckpointLocked(r *model.Run, handoffNote string
 	if updates.Len() > 0 {
 		b.WriteString(redact(updates.String()) + "\n")
 	}
-	return b.String(), referenced
+	return redact(b.String()), referenced
 }
 
 // Reattach only complete, quiescent trees with at least one pending question.
@@ -168,9 +210,31 @@ func (s *Service) restoreWaitersLocked(waiters map[string]checkpoint) {
 			if err != nil {
 				break
 			}
-			e := &execution{run: r, check: cp.Check, jobStart: cp.JobStart, member: member, ctx: context.Background(), wave: cp.Wave, waveCalls: cp.WaveCalls, follow: cp.Follow, reviewPending: cp.ReviewPending, autoResumeExplicit: cp.AutoResumeExplicit}
+			validPending := true
+			for _, pv := range cp.PendingPhases {
+				prev := s.runs[pv.FromID]
+				if pv.FromID == "" || !slices.Contains(cp.Wave, pv.FromID) || prev == nil || prev.ParentID != r.ID || !prev.Status.Terminal() || prev.NextPhaseID != "" || s.runs[pv.Flow.Subject] == nil {
+					validPending = false
+					break
+				}
+			}
+			if !validPending {
+				break
+			}
+			var activeTime time.Duration
+			if r.ParentID == "" && r.ElapsedMS > 0 {
+				activeTime = time.Duration(r.ElapsedMS) * time.Millisecond
+			}
+			e := &execution{
+				run: r, check: cp.Check, jobStart: cp.JobStart, member: member, ctx: context.Background(),
+				wave: cp.Wave, waveCalls: cp.WaveCalls, follow: cp.Follow, reviewPending: cp.ReviewPending,
+				autoResumeExplicit: cp.AutoResumeExplicit, activeTime: activeTime,
+				pendingPhases: slices.Clone(cp.PendingPhases), summarizing: cp.Summarizing,
+				lastBatch: cp.LastBatch, historyAfter: cp.HistoryAfter, revokedDir: cp.RevokedDir,
+			}
 			e.terminalAllowed = cp.TerminalAllowed && rm.SharedTools && s.canUseTerminalLocked(r)
 			e.terminalAsk = cp.TerminalAsk || s.terminalAsk[r.RoomID]
+			e.frozenTerminal = cp.FrozenTerminal && !r.AnalysisOnly && r.Phase != "review"
 			for _, mid := range cp.Notes {
 				m := s.messageLocked(r.RoomID, mid)
 				if m == nil || m.AuthorKind != "user" && m.AuthorKind != "relay" && !(m.AuthorKind == "system" && m.InReplyTo != "") {

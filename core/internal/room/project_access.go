@@ -40,6 +40,9 @@ func (s *Service) SetProjectAccess(id, expectedDir string, enable bool) (model.R
 	if rm.ProjectAccess == enable {
 		return cloneRoom(rm), nil
 	}
+	if s.storageIssue == "unreadable" {
+		return model.Room{}, os.ErrPermission
+	}
 	if s.projectBusyLocked(expectedDir) {
 		return model.Room{}, ErrRoomBusy
 	}
@@ -52,11 +55,31 @@ func (s *Service) SetProjectAccess(id, expectedDir string, enable bool) (model.R
 			}
 		}
 		s.projectAccess[expectedDir] = policy
-	} else {
-		delete(s.projectAccess, expectedDir)
+		s.markMetaDirtyLocked()
+		if err := s.writeSnapshotLocked(); err != nil {
+			delete(s.projectAccess, expectedDir)
+			if s.writer != nil {
+				s.writer.ReplacePendingIndex(s.buildFrozenIndexLocked())
+			}
+			s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: err})
+			return model.Room{}, err
+		}
+		s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: nil})
+		s.refreshAccessLocked(expectedDir)
+		return cloneRoom(s.rooms[id]), nil
 	}
+	// Revocation: deny access in memory immediately before attempting disk
+	// barrier. If persistence fails, keep memory denial intact and surface error.
+	delete(s.projectAccess, expectedDir)
+	s.artifacts.InvalidateDir(expectedDir)
+	s.contextPacks.InvalidateDir(expectedDir)
 	s.refreshAccessLocked(expectedDir)
-	s.saveLocked()
+	s.markMetaDirtyLocked()
+	if err := s.writeSnapshotLocked(); err != nil {
+		s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: err})
+		return cloneRoom(s.rooms[id]), err
+	}
+	s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: nil})
 	return cloneRoom(s.rooms[id]), nil
 }
 
@@ -152,9 +175,13 @@ func (s *Service) SetDangerMode(enabled bool) error {
 		return os.ErrPermission
 	}
 	s.dangerMode = enabled
+	s.markMetaDirtyLocked()
 	if s.stateDir != "" {
 		if err := s.writeSnapshotLocked(); err != nil {
 			s.dangerMode = !enabled
+			if s.writer != nil {
+				s.writer.ReplacePendingIndex(s.buildFrozenIndexLocked())
+			}
 			return err
 		}
 	}

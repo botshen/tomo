@@ -203,10 +203,24 @@ func normalizeNode(src map[string]any, strict bool) map[string]any {
 		case "required":
 			// Validated against properties below.
 		case "enum":
-			if list := toStringSlice(v); len(list) > 0 {
+			if rawList, ok := v.([]any); ok && len(rawList) > 0 {
+				allStrings := true
+				strList := make([]string, 0, len(rawList))
+				for _, item := range rawList {
+					s, ok := item.(string)
+					if !ok {
+						allStrings = false
+						break
+					}
+					strList = append(strList, s)
+				}
+				if allStrings {
+					out["enum"] = strList
+				} else {
+					out["enum"] = slices.Clone(rawList)
+				}
+			} else if list := toStringSlice(v); len(list) > 0 {
 				out["enum"] = list
-			} else if rawList, ok := v.([]any); ok && len(rawList) > 0 {
-				out["enum"] = slices.Clone(rawList)
 			}
 		case "additionalProperties":
 			if b, ok := v.(bool); ok {

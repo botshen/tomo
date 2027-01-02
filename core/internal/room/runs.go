@@ -18,6 +18,13 @@ import (
 // All transitions (including the last-child join) happen under Service.mu.
 // Network I/O and provider callbacks always run outside the lock.
 type execution struct {
+	activeSince        time.Time
+	activeTime         time.Duration
+	lastBatch          string
+	pendingPhases      []pendingVerification
+	summarizing        bool
+	historyAfter       string
+	revokedDir         string
 	stream             streamBuffer
 	check              *verification
 	report             *verifyRequest
@@ -39,6 +46,7 @@ type execution struct {
 	interacted         bool
 	terminalAllowed    bool
 	terminalAsk        bool
+	frozenTerminal     bool
 	copyAllowed        bool
 	wave               []string
 	waveCalls          map[string][]model.Dispatch // repeat protection until this batch returns
@@ -56,13 +64,15 @@ type execution struct {
 	reviewPending      bool
 	autoResumeExplicit bool
 	pendingAnswer      string
+	contextPackID      string
 	// Only a targeted human reply submitted after the question can answer it.
 	answered bool
 	calls    map[string]string
 }
 
 func (s *Service) emitMessageLocked(m model.Message) {
-	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: m.RoomID, Message: ptr(m)})
+	s.markRoomDirtyLocked(m.RoomID)
+	s.broadcastLocked(model.StreamEvent{Type: "message_upsert", RoomID: m.RoomID, Message: ptr(cloneMessage(m))})
 }
 
 func (s *Service) appendLocked(m model.Message) {
@@ -71,6 +81,7 @@ func (s *Service) appendLocked(m model.Message) {
 		s.countObservationLocked(m)
 	}
 	s.messages[m.RoomID] = append(s.messages[m.RoomID], m)
+	s.markRoomDirtyLocked(m.RoomID)
 	s.emitMessageLocked(m)
 }
 
@@ -88,6 +99,7 @@ func (s *Service) refreshLocked(e *execution, preview string) {
 	r := e.run
 	rm := s.rooms[r.RoomID]
 	r.UpdatedAt = time.Now()
+	s.updateClockLocked(r.RootID, r.UpdatedAt)
 	if r.Status != model.RunInput && r.ApprovalCount == 0 {
 		r.WaitingSince = nil
 	} else if r.WaitingSince == nil {
@@ -147,6 +159,9 @@ func (s *Service) refreshLocked(e *execution, preview string) {
 	}
 	slices.SortFunc(rm.ActiveRuns, func(a, b model.RunSummary) int { return strings.Compare(a.ID, b.ID) })
 	s.rooms[rm.ID] = rm
+	s.markRunDirtyLocked(r.ID)
+	s.markRunDirtyLocked(r.RootID)
+	s.markRoomDirtyLocked(rm.ID)
 	s.syncParentSubthreadCardLocked(rm, rm.Status, truncateRunes(preview, 140))
 	s.broadcastLocked(model.StreamEvent{Type: "room_updated", RoomID: rm.ID, Room: ptr(cloneRoom(rm))})
 	close(s.changed)
@@ -166,8 +181,21 @@ func (s *Service) newRunLocked(ctx context.Context, rm model.Room, m model.Membe
 		shared = shared && source.SharedTools && source.WorkDir == rm.WorkDir && !parent.run.AnalysisOnly
 	}
 	r.AnalysisOnly = (parent != nil || rm.Delegated) && !shared && !s.copyAllowedLocked(rm, m)
+	if parent != nil && parent.run.AnalysisOnly {
+		r.AnalysisOnly = true
+	}
+	r.BudgetProfile = rm.BudgetProfile
+	if parent != nil {
+		r.BudgetProfile = parent.run.BudgetProfile
+	}
+	p := preset(r.BudgetProfile)
+	r.BudgetProfile = p.name
 	if r.Budget <= 0 {
-		r.Budget = defaultBudget
+		r.Budget = p.calls
+	}
+	if parent == nil {
+		r.TokenLimit, r.DurationLimitMS = p.tokens, p.duration.Milliseconds()
+		r.CostLimitUSD = s.pricing.Limits[p.name]
 	}
 	r.Budget = min(maxBudget, r.Budget)
 	if parent != nil {
@@ -180,8 +208,13 @@ func (s *Service) newRunLocked(ctx context.Context, rm model.Room, m model.Membe
 		s.roomErrors[rm.ID] = false
 	}
 	s.active[rm.ID]++
-	e := &execution{run: r, member: m, ctx: ctx, terminalAllowed: s.canUseTerminalLocked(r), terminalAsk: s.terminalAsk[rm.ID], copyAllowed: s.copyAllowedLocked(rm, m)}
+	canTerm := s.canUseTerminalLocked(r)
+	e := &execution{run: r, member: m, ctx: ctx, terminalAllowed: canTerm, terminalAsk: s.terminalAsk[rm.ID], frozenTerminal: canTerm, copyAllowed: s.copyAllowedLocked(rm, m)}
 	s.runs[id], s.live[id] = r, e
+	s.markRunDirtyLocked(id)
+	if parent != nil {
+		s.markRunDirtyLocked(parent.run.ID)
+	}
 	if ctx.Done() != nil {
 		e.unwatch = context.AfterFunc(ctx, func() { _, _ = s.Stop(id) })
 	}
@@ -370,9 +403,49 @@ func (s *Service) scheduleTurnLocked(e *execution, prompt, inputID string, resum
 		Engine: m.Engine, Model: m.Model, Stage: "正在排队…", Status: model.StatusWaiting, CreatedAt: time.Now()}
 	// Snapshot the inputs before adding this turn's placeholder. Parallel
 	// placeholders are never a valid high-water mark for a warm conversation.
-	req := runtime.Request{Room: cloneRoom(s.rooms[r.RoomID]), Member: m, History: slices.Clone(s.messages[r.RoomID]),
-		Prompt: prompt, Continuation: resume, InputID: inputID, Included: included, References: slices.Clone(s.references[r.RoomID]),
-		PolicyRules: LoadRepoPolicy(s.rooms[r.RoomID].WorkDir).PromptRules()}
+	repoPolicy := LoadRepoPolicy(s.rooms[r.RoomID].WorkDir)
+	history := slices.Clone(s.messages[r.RoomID])
+	refs := slices.Clone(s.references[r.RoomID])
+	if e.historyAfter != "" {
+		if idx := slices.IndexFunc(history, func(m model.Message) bool { return m.ID == e.historyAfter }); idx >= 0 {
+			history = slices.Clone(history[idx:])
+		} else {
+			history = nil
+		}
+		if e.revokedDir != "" {
+			for i := range history {
+				history[i].Content = redactRevokedDir(history[i].Content, e.revokedDir)
+			}
+		}
+		refs = nil
+		e.contextPackID = ""
+	}
+	sharedContext := ""
+	rmCur := s.rooms[r.RoomID]
+	if e.revokedDir == "" && e.contextPackID != "" && s.contextPacks != nil && rmCur.CopyBase == "" && rmCur.WorkDir == r.ProjectDir {
+		allowed := make(map[string]bool, len(refs))
+		for _, ref := range refs {
+			if ref.RoomID != "" && ref.MessageID != "" {
+				allowed[ref.RoomID+":"+ref.MessageID] = true
+			}
+		}
+		sharedContext = s.contextPacks.RenderForConsumer(e.contextPackID, r.RootID, r.ProjectDir, e.revokedDir, allowed)
+		if sharedContext != "" && strings.Contains(sharedContext, "Tier A inline core") {
+			// Remove references already inlined in the shared Tier A block so
+			// identical peers do not duplicate the same text twice.
+			var remaining []model.Reference
+			for _, ref := range refs {
+				if !strings.Contains(sharedContext, fmt.Sprintf("[pack %s/%s]", ref.RoomID, ref.MessageID)) {
+					remaining = append(remaining, ref)
+				}
+			}
+			refs = remaining
+		}
+	}
+	req := runtime.Request{Room: cloneRoom(rmCur), Member: m, History: history,
+		Prompt: prompt, Continuation: resume, InputID: inputID, Included: included, References: refs,
+		SharedContext: sharedContext,
+		PolicyRules:   repoPolicy.PromptRules(), PolicyMaxRepeatSteps: repoPolicy.MaxRepeatSteps}
 	if prev := s.runs[r.FollowsID]; prev != nil && prev.RoomID == r.RoomID && prev.MemberID == m.ID && prev.Status == model.RunDone && prev.ProjectDir == r.ProjectDir {
 		req.Following = []string{prev.InputID, prev.MessageID}
 	}
@@ -519,7 +592,7 @@ func (s *Service) attempt(ctx context.Context, req *runtime.Request, msg model.M
 	}
 	s.refreshLocked(e, preview)
 	if attached {
-		s.saveLocked()
+		s.saveHotLocked()
 	}
 	s.mu.Unlock()
 
@@ -561,7 +634,9 @@ func (s *Service) streamChunk(key model.Message, attempt <-chan runtime.Steering
 		}
 		s.pulseLocked(e, kind)
 	}
-	if e.stream.apply(m, ch) || traced {
+	now := s.now()
+	s.recordOutputLocked(m, &e.stream, ch, now)
+	if e.stream.applyAt(m, ch, now) || traced {
 		s.queueStreamLocked(e, m)
 	}
 }
@@ -599,36 +674,31 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 	m := s.messageLocked(key.RoomID, key.ID)
 	m.Stage = ""
 	receiptOnly := false
-	m.ElapsedMS, m.TPS = result.ElapsedMS, result.TPS
+	m.LiveTPS, m.LiveAtMS = 0, 0
+	m.ElapsedMS = result.ElapsedMS
 	m.Usage = result.Usage
 	if result.CompletionTokens > 0 {
 		m.CompletionTokens = result.CompletionTokens
 	}
-	stepTokens := result.CompletionTokens
-	if result.Usage != nil {
-		measured := 0
-		if result.Usage.InputTokens != nil {
-			measured += *result.Usage.InputTokens
+	m.CompletionTokens = m.Usage.OutputCount(m.CompletionTokens)
+	m.TPS = model.OutputTPS(m.CompletionTokens, m.ElapsedMS)
+	s.updateClockLocked(e.run.RootID, time.Now())
+	if root := s.runs[e.run.RootID]; root != nil {
+		if result.Usage != nil {
+			// Keep provider-owned metering immutable while adding local cost estimates.
+			u := *result.Usage
+			result.Usage = &u
+			m.Usage = result.Usage
 		}
-		if result.Usage.OutputTokens != nil {
-			measured += *result.Usage.OutputTokens
+		s.recordUsage(root, e.member, result)
+		if root != e.run {
+			s.recordUsage(e.run, e.member, result)
+			e.run.ElapsedMS += result.ElapsedMS
 		}
-		if measured > 0 {
-			stepTokens = measured
-		}
-	}
-	if stepTokens > 0 || result.ElapsedMS > 0 {
-		e.run.TokensUsed += stepTokens
-		e.run.ElapsedMS += result.ElapsedMS
-		if root := s.runs[e.run.RootID]; root != nil {
-			if root != e.run {
-				root.TokensUsed += stepTokens
-				root.ElapsedMS += result.ElapsedMS
-			}
-			if reason := s.stopLossReasonLocked(root); reason != "" && !root.BudgetPaused {
-				root.BudgetPaused = true
-				milestone(root, "stop_loss", reason)
-			}
+		if reason := s.stopLossReasonLocked(root); reason != "" && !root.BudgetPaused {
+			root.BudgetPaused = true
+			root.BudgetReason = reason
+			milestone(root, "stop_loss", reason)
 		}
 	}
 	switch {
@@ -733,7 +803,7 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 		s.switchMemberLocked(e)
 	case e.interrupt:
 		s.continueLocked(e, "执行期间收到了补充消息。前一轮已中断，请核对当前进度，避免重复执行。")
-	case r.Phase == "review" && m.Status == model.StatusError && (errors.Is(err, errCitation) || err == nil && e.report == nil) && r.Recoveries == 0 && s.runs[r.RootID].Used < s.runs[r.RootID].Budget:
+	case r.Phase == "review" && m.Status == model.StatusError && (errors.Is(err, errCitation) || err == nil && e.report == nil) && r.Recoveries == 0 && s.runs[r.RootID].Used < s.runs[r.RootID].Budget && s.stopLossReasonLocked(r) == "":
 		s.runs[r.RootID].Used++
 		r.Recoveries++
 		milestone(r, "retry", "evidence")
@@ -759,5 +829,9 @@ func (s *Service) finishStep(key model.Message, result runtime.Result, err error
 	default:
 		s.advanceLocked(e)
 	}
-	s.saveLocked()
+	if r.Status.Terminal() || r.Status == model.RunInput || r.Status == model.RunBlocked || r.Status == model.RunChildren || r.ApprovalCount > 0 || r.BudgetPaused {
+		s.saveLocked()
+	} else {
+		s.saveHotLocked()
+	}
 }

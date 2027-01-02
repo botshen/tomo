@@ -1,30 +1,37 @@
 import { computed, effect, signal, Text, View } from "nsh";
 import { stageLabel } from "../activity";
-import { locale } from "../i18n";
+import { locale, tr } from "../i18n";
 import type { Message } from "../types";
+import { hint } from "../ui/Actions";
 import { continuousSurface } from "../ui/glass";
 import { motionInWindow, onElapsedSecond, pendingDot } from "../ui/motion";
-import { describeLiveActivity, formatLiveMetrics, formatToolDuration } from "../ui/toolTrail";
+import { describeLiveActivity, formatLiveMetrics, formatToolDuration, type LiveActivity } from "../ui/toolTrail";
+
+function liveOutput(message: () => Message, activity: () => LiveActivity, now: () => number) {
+  const paused = computed(() => activity().kind === "tool" || activity().kind === "connecting");
+  const metrics = computed(() => formatLiveMetrics(message(), now(), paused()));
+  const description = computed(() => {
+    if (!metrics()) return "";
+    if (paused()) return locale() === "en" ? "Estimated output so far. Speed pauses while waiting." : "已输出的估算量。等待响应或工具执行时暂停测速。";
+    return locale() === "en" ? "Estimated total output and rate over the last 3 seconds. Speed appears after 2 seconds." : "累计输出量和近 3 秒的估算速度。采样满 2 秒后显示速度。";
+  });
+  return { metrics, description };
+}
 
 interface PendingPillProps {
-  stage: () => string;
-  createdAt: () => string;
-  tokens?: () => number | undefined;
+  message: () => Message;
 }
 
 export function PendingPill(props: PendingPillProps) {
   const motion = motionInWindow();
   const now = signal(Date.now());
+  const activity = computed(() => describeLiveActivity(props.message(), locale() === "en", stageLabel));
   const sec = computed(() => {
-    const start = Date.parse(props.createdAt());
+    const start = Date.parse(activity().since ?? props.message().created_at);
     if (!Number.isFinite(start)) return 0;
     return Math.max(0, Math.floor((now() - start) / 1000));
   });
-  const metrics = computed(() => {
-    const start = Date.parse(props.createdAt());
-    const elapsedMs = Number.isFinite(start) ? Math.max(0, now() - start) : 0;
-    return formatLiveMetrics(props.tokens?.(), elapsedMs);
-  });
+  const { metrics, description } = liveOutput(props.message, activity, now);
   const opacity = (index: number) => pendingDot(index, sec(), motion.active());
 
   effect(() => {
@@ -33,7 +40,7 @@ export function PendingPill(props: PendingPillProps) {
   });
 
   const summary = computed(() => {
-    const rawStage = stageLabel(props.stage())
+    const rawStage = (activity().kind === "tool" ? activity().label : stageLabel(props.message().stage || tr().waitingDefault))
       .replace(/\.{2,}…|…\.{2,}|\.{4,}/g, "…")
       .replace(/\s+File\s+(?:\.\.\/)+[^\s…]*\//g, " ");
     const parts = [rawStage];
@@ -46,6 +53,7 @@ export function PendingPill(props: PendingPillProps) {
 
   return (
     <View
+      tooltip={description() ? hint(description()) : undefined}
       style={continuousSurface(9)}
       class="self-start max-w-full flex-row items-center gap-2 px-2.5 py-1 bg-muted/65 border border-border/75 min-w-0"
     >
@@ -85,12 +93,7 @@ export function LiveActivityBar(props: { message: () => Message }) {
     return ms >= 1000 ? formatToolDuration(ms) : "";
   });
 
-  const metrics = computed(() => {
-    const m = props.message();
-    const start = Date.parse(m.created_at ?? "");
-    const elapsedMs = Number.isFinite(start) ? Math.max(0, now() - start) : 0;
-    return formatLiveMetrics(m.completion_tokens, elapsedMs);
-  });
+  const { metrics, description } = liveOutput(props.message, activity, now);
 
   const dotColor = () => {
     switch (activity().kind) {
@@ -109,6 +112,7 @@ export function LiveActivityBar(props: { message: () => Message }) {
 
   return (
     <View
+      tooltip={description() ? hint(description()) : undefined}
       style={continuousSurface(9)}
       class="self-start max-w-full flex-row items-center gap-2 px-2.5 py-1 bg-muted/70 border border-border/80 min-w-0"
     >

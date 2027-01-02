@@ -1,267 +1,194 @@
-import { signal, Text, View } from "nsh";
+import { batch, Canvas, colorScheme, computed, signal, Text, View } from "nsh";
 import {
-  BOT_COLORS,
-  BOT_EYES,
-  BOT_PRESETS,
-  BOT_SHAPES,
-  encodeBotGlyph,
-  randomBotLook,
-  resolveBotLook,
-  type BotMood,
+  BOT_COLORS, BOT_EYES, BOT_PRESETS, BOT_SHAPES, encodeBotGlyph,
+  randomBotLook, resolveBotLook, type BotLook, type BotMood,
 } from "../botAppearance";
+import { local } from "../i18n";
+import { hint } from "../ui/Actions";
+import { continuousSurface } from "../ui/glass";
 import { Icon } from "../ui/Icon";
-import { locale } from "../i18n";
 import { BotAvatar } from "./BotAvatar";
 
 interface BotLookPickerProps {
   color: () => string;
   glyph: () => string;
   seedHint: () => string;
-  defaultCustomOpen?: boolean;
   onChange: (nextColor: string, nextGlyph: string) => void;
 }
 
-const MOOD_SAMPLES: ReadonlyArray<{ id: BotMood; zh: string; en: string }> = [
-  { id: "idle", zh: "待机", en: "Idle" },
-  { id: "thinking", zh: "思考", en: "Thinking" },
-  { id: "speaking", zh: "发言", en: "Speaking" },
-  { id: "happy", zh: "开心", en: "Happy" },
-  { id: "error", zh: "异常", en: "Error" },
+const states: ReadonlyArray<[BotMood, string, string]> = [
+  ["idle", "待机", "Idle"],
+  ["thinking", "思考", "Think"],
+  ["working", "执行", "Work"],
+  ["speaking", "发言", "Talk"],
+  ["waiting", "待答", "Wait"],
+  ["happy", "完成", "Done"],
+  ["error", "异常", "Error"],
 ];
 
+function Option(props: { label: string; selected: boolean; press: () => void }) {
+  return (
+    <View role="button" accessibilityLabel={props.label} accessibilityState={{ selected: props.selected }}
+      onPress={props.press} style={continuousSurface(8)}
+      class={`px-2.5 h-7 items-center justify-center ${
+        props.selected ? "bg-primary" : "hover:bg-foreground/5 active:bg-foreground/10"
+      }`}>
+      <Text class={`text-xs font-medium ${props.selected ? "text-primary-foreground" : "text-foreground/80"}`}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
 export function BotLookPicker(props: BotLookPickerProps) {
-  const previewMood = signal<BotMood>("idle");
-  const customOpen = signal(Boolean(props.defaultCustomOpen));
-
-  const currentLook = () => resolveBotLook(props.glyph(), props.color(), props.seedHint());
-  const isZh = () => locale() === "zh";
-
-  const applyPartial = (
-    patch: Partial<{
-      shape: (typeof BOT_SHAPES)[number]["id"];
-      eyes: (typeof BOT_EYES)[number]["id"];
-      finish: "3d" | "2d";
-      color: string;
-    }>,
-  ) => {
-    const cur = currentLook();
-    // Editing custom traits switches from studio portrait preset to procedural custom build.
-    const next = { ...cur, ...patch, presetId: undefined };
+  const look = computed(() => resolveBotLook(props.glyph(), props.color(), props.seedHint()));
+  const selected = computed(() => BOT_PRESETS.find(p => p.id === look().presetId));
+  const custom = signal(!selected());
+  const mood = signal<BotMood>("idle");
+  const replay = signal(0);
+  const compact = signal(false);
+  const name = () => {
+    const p = selected() ?? BOT_SHAPES.find(s => s.id === look().shape)!;
+    return local(p.zh, p.en);
+  };
+  const play = (state = mood()) => batch(() => {
+    mood.set(state);
+    replay.update(value => value + 1);
+  });
+  const apply = (next: BotLook) => batch(() => {
     props.onChange(next.color, encodeBotGlyph(next));
+    play();
+  });
+  const change = (patch: Partial<BotLook>) => {
+    // Let the user see the actual eye style, even after testing a fixed expression.
+    if (patch.eyes) mood.set("idle");
+    apply({ ...look(), ...patch, presetId: undefined });
   };
 
   return (
-    <View class="gap-4">
-      {/* Live Animated Hero Preview + Expression Preview Bar + Roll Random */}
-      <View
-        style={{ borderCurve: "continuous" }}
-        class="p-3 rounded-2xl bg-muted/60 flex-row items-center gap-4"
-      >
-        <View style={{ borderCurve: "continuous" }} class="w-[84px] h-[84px] items-center justify-center">
-          <BotAvatar
-            color={currentLook().color}
-            glyph={encodeBotGlyph(currentLook())}
-            size={76}
-            mood={previewMood()}
-            animate
-          />
-        </View>
-
-        <View class="flex-1 min-w-0 gap-2.5">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-xs font-medium text-foreground">{isZh() ? "状态动画预览" : "Live State"}</Text>
-            <View
-              role="button"
-              onPress={() => {
-                const rolled = randomBotLook(currentLook().presetId ?? currentLook().shape);
-                props.onChange(rolled.color, encodeBotGlyph(rolled));
-              }}
-              class="px-2.5 h-6 rounded-full bg-background border border-border items-center justify-center active:bg-muted"
-            >
-              <Text class="text-xs font-medium text-foreground">{isZh() ? "随机换一个" : "Shuffle"}</Text>
+    <View class="gap-4" onLayout={({bounds}) => compact.set(bounds.size.width < 440)}>
+      <View style={continuousSurface(16)} class="bg-muted/70 overflow-hidden">
+        <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} draw={(c, {width, height}) => {
+          if (!width || !height) return;
+          const glow = c.createRadialGradient(61, height * .5, 0, 61, height * .5, width * .67);
+          glow.addColorStop(0, look().color + (colorScheme() === "dark" ? "55" : "34"));
+          glow.addColorStop(1, look().color + "00");
+          c.fillStyle = glow;
+          c.fillRect(0, 0, width, height);
+        }} />
+        <View class={`flex-row items-center py-3 ${compact() ? "px-3 gap-3" : "px-5 gap-5"}`}>
+          <View role="button" accessibilityLabel={local("重播动作", "Replay animation")}
+            tooltip={hint(local("重播动作", "Replay animation"))} onPress={() => play()}
+            style={continuousSurface(18)} class="shrink-0 active:opacity-75">
+            <BotAvatar glyph={props.glyph} color={props.color} seedHint={props.seedHint}
+              size={compact() ? 68 : 96} mood={mood} replay={replay} animate />
+          </View>
+          <View class="flex-1 min-w-0 gap-3">
+            <View class="flex-row items-center gap-2">
+              <Text class="text-[17px] font-semibold text-foreground flex-1 line-clamp-1">{name()}</Text>
+              <View role="button" onPress={() => { apply(randomBotLook(look())); custom.set(true); }}
+                style={continuousSurface(9)} class="flex-row items-center gap-1.5 px-2.5 h-7 bg-card hover:bg-background active:bg-muted">
+                <Icon name="refresh" size={13} />
+                <Text class="text-xs font-medium text-foreground">{local("随机生成", "Shuffle")}</Text>
+              </View>
+            </View>
+            <View class="flex-row flex-wrap gap-1">
+              {states.map(([id, zh, en]) => (
+                <Option label={local(zh, en)} selected={mood() === id} press={() => play(id)} />
+              ))}
             </View>
           </View>
+        </View>
+      </View>
 
-          <View class="flex-row flex-wrap gap-1">
-            {MOOD_SAMPLES.map((m) => {
-              const on = previewMood() === m.id;
+      <View class="flex-row items-center gap-5 border-b border-border/70">
+        {[false, true].map(mode => (
+          <View role="button" accessibilityState={{ selected: custom() === mode }} onPress={() => custom.set(mode)}
+            class={`h-9 justify-center border-b-2 ${custom() === mode ? "border-foreground" : "border-transparent"}`}>
+            <Text class={`text-[13px] ${custom() === mode ? "font-semibold text-foreground" : "text-muted-foreground"}`}>
+              {mode ? local("自定义", "Customize") : local("预设形象", "Presets")}
+            </Text>
+          </View>
+        ))}
+      </View>
+
+      {custom() ? (
+        <View class="gap-3">
+          <Text class="text-xs font-medium text-muted-foreground">{local("造型", "Shape")}</Text>
+          <View class="flex-row flex-wrap gap-2">
+            {BOT_SHAPES.map(shape => {
+              const on = look().shape === shape.id;
+              const label = local(shape.zh, shape.en);
               return (
-                <View
-                  role="button"
-                  onPress={() => previewMood.set(m.id)}
-                  class={`px-2.5 h-6 rounded-full border items-center justify-center ${
-                    on ? "bg-primary border-primary" : "bg-background border-border/80 active:bg-muted"
-                  }`}
-                >
-                  <Text
-                    class={`text-xs font-medium ${on ? "text-primary-foreground" : "text-muted-foreground"}`}
-                  >
-                    {isZh() ? m.zh : m.en}
-                  </Text>
+                <View role="button" accessibilityLabel={label} tooltip={hint(label)}
+                  accessibilityState={{ selected: on }} onPress={() => change({ shape: shape.id })}
+                  style={continuousSurface(12)}
+                  class={`h-12 w-12 items-center justify-center border ${
+                    on ? "border-foreground/80 bg-accent" : "border-transparent bg-muted/55 hover:bg-muted"
+                  }`}>
+                  <BotAvatar color={() => look().color} size={36} animate={false}
+                    glyph={() => encodeBotGlyph({ ...look(), shape: shape.id, presetId: undefined })}
+                  />
                 </View>
               );
             })}
           </View>
+          <Text class="text-xs font-medium text-muted-foreground">{local("眼神", "Eyes")}</Text>
+          <View class="flex-row flex-wrap gap-1">
+            {BOT_EYES.map(eye => (
+              <Option label={local(eye.zh, eye.en)} selected={look().eyes === eye.id} press={() => change({eyes: eye.id})} />
+            ))}
+          </View>
+          <Text class="text-xs font-medium text-muted-foreground">{local("配色", "Color")}</Text>
+          <View class="flex-row flex-wrap gap-2">
+            {BOT_COLORS.map(color => {
+              const on = look().color.toLowerCase() === color.hex.toLowerCase();
+              const label = local(color.zh, color.en);
+              return (
+                <View role="button" accessibilityLabel={label} tooltip={hint(label)}
+                  accessibilityState={{ selected: on }} onPress={() => change({color: color.hex})}
+                  class={`w-8 h-8 items-center justify-center rounded-full border-2 ${
+                    on ? "border-foreground" : "border-transparent hover:border-border"
+                  }`}>
+                  <View class="w-6 h-6 rounded-full" style={{ backgroundColor: color.hex }} />
+                </View>
+              );
+            })}
+          </View>
+          <View class="flex-row gap-2 items-center pt-1">
+            <Text class="text-xs font-medium text-muted-foreground">{local("材质", "Finish")}</Text>
+            <Option label={local("缎光", "Satin")} selected={look().finish === "3d"} press={() => change({ finish: "3d" })} />
+            <Option label={local("平面", "Flat")} selected={look().finish === "2d"} press={() => change({ finish: "2d" })} />
+          </View>
         </View>
-      </View>
-
-      {/* Built-in Handcrafted 3D Studio Companion Gallery */}
-      <View class="gap-2">
-        <Text class="text-xs font-medium text-muted-foreground">
-          {isZh() ? "内置 Tomo Studio 形象" : "Tomo Studio Companions"}
-        </Text>
-        <View class="flex-row flex-wrap gap-2.5">
-          {BOT_PRESETS.map((p) => {
-            const cur = currentLook();
-            const active = cur.presetId === p.id;
-            return (
-              <View
-                role="button"
-                accessibilityLabel={isZh() ? p.zh : p.en}
-                onPress={() => props.onChange(p.look.color, encodeBotGlyph(p.look))}
-                accessibilityState={{ selected: active }}
-                style={{ borderCurve: "continuous", width: "23.5%" }}
-                class={`py-2 px-1.5 rounded-2xl border items-center gap-1.5 ${
-                  active
-                    ? "bg-accent border-primary/80"
-                    : "bg-background border-border/65 hover:bg-muted active:bg-accent"
-                }`}
-              >
-                <BotAvatar color={p.look.color} glyph={encodeBotGlyph(p.look)} size={58} animate={false} />
-                <Text
-                  class={`text-xs font-medium line-clamp-1 ${
-                    active ? "text-foreground" : "text-muted-foreground"
-                  }`}
-                >
-                  {isZh() ? p.zh : p.en}
-                </Text>
-              </View>
-            );
-          })}
-        </View>
-      </View>
-
-      {/* Collapsible Custom Builder ("自己搭一个") */}
-      <View
-        style={{ borderCurve: "continuous" }}
-        class="rounded-2xl border border-border/80 bg-muted/35 overflow-hidden"
-      >
-        <View
-          role="button"
-          onPress={() => customOpen.update((v) => !v)}
-          class="px-3.5 h-9 flex-row items-center justify-between active:bg-muted/70"
-        >
-          <Text class="text-xs font-medium text-foreground">
-            {isZh()
-              ? "自己搭一个（形态 · 眼神 · 材质 · 配色）"
-              : "Custom Builder (Shape · Eyes · Finish · Color)"}
-          </Text>
-          <Icon name={customOpen() ? "chevron-down" : "chevron-right"} size={13} tone="muted" />
-        </View>
-
-        {customOpen() ? (
-          <View class="px-3.5 pb-3.5 pt-1 gap-3 border-t border-border/60">
-            {/* 3D / 2D Finish */}
-            <View class="flex-row gap-1.5 pt-1">
-              {(["3d", "2d"] as const).map((fin) => {
-                const on = !currentLook().presetId && currentLook().finish === fin;
+      ) : (
+        <View class="gap-2.5">
+          {[0, 4].map(start => (
+            <View class="flex-row gap-2.5">
+              {BOT_PRESETS.slice(start, start + 4).map(p => {
+                const active = selected()?.id === p.id;
                 return (
-                  <View
-                    role="button"
-                    onPress={() => applyPartial({ finish: fin })}
-                    class={`flex-1 h-7 rounded-lg border items-center justify-center ${
-                      on ? "bg-primary border-primary" : "bg-background border-border/80"
-                    }`}
-                  >
-                    <Text class={`text-xs font-medium ${on ? "text-primary-foreground" : "text-foreground"}`}>
-                      {fin === "3d"
-                        ? isZh()
-                          ? "3D 陶瓷光感"
-                          : "3D Ceramic"
-                        : isZh()
-                          ? "2D 极简平面"
-                          : "2D Flat"}
+                  <View role="button" accessibilityLabel={local(p.zh, p.en)} accessibilityState={{ selected: active }}
+                    onPress={() => apply(p.look)} style={continuousSurface(14)}
+                    class={`flex-1 min-w-0 py-2.5 gap-1.5 items-center border ${
+                      active ? "border-foreground/70 bg-accent" : "border-transparent bg-muted/55 hover:bg-muted active:bg-accent"
+                    }`}>
+                    <BotAvatar glyph={encodeBotGlyph(p.look)} color={p.look.color} size={compact() ? 46 : 64} interactive />
+                    <Text class={`text-xs line-clamp-1 ${active ? "text-foreground font-semibold" : "text-foreground/80"}`}>
+                      {local(p.zh, p.en)}
                     </Text>
+                    {active ? (
+                      <View class="absolute right-2 top-2 w-4 h-4 rounded-full bg-primary items-center justify-center">
+                        <Icon name="check" size={11} strokeWidth={2} tone="primary-foreground" />
+                      </View>
+                    ) : null}
                   </View>
                 );
               })}
             </View>
-
-            {/* 8 Original Shapes */}
-            <View class="gap-1">
-              <Text class="text-xs text-muted-foreground">{isZh() ? "形态" : "Shape"}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                {BOT_SHAPES.map((sh) => {
-                  const on = !currentLook().presetId && currentLook().shape === sh.id;
-                  return (
-                    <View
-                      role="button"
-                      accessibilityLabel={isZh() ? sh.zh : sh.en}
-                      onPress={() => applyPartial({ shape: sh.id })}
-                      class={`w-12 h-12 rounded-xl border items-center justify-center ${
-                        on ? "bg-accent border-primary" : "bg-background border-border/70 active:bg-muted"
-                      }`}
-                    >
-                      <BotAvatar
-                        color={currentLook().color}
-                        glyph={encodeBotGlyph({ ...currentLook(), shape: sh.id, presetId: undefined })}
-                        size={34}
-                        animate={false}
-                      />
-                    </View>
-                  );
-                })}
-              </View>
-            </View>
-
-            {/* 5 Eye Archetypes */}
-            <View class="gap-1">
-              <Text class="text-xs text-muted-foreground">{isZh() ? "眼神" : "Eyes"}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                {BOT_EYES.map((ey) => {
-                  const on = !currentLook().presetId && currentLook().eyes === ey.id;
-                  return (
-                    <View
-                      role="button"
-                      onPress={() => applyPartial({ eyes: ey.id })}
-                      class={`px-2.5 h-7 rounded-lg border items-center justify-center ${
-                        on ? "bg-primary border-primary" : "bg-background border-border/80"
-                      }`}
-                    >
-                      <Text class={`text-xs font-medium ${on ? "text-primary-foreground" : "text-foreground"}`}>
-                        {isZh() ? ey.zh : ey.en}
-                      </Text>
-                    </View>
-                  );
-                })}
-              </View>
-            </View>
-
-            {/* 10 Studio Colors */}
-            <View class="gap-1">
-              <Text class="text-xs text-muted-foreground">{isZh() ? "配色" : "Palette"}</Text>
-              <View class="flex-row flex-wrap gap-2">
-                {BOT_COLORS.map((c) => {
-                  const on =
-                    !currentLook().presetId && currentLook().color.toLowerCase() === c.hex.toLowerCase();
-                  return (
-                    <View
-                      role="button"
-                      accessibilityLabel={isZh() ? c.zh : c.en}
-                      onPress={() => applyPartial({ color: c.hex })}
-                      class={`w-7 h-7 rounded-full items-center justify-center border-2 ${
-                        on ? "border-foreground" : "border-transparent"
-                      }`}
-                    >
-                      <View class="w-5 h-5 rounded-full" style={{ backgroundColor: c.hex }} />
-                    </View>
-                  );
-                })}
-              </View>
-            </View>
-          </View>
-        ) : null}
-      </View>
+          ))}
+        </View>
+      )}
     </View>
   );
 }

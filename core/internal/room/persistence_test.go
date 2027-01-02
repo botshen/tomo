@@ -25,7 +25,7 @@ func copyStateSnapshot(t *testing.T, src, dst string) {
 		}
 	}
 	copyFile(filepath.Join(src, "state.json"), filepath.Join(dst, "state.json"))
-	for _, sub := range []string{"rooms", "blobs"} {
+	for _, sub := range []string{"rooms", "runs", "blobs"} {
 		entries, err := os.ReadDir(filepath.Join(src, sub))
 		if err != nil {
 			continue
@@ -167,15 +167,27 @@ func TestShardedStorageMigratesLegacyWithBackupAndBlobs(t *testing.T) {
 	if strings.Contains(string(indexRaw), "deep reasoning line") || strings.Contains(string(indexRaw), "final answer") {
 		t.Fatalf("slim state.json should not inline room messages or blobs: %s", string(indexRaw))
 	}
-	shardRaw, err := os.ReadFile(filepath.Join(dir, "rooms", "room_legacy.json"))
+	var manifest persistedState
+	if err := json.Unmarshal(indexRaw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.StorageVersion != currentStorageVersion {
+		t.Fatalf("expected v%d manifest, got %d", currentStorageVersion, manifest.StorageVersion)
+	}
+	shardName := manifest.RoomShards["room_legacy"]
+	if shardName == "" {
+		t.Fatalf("expected versioned room shard in manifest: %+v", manifest.RoomShards)
+	}
+	shardRaw, err := os.ReadFile(filepath.Join(dir, "rooms", shardName))
 	if err != nil {
-		t.Fatalf("expected room shard file: %v", err)
+		t.Fatalf("expected room shard file %s: %v", shardName, err)
 	}
 	if strings.Contains(string(shardRaw), "deep reasoning line") {
 		t.Fatalf("room shard should externalize large thinking to blob")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "blobs", "msg_big.json")); err != nil {
-		t.Fatalf("expected externalized blob file: %v", err)
+	blobEntries, err := os.ReadDir(filepath.Join(dir, "blobs"))
+	if err != nil || len(blobEntries) == 0 {
+		t.Fatalf("expected externalized blob file, err=%v count=%d", err, len(blobEntries))
 	}
 
 	// Reboot from sharded storage and verify lossless rehydration.
@@ -197,9 +209,23 @@ func TestShardedStorageOnlyWritesDirtyRooms(t *testing.T) {
 	s := NewService(dir, nil)
 	one := s.CreateRoom("first", []model.Member{{Alias: "A"}}, "")
 	two := s.CreateRoom("second", []model.Member{{Alias: "B"}}, "")
-	shardOne := filepath.Join(dir, "rooms", one.ID+".json")
-	shardTwo := filepath.Join(dir, "rooms", two.ID+".json")
-	// Force distinct old mtime on shardOne to detect unnecessary rewrites.
+
+	readManifest := func() persistedState {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ps persistedState
+		if err := json.Unmarshal(raw, &ps); err != nil {
+			t.Fatal(err)
+		}
+		return ps
+	}
+
+	before := readManifest()
+	shardOneName := before.RoomShards[one.ID]
+	shardOne := filepath.Join(dir, "rooms", shardOneName)
 	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
 	if err := os.Chtimes(shardOne, oldTime, oldTime); err != nil {
 		t.Fatal(err)
@@ -208,9 +234,14 @@ func TestShardedStorageOnlyWritesDirtyRooms(t *testing.T) {
 	s.messages[two.ID] = append(s.messages[two.ID], model.Message{
 		ID: "msg_two", RoomID: two.ID, AuthorKind: "user", Content: "hello two", Status: model.StatusDone, CreatedAt: time.Now(),
 	})
+	s.markRoomDirtyLocked(two.ID)
 	s.saveLocked()
 	s.mu.Unlock()
 
+	after := readManifest()
+	if after.RoomShards[one.ID] != shardOneName {
+		t.Fatalf("clean room shard generation changed: got %s want %s", after.RoomShards[one.ID], shardOneName)
+	}
 	infoOne, err := os.Stat(shardOne)
 	if err != nil {
 		t.Fatal(err)
@@ -218,8 +249,47 @@ func TestShardedStorageOnlyWritesDirtyRooms(t *testing.T) {
 	if !infoOne.ModTime().Equal(oldTime) {
 		t.Fatalf("clean room shard was unnecessarily rewritten: got %v want %v", infoOne.ModTime(), oldTime)
 	}
+	shardTwo := filepath.Join(dir, "rooms", after.RoomShards[two.ID])
 	rawTwo, err := os.ReadFile(shardTwo)
 	if err != nil || !strings.Contains(string(rawTwo), "hello two") {
 		t.Fatalf("dirty room shard was not written: %v", err)
+	}
+}
+
+func TestShardedStorageCleansUpOrphanBlobsOnDelete(t *testing.T) {
+	dir := t.TempDir()
+	s := NewService(dir, nil)
+	rm := s.CreateRoom("ephemeral", []model.Member{{Alias: "A"}}, "")
+	s.mu.Lock()
+	s.messages[rm.ID] = append(s.messages[rm.ID], model.Message{
+		ID:         "msg_orphan_blob",
+		RoomID:     rm.ID,
+		AuthorKind: "bot",
+		Content:    "done",
+		Thinking:   strings.Repeat("x", blobThinkingThreshold+200),
+		Trace:      &model.TurnTrace{Tools: []model.ToolRecord{{ID: "t1", Name: "tomo_files", State: "completed"}}},
+		Status:     model.StatusDone,
+		CreatedAt:  time.Now(),
+	})
+	s.markRoomDirtyLocked(rm.ID)
+	s.saveLocked()
+	s.mu.Unlock()
+
+	blobsBefore, err := os.ReadDir(filepath.Join(dir, "blobs"))
+	if err != nil || len(blobsBefore) == 0 {
+		t.Fatalf("expected blob file before delete: err=%v count=%d", err, len(blobsBefore))
+	}
+	s.mu.Lock()
+	delete(s.rooms, rm.ID)
+	delete(s.messages, rm.ID)
+	s.markRoomDeletedLocked(rm.ID)
+	s.saveLocked()
+	s.mu.Unlock()
+	blobsAfter, err := os.ReadDir(filepath.Join(dir, "blobs"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if len(blobsAfter) != 0 {
+		t.Fatalf("expected orphan blobs to be removed after room deletion, remaining=%d", len(blobsAfter))
 	}
 }

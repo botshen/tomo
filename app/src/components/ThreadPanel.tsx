@@ -18,14 +18,15 @@ import {
 import { failureText, statusDotClass, statusLabel, word } from "../collabText";
 import { locale, tr } from "../i18n";
 import { formatMessageFooter } from "../ui/toolTrail";
-import { usageDetails } from "../usage";
+import { messageUsageDetails } from "../usage";
 import { resultLabel, resultStatus } from "../activity";
 import type { Message, Room } from "../types";
 import type { DraftRouting } from "../draftRouting";
 import { ChangesButton, ReviewDialog } from "./Changes";
 import { createMentionMenu, Recipients, MentionSuggestions } from "./Recipients";
 import { chatTimeline, messageShape, CollaborationCard } from "./CollaborationCard";
-import { Avatar, ConversationAvatar } from "./Avatar";
+import { Avatar, ConversationAvatar, ReplyAvatar } from "./Avatar";
+import { memberMood } from "../botMood";
 import { ContextShelf, ProgressNote, RunNotice, RunStopButton } from "./RunControls";
 import { CopyButton, SourceButton, type ChatActions } from "./ChatReference";
 import { DeliveryReceipt } from "./DeliveryReceipt";
@@ -202,6 +203,8 @@ export function ThreadPanel(props: {
               color={() => owner()?.avatar_color}
               glyph={() => owner()?.avatar_glyph}
               seedHint={() => owner()?.alias ?? ""}
+              interactive
+              mood={() => history() ? "idle" : memberMood(owner()?.id ?? "", visible(), room())}
               size={32}
             />
           )}
@@ -338,13 +341,7 @@ export function ThreadPanel(props: {
                   >
                     <View class="flex-row gap-1.5 items-center">
                       {msg().avatar_glyph || shape.kind() === "bot" ? (
-                        <Avatar
-                          color={() => msg().avatar_color}
-                          glyph={() => msg().avatar_glyph}
-                          seedHint={() => msg().author_name}
-                          animate={false}
-                          size={22}
-                        />
+                        <ReplyAvatar message={msg} room={room} size={22} history={history} />
                       ) : null}
                       <Text class="shrink min-w-0 text-[13px] font-semibold text-foreground line-clamp-1">
                         {msg().author_name}
@@ -411,11 +408,7 @@ export function ThreadPanel(props: {
                         options={{ streaming: shape.status() === "streaming" }}
                       />
                     ) : shape.status() === "waiting" || shape.status() === "streaming" ? (
-                      <PendingPill
-                        stage={() => msg().stage || tr().waitingDefault}
-                        createdAt={() => msg().created_at}
-                        tokens={() => msg().completion_tokens}
-                      />
+                      <PendingPill message={msg} />
                     ) : null}
                     {shape.writing() ? <LiveActivityBar message={msg} /> : null}
                     {shape.status() === "done" && shape.content() ? (
@@ -423,11 +416,12 @@ export function ThreadPanel(props: {
                         <CopyButton text={() => msg().content} />
                         {formatMessageFooter(msg(), locale() === "en") ? (
                           <View
-                            tooltip={hint(msg().usage ? usageDetails(msg().usage!) : formatMessageFooter(msg(), locale() === "en"))}
+                            tooltip={hint(messageUsageDetails(msg(), locale() === "en") || formatMessageFooter(msg(), locale() === "en"))}
+                            accessibilityLabel={messageUsageDetails(msg(), locale() === "en")}
                             class="shrink min-w-0 py-1"
                           >
                             <Text class="text-xs font-mono text-muted-foreground/85 line-clamp-1">
-                              {formatMessageFooter(msg(), locale() === "en")}
+                              {formatMessageFooter(msg(), locale() === "en", small() || textWidth() < 535)}
                             </Text>
                           </View>
                         ) : null}

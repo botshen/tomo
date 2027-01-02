@@ -36,8 +36,11 @@ func TestHTTPChatGracefulWrapUp(t *testing.T) {
 			return
 		}
 		for _, m := range body.Messages {
-			if m.Role == "tool" && strings.Contains(m.Content, "系统提示：") {
+			if m.Role == "user" && strings.Contains(m.Content, "系统提示：") {
 				sawBudgetHint.Store(true)
+			}
+			if m.Role == "tool" && strings.Contains(m.Content, "系统提示：") {
+				t.Errorf("budgetHint must never be appended to tool message content")
 			}
 		}
 		if body.ToolChoice == "none" {
@@ -159,11 +162,21 @@ func TestRepairToolCallArgs(t *testing.T) {
 	if err := json.Unmarshal([]byte(repaired), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got["path"] != "core/main.go" || got["line"] != float64(42) {
+	if got["path"] != "core/main.go" || got["line"] != float64(42) || got["limit"] != float64(50) {
 		t.Fatalf("unexpected repaired args: %#v", got)
 	}
 	if _, ok := got["end_line"]; ok {
 		t.Fatalf("expected benign end_line stripped: %#v", got)
+	}
+
+	// end_line without explicit limit derives limit = end_line - line + 1.
+	spanRepaired := repairToolCallArgs("tomo_files", `{"action":"read","file_path":"a.go","start_line":10,"end_line":29}`)
+	var gotSpan map[string]any
+	if err := json.Unmarshal([]byte(spanRepaired), &gotSpan); err != nil {
+		t.Fatal(err)
+	}
+	if gotSpan["line"] != float64(10) || gotSpan["limit"] != float64(20) {
+		t.Fatalf("expected derived limit=20 from end_line=29, got %#v", gotSpan)
 	}
 
 	// Default path "." for search with pattern alias.
@@ -283,5 +296,80 @@ func TestHTTPChatContextCompactionAndTokenBudget(t *testing.T) {
 	}
 	if rounds.Load() != 4 {
 		t.Fatalf("expected 3 rounds (12k >= 10k budget) + 1 wrap-up = 4 rounds, got %d", rounds.Load())
+	}
+}
+
+func TestHTTPChatReasoningEmitsLiveTokensAndFreshConns(t *testing.T) {
+	var addrsMu sync.Mutex
+	var remoteAddrs []string
+	var rounds atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addrsMu.Lock()
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		addrsMu.Unlock()
+		if rounds.Add(1) == 1 {
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"reasoning_content":"deep step-by-step analysis of policy.go","tool_calls":[{"index":0,"id":"c1","function":{"name":"tomo_files","arguments":"{\"action\":\"read\",\"path\":\"a.go\"}"}}]}}]}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"VERDICT: APPROVE"}}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var maxLiveTokens int
+	var sawWaitingStage bool
+	req := Request{
+		Room: model.Room{WorkDir: t.TempDir(), Delegated: true},
+		Team: &Team{ParentID: "parent", Call: func(name string, raw json.RawMessage) (string, error) {
+			return "ok", nil
+		}},
+	}
+	_, err := runHTTPChat(t.Context(), req, func(c Chunk) {
+		if strings.Contains(c.Stage, "正在等待模型响应") {
+			sawWaitingStage = true
+		}
+		if c.CompletionTokens > maxLiveTokens {
+			maxLiveTokens = c.CompletionTokens
+		}
+	}, time.Now(), srv.URL, "deepseek", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remoteAddrs) != 2 || remoteAddrs[0] == remoteAddrs[1] {
+		t.Fatalf("expected fresh TCP connection per SSE round to prevent stale keep-alive hangs, got addrs=%v", remoteAddrs)
+	}
+	if !sawWaitingStage {
+		t.Fatal("expected waiting stage emitted before request")
+	}
+	if maxLiveTokens <= 0 {
+		t.Fatalf("expected live completion tokens emitted during reasoning/content, got %d", maxLiveTokens)
+	}
+}
+
+func TestChatLoopGuardMaxRepeatStepsSemantics(t *testing.T) {
+	// max_repeat_steps=1 must NOT trip on the very first distinct tool call,
+	// and must trip on the 2nd identical consecutive tool call (> 1).
+	g1 := newChatLoopGuard(10, 1)
+	m := &usageMeter{}
+	c1 := []chatCall{{name: "tomo_files", args: `{"action":"read","path":"a.go"}`}}
+	g1.recordRound(c1, false)
+	if _, _, stop := g1.stopReason(0, m, 0); stop {
+		t.Fatal("max_repeat_steps=1 tripped on first normal tool call")
+	}
+	g1.recordRound(c1, false)
+	if _, _, stop := g1.stopReason(1, m, 0); !stop {
+		t.Fatal("max_repeat_steps=1 did not trip on 2nd consecutive identical call")
+	}
+
+	// max_repeat_steps=3 allows 3 consecutive identical calls and trips on the 4th.
+	g3 := newChatLoopGuard(10, 3)
+	for i := range 3 {
+		g3.recordRound(c1, false)
+		if _, _, stop := g3.stopReason(i, m, 0); stop {
+			t.Fatalf("max_repeat_steps=3 tripped early on round %d", i+1)
+		}
+	}
+	g3.recordRound(c1, false)
+	if _, _, stop := g3.stopReason(3, m, 0); !stop {
+		t.Fatal("max_repeat_steps=3 did not trip on 4th consecutive identical call")
 	}
 }

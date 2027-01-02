@@ -45,19 +45,40 @@ func adjudicateOutcome(r *model.Run, repairs *repairIndex) string {
 		}
 		return "failed"
 	}
-	for _, j := range r.Jobs {
-		if j.Status == "error" || (j.Status == "done" && j.ExitCode != 0) {
-			return "failed"
-		}
-		if j.Status != "done" {
-			return "needs_verification"
-		}
-	}
 	if unresolvedReview(r) || r.ProofStale || strings.TrimSpace(r.Result) == "" {
 		return "needs_verification"
 	}
-	if repairs != nil && repairs.attempt(r) != recovered {
-		return "needs_verification"
+	if len(r.Jobs) > 0 {
+		for _, j := range r.Jobs {
+			if j.Status != "done" && j.Status != "error" {
+				return "needs_verification"
+			}
+		}
+		// Allow red->green workflows where an earlier failing test/command was
+		// followed by a passing verification command; only downgrade when the
+		// latest recorded job ended with a non-zero exit.
+		last := r.Jobs[len(r.Jobs)-1]
+		if last.Status == "error" || last.ExitCode != 0 {
+			return "needs_verification"
+		}
+	}
+	// Only downgrade when synthesis was actually skipped (single-step batch)
+	// and an unreplaced child did not finish cleanly under host adjudication.
+	if !r.AutoResume && r.Step <= 1 && len(r.Children) > 0 && repairs != nil {
+		for _, cid := range r.Children {
+			child := repairs.runs[cid]
+			if child == nil {
+				return "needs_verification"
+			}
+			if child.ReplacedBy != "" && slices.Contains(r.Children, child.ReplacedBy) {
+				if next := repairs.runs[child.ReplacedBy]; next != nil && next.RetryOf == cid {
+					continue
+				}
+			}
+			if adjudicateOutcome(child, repairs) != "done" {
+				return "needs_verification"
+			}
+		}
 	}
 	return "done"
 }
@@ -142,7 +163,9 @@ func writeParticipation(out *strings.Builder, batch []participation) {
 			name += "（恢复后）"
 		}
 		if p.Returned {
-			if p.Incomplete {
+			if p.Outcome == "failed" {
+				name += "（宿主裁定失败）"
+			} else if p.Incomplete {
 				name += "（待核实）"
 			}
 			returned = append(returned, name)

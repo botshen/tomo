@@ -120,7 +120,7 @@ func (s *Service) prepareLocked(rm model.Room, plan model.Plan, e *execution) ([
 	}
 	left := rm.HandoffBudget
 	if left <= 0 {
-		left = defaultBudget
+		left = preset(rm.BudgetProfile).calls
 	}
 	if e != nil {
 		root := s.runs[e.run.RootID]
@@ -333,8 +333,22 @@ func (s *Service) dispatchLocked(parent *execution, plan model.Plan, jobs []prep
 	var windows, tiles []string
 	var side string
 	s.runs[parent.run.RootID].Used += len(jobs)
+	s.markRunDirtyLocked(parent.run.RootID)
 	if plan.Continue != "" {
 		parent.follow = truncateRunes(strings.TrimSpace(parent.follow+"\n"+plan.Continue), 4000)
+	}
+	callerRoom := s.rooms[parent.run.RoomID]
+	var sharedPack *ContextPack
+	if s.contextPacks != nil && callerRoom.CopyBase == "" && len(jobs) >= 2 {
+		var roRefs [][]model.Reference
+		for _, j := range jobs {
+			if (j.spec.ReadOnly || parent.run.AnalysisOnly) && j.target.ID == "" && !j.spec.Draft && len(j.refs) > 0 {
+				roRefs = append(roRefs, j.refs)
+			}
+		}
+		if len(roRefs) >= 2 {
+			sharedPack = s.contextPacks.BuildSharedRefPack(parent.run.RootID, callerRoom.WorkDir, roRefs)
+		}
 	}
 	for _, j := range jobs {
 		child, m := j.target, j.member
@@ -353,6 +367,7 @@ func (s *Service) dispatchLocked(parent *execution, plan model.Plan, jobs []prep
 		e.run.Fresh = j.target.ID == ""
 		if prior := s.runs[j.retryOf]; prior != nil {
 			prior.ReplacedBy = e.run.ID
+			s.markRunDirtyLocked(prior.ID)
 			e.run.RetryOf = prior.ID
 			e.run.Recoveries = prior.Recoveries + 1
 			milestone(e.run, "retry", cmp.Or(prior.Issue, string(prior.Status)))
@@ -363,9 +378,13 @@ func (s *Service) dispatchLocked(parent *execution, plan model.Plan, jobs []prep
 			milestone(e.run, j.check.Phase, "")
 		}
 		e.run.Fallback = j.spec.Fallback
-		if j.spec.ReadOnly {
+		if j.spec.ReadOnly || parent.run.AnalysisOnly {
 			e.run.AnalysisOnly = true
 			e.terminalAllowed = false
+			e.frozenTerminal = false
+			if sharedPack != nil && j.target.ID == "" && !j.spec.Draft && len(j.refs) > 0 {
+				e.contextPackID = sharedPack.ID
+			}
 		}
 		s.postCardLocked(s.rooms[parent.run.RoomID], child, m, j.spec.Title, j.spec.Prompt, e.run.ID, parent.run.ID)
 		switch cmp.Or(plan.View, j.spec.View) {
@@ -455,36 +474,53 @@ func (s *Service) Resume(ctx context.Context, id, instruction string) (model.Run
 	if utf8.RuneCountInString(text) > maxPrompt {
 		return model.Run{}, ErrInvalid
 	}
+	revokedDir := ""
+	if previous.ProjectDir != "" && previous.ProjectDir != rm.WorkDir {
+		revokedDir = previous.ProjectDir
+	}
+	redactedGoal := redactRevokedDir(previous.Goal, revokedDir)
+	redactedTitle := redactRevokedDir(previous.Title, revokedDir)
+	redactedUnanswered := redactRevokedDir(previous.Unanswered, revokedDir)
 	note := model.Message{ID: newID("msg"), RoomID: rm.ID, AuthorKind: "user", AuthorName: "You", Content: text, Status: model.StatusDone, SourceRunID: id, CreatedAt: time.Now()}
-	e := s.newRunLocked(ctx, rm, member, previous.Goal, previous.Title, note.ID, nil)
+	e := s.newRunLocked(ctx, rm, member, redactedGoal, redactedTitle, note.ID, nil)
 	e.run.ResumedFrom = id
 	e.run.AnalysisOnly = e.run.AnalysisOnly || previous.AnalysisOnly || (!e.copyAllowed && !rm.SharedTools && previous.ParentID != "")
 	if e.run.AnalysisOnly {
 		e.terminalAllowed = false
+		e.frozenTerminal = false
 	}
 	note.RunID = e.run.ID
 	s.appendLocked(note)
+	if revokedDir != "" {
+		e.historyAfter = note.ID
+		e.revokedDir = revokedDir
+	}
 	if failed(previous) {
 		s.syncRepairsLocked()
 	}
 	if previous.Unanswered != "" && strings.TrimSpace(instruction) == "" {
 		// A human question is a durable barrier. Recreate it locally without
 		// asking the model to guess whether the user has answered.
-		e.run.Question = previous.Unanswered
+		e.run.Question = redactedUnanswered
 		e.run.Status = model.RunInput
-		s.refreshLocked(e, previous.Unanswered)
+		s.refreshLocked(e, redactedUnanswered)
 		s.saveLocked()
 		return cloneRun(e.run), nil
 	}
 	cpText, cpRefs := s.deterministicCheckpointLocked(previous, "")
-	prompt := "原任务：" + previous.Goal + "\n用户补充：" + text
-	if previous.Unanswered != "" {
-		prompt += "\n之前未解决的问题：" + previous.Unanswered
+	prompt := "原任务：" + redactedGoal + "\n用户补充：" + text
+	if redactedUnanswered != "" {
+		prompt += "\n之前未解决的问题：" + redactedUnanswered
 	}
 	prompt += "\n" + cpText + s.failedHintLocked(previous.Children)
 	if previous.Result != "" {
-		prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
+		if revokedDir != "" {
+			prompt += "\n已有结果：原工作区已撤权，相关结果已省略。"
+		} else {
+			prompt += "\n已有结果：" + truncateRunes(previous.Result, 4000)
+		}
 	}
+	prompt = redactRevokedDir(prompt, revokedDir)
 	milestone(e.run, "resume", previous.Alias)
 	s.scheduleLocked(e, prompt, note.ID, cpRefs...)
 	s.saveLocked()

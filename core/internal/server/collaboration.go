@@ -40,7 +40,7 @@ func collaborationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, room.ErrRoomNotFound), errors.Is(err, room.ErrMemberNotFound), errors.Is(err, room.ErrRunNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, room.ErrRoomBusy), errors.Is(err, room.ErrFinished), errors.Is(err, room.ErrNoteChanged):
+	case errors.Is(err, room.ErrRoomBusy), errors.Is(err, room.ErrFinished), errors.Is(err, room.ErrNoteChanged), errors.Is(err, room.ErrQuestionChanged):
 		status = http.StatusConflict
 	case errors.Is(err, room.ErrDenied):
 		status = http.StatusForbidden
@@ -205,6 +205,18 @@ func (s *Server) collaborationRoutes() {
 	})
 	s.mux.HandleFunc("POST /api/runs/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		x, err := s.rooms.Stop(r.PathValue("id"))
+		runResponse(w, x, err)
+	})
+	s.mux.HandleFunc("POST /api/runs/{id}/budget", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Step   int    `json:"step"`
+			Choice string `json:"choice"`
+			Action string `json:"action"`
+		}
+		if !readInput(w, r, &input) {
+			return
+		}
+		x, err := s.rooms.ResolveBudget(r.PathValue("id"), input.Step, input.Choice, input.Action)
 		runResponse(w, x, err)
 	})
 	s.mux.HandleFunc("POST /api/runs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {

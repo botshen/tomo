@@ -292,7 +292,7 @@ export function CollaborationCard(props: {
                   role="button"
                   accessibilityLabel={cardTitle(item())}
                   accessibilityDescription={item().author_name + " · " + status()}
-                  tooltip={hint(cardTitle(item()) + " · " + item().author_name + " · " + status())}
+                  tooltip={hint(() => [cardTitle(item()) + " · " + item().author_name + " · " + status(), telemetry().summary].filter(Boolean).join("\n"))}
                   onPress={() => props.open(item())}
                   class={`flex-row items-center ${props.compact ? "px-2.5 py-2 gap-2" : "px-3.5 py-2.5 gap-2.5"} hover:bg-foreground/5 active:bg-foreground/10 ${branch() ? "" : "border-t border-border/60"} ${
                     needsAnswer()

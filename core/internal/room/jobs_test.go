@@ -211,14 +211,8 @@ func TestStopWaitsForOwnedTerminalAndRestartNeverReplaysCommands(t *testing.T) {
 	lead.answer("waiting")
 	root := lead.Team.RunID
 	waitUntilRun(t, s, root, func(r model.Run) bool { return r.Status == model.RunChildren })
-	raw, err := os.ReadFile(filepath.Join(s.stateDir, "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "state.json"), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	copyStateSnapshot(t, s.stateDir, dir)
 	restored := NewService(dir, calls)
 	got, err := restored.GetRun(root)
 	if err != nil || got.Status != model.RunInterrupted || got.Jobs[0].Status != "interrupted" || len(restored.Terminals().List("")) > 0 {

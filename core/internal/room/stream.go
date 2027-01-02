@@ -20,6 +20,8 @@ type streamBuffer struct {
 	timer                      *time.Timer
 	next                       time.Time
 	cardSync                   time.Time
+	rate                       outputWindow
+	forceCard                  bool
 	preview                    bool
 	wrote                      bool
 }
@@ -46,7 +48,11 @@ func appendStream(b *strings.Builder, field *string, delta string) {
 }
 
 func (b *streamBuffer) apply(m *model.Message, c runtime.Chunk) bool {
-	changed := false
+	return b.applyAt(m, c, time.Now())
+}
+
+func (b *streamBuffer) applyAt(m *model.Message, c runtime.Chunk, now time.Time) bool {
+	changed := b.updateRate(m, c, now)
 	if c.Stage != "" && c.Stage != m.Stage {
 		m.Stage = c.Stage
 		changed = true
@@ -75,7 +81,7 @@ func (b *streamBuffer) apply(m *model.Message, c runtime.Chunk) bool {
 		m.Status = model.StatusStreaming
 		changed = true
 	}
-	if c.CompletionTokens > 0 && c.CompletionTokens != m.CompletionTokens {
+	if (c.CompletionTokens > 0 || c.ReportedOutput) && c.CompletionTokens != m.CompletionTokens {
 		m.CompletionTokens = c.CompletionTokens
 		changed = true
 	}
@@ -87,7 +93,7 @@ func (s *Service) queueStreamLocked(e *execution, m *model.Message) {
 	if len(s.subs) == 0 && e.run.CallerRoomID == "" && s.rooms[m.RoomID].ParentID == "" {
 		return
 	}
-	now := time.Now()
+	now := s.now()
 	if !now.Before(b.next) || !b.wrote && m.Content != "" {
 		s.publishStreamLocked(e, m, now)
 		return
@@ -98,7 +104,7 @@ func (s *Service) queueStreamLocked(e *execution, m *model.Message) {
 	// Even if the model pauses after a burst, show its last partial text.
 	runID, messageID := e.run.ID, m.ID
 	var timer *time.Timer
-	timer = time.AfterFunc(b.next.Sub(now), func() {
+	timer = s.afterFunc(b.next.Sub(now), func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		current := s.live[runID]
@@ -110,7 +116,7 @@ func (s *Service) queueStreamLocked(e *execution, m *model.Message) {
 			return
 		}
 		if msg := s.messageLocked(current.run.RoomID, messageID); msg != nil && msg.Status != model.StatusDone && msg.Status != model.StatusError {
-			s.publishStreamLocked(current, msg, time.Now())
+			s.publishStreamLocked(current, msg, s.now())
 		}
 	})
 	b.timer = timer
@@ -124,12 +130,13 @@ func (s *Service) publishStreamLocked(e *execution, m *model.Message, now time.T
 	}
 	b.next = now.Add(streamInterval)
 	b.wrote = b.wrote || m.Content != ""
-	syncCard := b.preview
+	syncCard := b.preview || b.forceCard
 	if !syncCard && !now.Before(b.cardSync) && (m.CompletionTokens > 0 || (m.Trace != nil && len(m.Trace.Tools) > 0)) {
 		syncCard = true
 	}
 	if syncCard {
 		b.preview = false
+		b.forceCard = false
 		b.cardSync = now.Add(cardSyncInterval)
 		if rm := s.rooms[m.RoomID]; rm.ParentID != "" || e.run.CallerRoomID != "" {
 			rm.LastRunID = e.run.ID
@@ -154,9 +161,9 @@ func subthreadLiveMetrics(r *model.Run, m *model.Message) (started *time.Time, t
 		started = &ts
 	}
 	if m != nil {
-		tokens = m.CompletionTokens
+		tokens = m.Usage.OutputCount(m.CompletionTokens)
 		elapsed = m.ElapsedMS
-		tps = m.TPS
+		tps = model.OutputTPS(tokens, elapsed)
 		if m.Usage != nil && m.Usage.ToolCalls != nil {
 			tools = *m.Usage.ToolCalls
 		}
@@ -176,11 +183,8 @@ func subthreadLiveMetrics(r *model.Run, m *model.Message) (started *time.Time, t
 			}
 		}
 	}
-	if elapsed == 0 && r.ElapsedMS > 0 {
+	if m == nil && r.ElapsedMS > 0 {
 		elapsed = r.ElapsedMS
-	}
-	if tokens == 0 && r.TokensUsed > 0 && r.Status.Terminal() {
-		tokens = r.TokensUsed
 	}
 	if overview == "" && strings.TrimSpace(r.Progress) != "" {
 		overview = truncateRunes(strings.TrimSpace(r.Progress), 72)

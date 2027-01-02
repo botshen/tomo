@@ -93,9 +93,13 @@ describe("toolTrail formatting helpers", () => {
   });
 
   test("formatLiveMetrics and thinkingHeaderSnippet produce clean live telemetry", () => {
-    expect(formatLiveMetrics(0, 5000)).toBe("");
-    expect(formatLiveMetrics(420, 500)).toBe("420 tok");
-    expect(formatLiveMetrics(1200, 30_000)).toBe("1.2k tok · 40.0 tok/s");
+    expect(formatLiveMetrics({ completion_tokens: 0 }, 5000)).toBe("");
+    expect(formatLiveMetrics({ completion_tokens: 420 }, 500)).toBe("≈420 tok");
+    const sample = { completion_tokens: 1200, live_tps: 71.3, live_at_ms: 29_500 };
+    expect(formatLiveMetrics(sample, 30_000)).toBe("≈1.2k tok · ≈71.3 tok/s");
+    expect(formatLiveMetrics(sample, 30_000, true)).toBe("≈1.2k tok");
+    expect(formatLiveMetrics(sample, 32_500)).toBe("≈1.2k tok");
+    expect(formatLiveMetrics({ ...sample, live_tps: Infinity }, 30_000)).toBe("≈1.2k tok");
     expect(thinkingHeaderSnippet("Checking policy.go\n  line 42")).toBe("Checking policy.go line 42");
     expect(thinkingHeaderSnippet("word ".repeat(30), 30).startsWith("…")).toBe(true);
   });
@@ -188,12 +192,14 @@ describe("toolTrail formatting helpers", () => {
         task_tool_calls: 56,
         task_overview: "已查看 api.ts",
         completion_tokens: 13200,
+        live_tps: 121.3,
+        live_at_ms: now - 500,
       },
       now,
       false,
     );
     expect(live.elapsed).toBe("1m8s");
-    expect(live.summary).toBe("工具 56 次 · 已查看 api.ts · 13.2k tok · 194.1 tok/s");
+    expect(live.summary).toBe("≈13.2k tok · ≈121.3 tok/s · 工具 56 次 · 已查看 api.ts");
 
     const done = formatTaskCardTelemetry(
       {
@@ -208,7 +214,7 @@ describe("toolTrail formatting helpers", () => {
       false,
     );
     expect(done.elapsed).toBe("27.3s");
-    expect(done.summary).toBe("工具 34 次 · 5.5k tok · 200.0 tok/s");
+    expect(done.summary).toBe("≈5.5k tok · 均速 ≈200 tok/s · 工具 34 次");
   });
 
   test("thoughtStepHeadline picks the clean opening phrase without mid-sentence ellipsis", () => {
@@ -232,6 +238,22 @@ describe("toolTrail formatting helpers", () => {
       },
       false,
     );
-    expect(footer).toBe("38.6s · 4.3k tok · 289 tok/s · 缓存 60.3k · 上下文 37.1k");
+    expect(footer).toBe("38.6s · 4.3k tok · 均速 110 tok/s · 缓存 60.3k · 上下文 37.1k");
+    expect(formatMessageFooter({ elapsed_ms: 38600, usage: { output_tokens: 4254, cache_read_tokens: 60300, context_used: 37068 } }, false, true)).toBe("38.6s · 4.3k tok · 均速 110 tok/s");
+  });
+
+  test("old task cards and message footers use the same reported output and entire turn", () => {
+    for (const [elapsed_ms, completion_tokens, output_tokens, tps, expected] of [
+      [207329, 77136, 41457, 372.05, "41.5k tok · 均速 200 tok/s"],
+      [144319, 47314, 26396, 327.84, "26.4k tok · 均速 183 tok/s"],
+      [24818, 446, 2411, 299.73, "2.4k tok · 均速 97.1 tok/s"],
+    ] as const) {
+      const msg = { elapsed_ms, completion_tokens, tps, usage: { output_tokens } };
+      expect(formatMessageFooter(msg, false).endsWith(expected)).toBe(true);
+      expect(formatTaskCardTelemetry({ ...msg, created_at: "", subthread_status: "done" }, 0, false).summary).toBe(expected);
+    }
+    expect(formatMessageFooter({ elapsed_ms: 2000, completion_tokens: 900, usage: { output_tokens: 0 } }, false)).toBe("2.0s · 0 tok");
+    expect(formatMessageFooter({ elapsed_ms: 2000, completion_tokens: 180, tps: 211 }, true)).toBe("2.0s · ≈180 tok · avg ≈90.0 tok/s");
+    expect(formatMessageFooter({ tps: 211, usage: { output_tokens: 48 } }, true)).toBe("48 tok");
   });
 });

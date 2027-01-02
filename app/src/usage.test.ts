@@ -1,5 +1,30 @@
 import { expect, test } from "nsh/test";
-import { usageDetails } from "./usage";
+import { messageUsageDetails, usageDetails } from "./usage";
+
+test("turn details separate generation from averages and do not double-count overlapping tools", () => {
+  const a = { id: "a", name: "read", state: "completed", started: "2027-01-02T00:00:01Z", elapsed_ms: 2000 };
+  const b = { ...a, id: "b", started: "2027-01-02T00:00:02Z" };
+  const m = {
+    elapsed_ms: 10000, completion_tokens: 77136,
+    usage: {
+      output_tokens: 500, reasoning_tokens: 120, first_output_ms: 101, first_text_ms: 900,
+      generation_tps: 110, generation_source: "stream" as const, generation_requests: 3, generation_samples: 2,
+    },
+    trace: { tools: [b, a] },
+  };
+  const text = messageUsageDetails(m, false);
+  expect(text.includes("500 tok · 均速 50.0 tok/s")).toBe(true);
+  expect(text.includes("含首包等待和工具调用")).toBe(true);
+  expect(text.includes("生成速度 ≈110.0 tok/s · 流式观测 · 2/3 次请求")).toBe(true);
+  expect(text.includes("工具耗时 3.0s")).toBe(true);
+  expect(text.includes("首个输出 101 ms")).toBe(true);
+  expect(text.includes("首字 900 ms")).toBe(true);
+  expect(text.includes("输出中含思考 120 tok")).toBe(true);
+  expect(messageUsageDetails({ ...m, trace: { ...m.trace, dropped: 1 } }, false).includes("工具耗时")).toBe(false);
+  const native = messageUsageDetails({ usage: { generation_tps: 120, generation_source: "provider" } }, true);
+  expect(native.includes("Generation 120.0 tok/s · server")).toBe(true);
+  expect(native.includes("≈")).toBe(false);
+});
 
 test("usage keeps unknown counters separate from zero, bytes and context occupancy", () => {
   const text = usageDetails({ prompt_bytes: 2, cache_read_tokens: 0, context_used: 123, first_text_ms: 0 });

@@ -58,20 +58,37 @@ func TestRepoPolicyEvaluatesAndEnforcesTerminalGates(t *testing.T) {
 		"ask_first": ["git push", "deploy"],
 		"deny_commands": ["rm -rf /", "force-push"],
 		"protected_paths": ["prod.env"],
-		"rules": ["Always run go test before commit"]
+		"rules": ["Always run go test before commit"],
+		"max_repeat_steps": 3
 	}`
 	if err := os.WriteFile(filepath.Join(policyDir, "policy.json"), []byte(policyJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	gotPolicy, err := s.RoomPolicy(rm.ID)
-	if err != nil || !gotPolicy.Active || len(gotPolicy.AskFirst) != 2 || len(gotPolicy.DenyCommands) != 2 {
+	if err != nil || !gotPolicy.Active || len(gotPolicy.AskFirst) != 2 || len(gotPolicy.DenyCommands) != 2 || gotPolicy.MaxRepeatSteps != 3 {
 		t.Fatalf("unexpected policy: %+v err=%v", gotPolicy, err)
+	}
+	// Whitespace/quote obfuscation must still match policy gates.
+	for _, obfuscated := range []string{"git\tpush origin main", `git "push" origin main`, "git 'push' origin main"} {
+		if d, _ := gotPolicy.EvaluateCommand(obfuscated); d != "ask" {
+			t.Fatalf("expected obfuscated command %q to require ask, got %q", obfuscated, d)
+		}
+	}
+	if d, _ := gotPolicy.EvaluateCommand("rm\t-rf  \"/\""); d != "deny" {
+		t.Fatalf("expected obfuscated deny command to be denied, got %q", d)
 	}
 
 	lead := sendLead(t, s, rm, calls)
-	if len(lead.PolicyRules) == 0 || !strings.Contains(strings.Join(lead.PolicyRules, " "), "Always run go test before commit") {
-		t.Fatalf("expected repo policy rules injected into request: %+v", lead.PolicyRules)
+	if len(lead.PolicyRules) == 0 || !strings.Contains(strings.Join(lead.PolicyRules, " "), "Always run go test before commit") || lead.PolicyMaxRepeatSteps != 3 {
+		t.Fatalf("expected repo policy rules and max_repeat_steps injected into request: rules=%+v maxRepeat=%d", lead.PolicyRules, lead.PolicyMaxRepeatSteps)
+	}
+
+	// Interactive shell start must be blocked while command gates are active so
+	// agents cannot bypass policy via start + run/send.
+	startRaw, _ := json.Marshal(map[string]any{"action": "start", "title": "shell"})
+	if _, err := lead.Team.Invoke("tomo_terminal", startRaw); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected interactive start to be denied under active command gates, got %v", err)
 	}
 
 	// Denied command must be blocked immediately even with terminal enabled.

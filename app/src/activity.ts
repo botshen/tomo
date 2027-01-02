@@ -15,6 +15,7 @@ const terms = {
   revise: ["需修订", "Changes needed"],
   blocked: ["待核实", "Unverified"],
   update: ["收到补充", "Update received"],
+  stop_loss: ["预算暂停", "Budget paused"],
   handoff: ["接手", "Handoff"],
   handoff_pending: ["交接中", "Transferring"],
   resume: ["继续上次任务", "Resumed"],

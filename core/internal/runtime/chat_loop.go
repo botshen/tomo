@@ -10,7 +10,7 @@ import (
 
 var (
 	chatTurnTokenBudget     = 350_000
-	chatContextCompactChars = 120_000
+	chatContextCompactChars = 240_000
 	chatKeepRecentToolMsgs  = 6
 	chatDoomErrorLimit      = 3
 	chatDoomRepeatLimit     = 5
@@ -51,35 +51,76 @@ func repairToolCallArgs(name string, raw string) string {
 	moveAlias("path", "file_path", "filepath", "file", "dir", "directory", "target")
 	moveAlias("line", "start_line", "from_line", "offset")
 	moveAlias("query", "pattern", "keyword", "text", "q")
+	moveAlias("limit", "max_lines", "num_lines", "count")
 
-	// Drop benign pagination/range hints that models often hallucinate for
-	// file-reading tools so strict JSON decoders don't reject the whole call.
-	for _, benign := range []string{"end_line", "to_line", "limit", "max_lines", "max_results", "num_lines", "count", "recursive"} {
+	parsePosInt := func(v any) (int, bool) {
+		switch x := v.(type) {
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n > 0 {
+				return n, true
+			}
+		case float64:
+			if x > 0 && x == float64(int(x)) {
+				return int(x), true
+			}
+		case int:
+			if x > 0 {
+				return x, true
+			}
+		}
+		return 0, false
+	}
+
+	// Convert end_line/to_line into an explicit limit when limit is absent,
+	// preserving the model's intended pagination window instead of discarding it.
+	for _, endAlias := range []string{"end_line", "to_line"} {
+		if rawEnd, ok := m[endAlias]; ok {
+			if _, hasLimit := m["limit"]; !hasLimit {
+				if endN, ok := parsePosInt(rawEnd); ok {
+					startN := 1
+					if s, ok := parsePosInt(m["line"]); ok {
+						startN = s
+					}
+					if span := endN - startN + 1; span > 0 {
+						m["limit"] = span
+					}
+				}
+			}
+			delete(m, endAlias)
+			changed = true
+		}
+	}
+
+	// Drop remaining benign pagination/traversal hints not in tomo_files schema.
+	for _, benign := range []string{"max_results", "recursive"} {
 		if _, ok := m[benign]; ok {
 			delete(m, benign)
 			changed = true
 		}
 	}
 
-	// Default empty path to "." for directory/search operations.
+	// Default empty path to "." for directory/search operations (unless reading artifact_id).
 	action, _ := m["action"].(string)
-	if (action == "list" || action == "search") && strings.TrimSpace(fmt.Sprint(m["path"])) == "" || m["path"] == nil && (action == "list" || action == "search") {
+	hasArtifact := strings.TrimSpace(fmt.Sprint(m["artifact_id"])) != "" && m["artifact_id"] != nil
+	if !hasArtifact && ((action == "list" || action == "search") && strings.TrimSpace(fmt.Sprint(m["path"])) == "" || m["path"] == nil && (action == "list" || action == "search")) {
 		m["path"] = "."
 		changed = true
 	}
 
-	// Coerce stringified or negative-zero line numbers into clean integers.
-	if rawLine, ok := m["line"]; ok {
-		switch v := rawLine.(type) {
-		case string:
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
-				m["line"] = n
-				changed = true
-			}
-		case float64:
-			if v >= 0 && v == float64(int(v)) {
-				m["line"] = int(v)
-				changed = true
+	// Coerce stringified or negative-zero line/limit numbers into clean integers.
+	for _, intKey := range []string{"line", "limit"} {
+		if rawVal, ok := m[intKey]; ok {
+			switch v := rawVal.(type) {
+			case string:
+				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+					m[intKey] = n
+					changed = true
+				}
+			case float64:
+				if v >= 0 && v == float64(int(v)) {
+					m[intKey] = int(v)
+					changed = true
+				}
 			}
 		}
 	}
@@ -94,10 +135,11 @@ func repairToolCallArgs(name string, raw string) string {
 	return string(repaired)
 }
 
-// prepareChatMessages implements a deterministic pre-step context compaction
-// pass: it preserves the system prompt, initial user prompt, and the most
-// recent tool outputs verbatim, and only folds older oversized tool outputs
-// once the total conversation crosses chatContextCompactChars.
+// prepareChatMessages implements a deterministic, prefix-stable context
+// compaction pass. Any folded tool message is persisted in-place into messages
+// so subsequent rounds never rewrite or oscillate an earlier prefix. It folds
+// later-position oversized non-recent tool messages first to maximize untouched
+// prompt cache prefix length.
 func prepareChatMessages(messages []map[string]any, keepRecentTools, maxChars int) ([]map[string]any, bool) {
 	if maxChars <= 0 || len(messages) <= 2 {
 		return messages, false
@@ -115,12 +157,13 @@ func prepareChatMessages(messages []map[string]any, keepRecentTools, maxChars in
 	if total <= maxChars || len(toolIdx) <= keepRecentTools {
 		return messages, false
 	}
-	foldBefore := len(toolIdx) - keepRecentTools
-	out := make([]map[string]any, len(messages))
-	copy(out, messages)
+	foldCandidates := toolIdx[:len(toolIdx)-keepRecentTools]
 	compacted := false
-	for _, idx := range toolIdx[:foldBefore] {
-		s, ok := out[idx]["content"].(string)
+	// Fold from the newest eligible non-recent tool message backward so older
+	// prefix bytes remain untouched for as long as possible.
+	for i := len(foldCandidates) - 1; i >= 0; i-- {
+		idx := foldCandidates[i]
+		s, ok := messages[idx]["content"].(string)
 		if !ok {
 			continue
 		}
@@ -128,19 +171,69 @@ func prepareChatMessages(messages []map[string]any, keepRecentTools, maxChars in
 		if len(runes) <= 1200 {
 			continue
 		}
-		cloned := make(map[string]any, len(out[idx]))
-		for k, v := range out[idx] {
-			cloned[k] = v
+		toolName, _ := messages[idx]["tool_name"].(string)
+		suffix := ""
+		if toolName != "" {
+			suffix = "（" + toolName + "）"
 		}
-		cloned["content"] = string(runes[:360]) + fmt.Sprintf("\n…[已折叠较早工具输出，原长 %d 字符；如需复查请按路径与行号定向读取]", len(runes))
-		out[idx] = cloned
-		total -= len(s) - len(cloned["content"].(string))
+		folded := string(runes[:360]) + fmt.Sprintf("\n…[已折叠较早工具输出%s，原长 %d 字符；如需复查请按路径/artifact_id 与行号定向读取]", suffix, len(runes))
+		messages[idx]["content"] = folded
+		total -= len(s) - len(folded)
 		compacted = true
 		if total <= maxChars {
 			break
 		}
 	}
-	return out, compacted
+	return messages, compacted
+}
+
+// validateChatMessagePairing verifies that no user/system message is inserted
+// between an assistant message with tool_calls and its matching tool replies,
+// and that no dangling tool message appears without a preceding tool_calls turn.
+func validateChatMessagePairing(messages []map[string]any) error {
+	pending := map[string]bool{}
+	for i, m := range messages {
+		role, _ := m["role"].(string)
+		switch role {
+		case "assistant":
+			if len(pending) > 0 {
+				return fmt.Errorf("message %d: assistant turn started with %d unresolved tool_calls", i, len(pending))
+			}
+			if rawCalls, ok := m["tool_calls"]; ok {
+				if list, ok := rawCalls.([]map[string]any); ok {
+					for _, c := range list {
+						if id, _ := c["id"].(string); id != "" {
+							pending[id] = true
+						}
+					}
+				}
+			}
+		case "tool":
+			id, _ := m["tool_call_id"].(string)
+			if len(pending) == 0 || (id != "" && !pending[id]) {
+				return fmt.Errorf("message %d: dangling tool reply %q", i, id)
+			}
+			delete(pending, id)
+		default:
+			if len(pending) > 0 {
+				return fmt.Errorf("message %d: %s message inserted before %d tool replies finished", i, role, len(pending))
+			}
+		}
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("unresolved tool_calls at end of transcript: %d", len(pending))
+	}
+	return nil
+}
+
+// serializedMessagesBytes measures actual request message payload bytes for
+// accurate PromptBytes telemetry across multi-round tool loops.
+func serializedMessagesBytes(messages []map[string]any) int {
+	raw, err := json.Marshal(messages)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
 }
 
 // chatLoopGuard combines multi-dimensional stopWhen signals (soft round cap,
@@ -148,6 +241,7 @@ func prepareChatMessages(messages []map[string]any, keepRecentTools, maxChars in
 // tool rounds) so every exit path converges into a graceful wrap-up answer.
 type chatLoopGuard struct {
 	maxRounds    int
+	repeatLimit  int
 	tokenBudget  int
 	errorStreak  int
 	repeatStreak int
@@ -155,9 +249,14 @@ type chatLoopGuard struct {
 	warnedBudget bool
 }
 
-func newChatLoopGuard(maxRounds int) *chatLoopGuard {
+func newChatLoopGuard(maxRounds int, repeatLimit ...int) *chatLoopGuard {
+	limit := chatDoomRepeatLimit
+	if len(repeatLimit) > 0 && repeatLimit[0] > 0 {
+		limit = repeatLimit[0]
+	}
 	return &chatLoopGuard{
 		maxRounds:   maxRounds,
+		repeatLimit: limit,
 		tokenBudget: chatTurnTokenBudget,
 	}
 }
@@ -195,7 +294,7 @@ func (g *chatLoopGuard) totalTokens(meter *usageMeter, estTokens int) int {
 		total += *meter.counts.Output
 	}
 	if total == 0 {
-		total = estTokens
+		total = estTokens + meter.bytes/4
 	}
 	return total
 }
@@ -207,7 +306,7 @@ func (g *chatLoopGuard) stopReason(round int, meter *usageMeter, estTokens int) 
 		return "工具连续调用失败，正在整理已有结论…",
 			"工具已连续多轮调用失败。请停止调用工具，直接基于目前已经读取到的代码、diff 与已知信息给出明确结论，并简要说明未核实部分。", true
 	}
-	if chatDoomRepeatLimit > 0 && g.repeatStreak >= chatDoomRepeatLimit {
+	if g.repeatLimit > 0 && g.repeatStreak > g.repeatLimit {
 		return "检测到重复调用同一工具，正在整理最终结论…",
 			"检测到连续重复调用相同工具参数。请停止调用工具，直接基于已经读取到的信息给出完整、明确的最终结论。", true
 	}

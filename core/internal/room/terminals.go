@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"tomo.dev/core/internal/model"
@@ -40,19 +41,55 @@ func (s *Service) SetTerminalPolicy(id string, enable, ask bool) error {
 		return ErrInvalid
 	}
 	if rm.ProjectAccess {
+		if s.storageIssue == "unreadable" {
+			return os.ErrPermission
+		}
 		policy := terminalFull
 		if !enable {
 			policy = terminalOff
 		} else if ask {
 			policy = terminalAsk
 		}
+		prevPolicy := s.projectAccess[rm.WorkDir]
+		if prevPolicy == policy {
+			return nil
+		}
+		revokingOrTightening := !enable || (prevPolicy == terminalFull && policy == terminalAsk)
+		if revokingOrTightening {
+			// Deny/tighten in memory immediately; if disk barrier fails, keep
+			// memory restriction intact and propagate the error.
+			s.projectAccess[rm.WorkDir] = policy
+			for _, other := range s.rooms {
+				if other.WorkDir == rm.WorkDir && other.SharedTools && other.TeamMode != "off" {
+					s.setTerminalPolicyLocked(other.ID, enable, ask)
+				}
+			}
+			s.markMetaDirtyLocked()
+			if err := s.writeSnapshotLocked(); err != nil {
+				s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: err})
+				return err
+			}
+			s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: nil})
+			return nil
+		}
+		// Granting or widening terminal capability requires durable barrier
+		// confirmation before enabling in-memory terminals.
 		s.projectAccess[rm.WorkDir] = policy
+		s.markMetaDirtyLocked()
+		if err := s.writeSnapshotLocked(); err != nil {
+			s.projectAccess[rm.WorkDir] = prevPolicy
+			if s.writer != nil {
+				s.writer.ReplacePendingIndex(s.buildFrozenIndexLocked())
+			}
+			s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: err})
+			return err
+		}
+		s.applyWriteResultLocked(writeResult{Seq: s.dirty.seq, Err: nil})
 		for _, other := range s.rooms {
 			if other.WorkDir == rm.WorkDir && other.SharedTools && other.TeamMode != "off" {
 				s.setTerminalPolicyLocked(other.ID, enable, ask)
 			}
 		}
-		s.saveLocked()
 	} else {
 		s.setTerminalPolicyLocked(id, enable, ask)
 	}
@@ -155,10 +192,19 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 	if args.View != "" && args.View != "hidden" && args.View != "side" && args.View != "window" {
 		return "", ErrInvalid
 	}
+	policy := LoadRepoPolicy(s.rooms[r.RoomID].WorkDir)
 	if e.terminalAsk {
 		switch args.Action {
 		case "start", "run", "send":
 			return "", ErrDenied
+		}
+	}
+	if policy.HasCommandGates() {
+		switch args.Action {
+		case "start":
+			return "", fmt.Errorf("%w: interactive shell disabled while .tomo/policy.json command gates are active; use tomo_terminal exec", ErrDenied)
+		case "send":
+			return "", fmt.Errorf("%w: raw terminal send disabled while .tomo/policy.json command gates are active; use tomo_terminal exec", ErrDenied)
 		}
 	}
 	m := s.terminals
@@ -191,7 +237,6 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 			return "", errActiveTerminals
 		}
 		if args.Action == "exec" {
-			policy := LoadRepoPolicy(s.rooms[r.RoomID].WorkDir)
 			decision, matched := policy.EvaluateCommand(command)
 			if decision == "deny" {
 				return "", fmt.Errorf("%w: blocked by .tomo/policy.json (%s)", ErrDenied, matched)
@@ -245,6 +290,9 @@ func (s *Service) agentTerminalLocked(e *execution, raw json.RawMessage) (string
 			if args.Action == "run" {
 				if strings.TrimSpace(data) == "" {
 					return "", ErrInvalid
+				}
+				if decision, matched := policy.EvaluateCommand(data); decision != "allow" {
+					return "", fmt.Errorf("%w: blocked by .tomo/policy.json (%s); use tomo_terminal exec", ErrDenied, matched)
 				}
 				data += "\r"
 			} else if args.Action == "interrupt" {

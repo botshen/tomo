@@ -4,6 +4,7 @@ import type { Message, Room } from "./types";
 export type StorageIssue = "" | "pending" | "unreadable";
 
 export type RoomEvent =
+  | { type: "output_rate"; room_id: string; output_tps: number; output_at_ms: number }
   | { type: "observer_changed"; room_id: string }
   | { type: "storage_changed"; room_id: string; storage?: StorageIssue }
   | {

@@ -45,6 +45,8 @@ type usageMeter struct {
 	counts             tokenCounts
 	seen               bool
 	tools, compactions *int
+	reasoning          *int
+	generation         generationTotals
 }
 
 func (m *usageMeter) add(n tokenCounts) {
@@ -63,19 +65,31 @@ func increment(v **int) {
 	(**v)++
 }
 func (m usageMeter) usage() *model.ModelUsage {
-	return &model.ModelUsage{
+	u := &model.ModelUsage{
 		PromptBytes: m.bytes,
 		InputTokens: m.counts.Input, OutputTokens: m.counts.Output,
 		CacheReadTokens: m.counts.Read, CacheWriteTokens: m.counts.Write,
 		ToolCalls: m.tools, Compactions: m.compactions,
+		ReasoningTokens: m.reasoning,
 	}
+	m.generation.apply(u)
+	return u
 }
-func (m usageMeter) finish(r Result) Result { r.Usage = m.usage(); return r }
+
+func (m usageMeter) finish(r Result) Result {
+	r.Usage = m.usage()
+	r.CompletionTokens = r.Usage.OutputCount(r.CompletionTokens)
+	r.TPS = model.OutputTPS(r.CompletionTokens, r.ElapsedMS)
+	return r
+}
 
 type apiCounts struct {
-	Input   *int `json:"prompt_tokens"`
-	Output  *int `json:"completion_tokens"`
-	Hits    *int `json:"prompt_cache_hit_tokens"`
+	Input      *int `json:"prompt_tokens"`
+	Output     *int `json:"completion_tokens"`
+	Hits       *int `json:"prompt_cache_hit_tokens"`
+	Completion struct {
+		Reasoning *int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 	Details struct {
 		Cached *int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`

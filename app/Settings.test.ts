@@ -14,9 +14,10 @@ const room = {
   updated_at: "2026-12-31T12:00:00Z",
 };
 
-async function client({ separateLocale = false, refreshDelay = 0 } = {}) {
+async function client({ separateLocale = false, refreshDelay = 0, manualClock = false } = {}) {
   const app = await open("./Dev.tsx", {
     width: 1180, height: 780, platform: "macos",
+    clock: manualClock ? { time: Date.parse(room.updated_at) } : undefined,
     network: {
       "GET */api/danger-mode": { body: { enabled: true } },
       "PATCH */api/danger-mode": req => ({ body: JSON.parse(req.body!) }),
@@ -32,6 +33,7 @@ async function client({ separateLocale = false, refreshDelay = 0 } = {}) {
         return { body: { config, items: [...FALLBACK_CATALOG, ...items] } };
       },
       "GET */api/agents": { body: { agents: [bot] } },
+      "PATCH */api/agents/a": req => ({ body: { agent: { ...bot, ...JSON.parse(req.body!) } } }),
       "GET */api/catalog": { body: { items: FALLBACK_CATALOG } },
       "GET */api/clis": { body: { clis: [{label: "Codex CLI", binary: "codex", available: true}] } },
       "POST */api/catalog/refresh": { body: { items: FALLBACK_CATALOG }, delay: refreshDelay },
@@ -174,3 +176,48 @@ test("danger mode can be toggled globally without a project", async () => {
   await app.waitFor("关闭危险模式");
   expect(app.requests().filter(r => r.method === "PATCH").map(r => JSON.parse(r.body!).enabled)).toEqual([false, true]);
 });
+
+test("bot appearance previews states locally and keeps a custom look after reopening", async () => {
+  const app = await client({ manualClock: true });
+  await app.press("全局设置");
+  await app.press("智能体");
+  await app.press("装扮 Nova");
+  await app.waitFor("预设形象");
+  for (const label of ["思考", "执行", "发言", "待答", "完成", "异常", "待机", "重播动作"]) {
+    await app.press(label);
+  }
+  const updates = () => app.requests().filter(r => r.method === "PATCH" && r.url.endsWith("/agents/a"));
+  expect(updates().length).toBe(0);
+  await app.press("初芽");
+  await app.press("自定义");
+  await app.press("方舟");
+  await app.press("弯月");
+  await app.press("月白");
+  await app.press("平面");
+  await app.press("id:save-profile");
+  await app.waitFor("装扮 Nova");
+  expect(JSON.parse(updates()[0].body!)).toMatchObject({
+    avatar_color: "#C6D5EB", avatar_glyph: "v1:cube:smile:2d", model: bot.model, name: bot.name,
+  });
+  await app.press("装扮 Nova");
+  await app.waitFor("平面");
+  await app.press("id:save-profile");
+  await app.waitFor("装扮 Nova");
+  expect(JSON.parse(updates()[1].body!)).toEqual(JSON.parse(updates()[0].body!));
+}, 30000);
+
+test("bot appearance stays usable in a narrow window and can switch back to a preset", async () => {
+  const app = await client({ manualClock: true });
+  await app.press("全局设置");
+  await app.press("智能体");
+  await app.press("装扮 Nova");
+  await app.setViewport(410, 590);
+  await app.press("随机生成");
+  await app.waitFor("造型");
+  await app.press("预设形象");
+  await app.press("label:灵光");
+  await app.press("id:save-profile");
+  await app.waitFor("装扮 Nova");
+  const update = app.requests().find(r => r.method === "PATCH" && r.url.endsWith("/agents/a"));
+  expect(JSON.parse(update!.body!)).toMatchObject({ avatar_glyph: "v2:studio:obsidian-visor" });
+}, 15000);

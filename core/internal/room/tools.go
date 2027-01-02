@@ -32,7 +32,7 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 	team := &runtime.Team{
 		RunID: r.ID, ParentID: r.ParentID, CallerRoomID: r.CallerRoomID, RootID: r.RootID, Grant: e.grant, Remaining: root.Budget - root.Used,
 		CanDraft:    rm.CopyGrant != "" && !rm.Delegated && !r.AnalysisOnly && r.ParentID == "",
-		CanTerminal: e.terminalAllowed && s.canUseTerminalLocked(r), TerminalAsk: e.terminalAsk,
+		CanTerminal: e.terminalAllowed && s.canUseTerminalLocked(r), FrozenTerminal: e.frozenTerminal && !r.AnalysisOnly && r.Phase != "review", TerminalAsk: e.terminalAsk,
 		Continue: r.Step > 1 || len(r.Children) > 0 || r.ResumedFrom != "", ReviewPending: e.reviewPending,
 		// ACP keeps an MCP client alive for the duration of a warm session.
 		// Only bind it while this exact room/member turn is current.
@@ -66,9 +66,33 @@ func (s *Service) toolsLocked(e *execution) *runtime.Team {
 		}
 		team.Members = append(team.Members, label)
 	}
+	p := preset(root.BudgetProfile)
+	team.MultiRound = p.name != "daily"
+	team.BudgetState = s.budgetStateLocked(r, root)
+	if team.MultiRound {
+		limit := root.TokenLimit
+		if limit <= 0 {
+			limit = p.tokens
+		}
+		team.TurnTokens = max(1, min(p.tokens/p.rounds, limit-root.TokensUsed))
+	}
 	team.Phase = r.Phase
 	if e.check != nil {
 		team.Basis = e.check.Basis
+	}
+	// Freeze the canonical toolset profile by session role so prompt caches
+	// remain byte-stable across turns regardless of runtime budget/peer flips.
+	switch {
+	case r.Phase == "review":
+		team.ToolProfile = "verify_review"
+	case r.Phase == "revision":
+		team.ToolProfile = "verify_revision"
+	case r.ParentID != "" && r.AnalysisOnly:
+		team.ToolProfile = "worker_readonly"
+	case r.ParentID != "":
+		team.ToolProfile = "worker_rw"
+	default:
+		team.ToolProfile = "coordinator"
 	}
 	team.CanDelegate = r.Phase == "" && team.Remaining > 0 && r.Depth < maxDepth && len(team.Members) > 0 && s.stopLossReasonLocked(r) == ""
 	for _, p := range s.live {
@@ -139,6 +163,9 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 	canonical, _ := json.Marshal(args)
 	key := name + string(canonical)
 	if receipt, ok := e.calls[key]; ok && name != "tomo_terminal" && name != "tomo_tasks" {
+		if len(receipt) > 512 {
+			return `{"deduplicated":true,"note":"identical tool call already returned earlier in this turn"}`, nil
+		}
 		return receipt, nil
 	}
 	if e.transfer != nil || e.claim != "" {
@@ -154,16 +181,49 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 		return "", fmt.Errorf("%w: review submitted, end turn", ErrFinished)
 	}
 	if name == "tomo_files" {
+		var fileArgs struct {
+			Action     string `json:"action"`
+			Path       string `json:"path"`
+			Query      string `json:"query"`
+			Line       int    `json:"line"`
+			Limit      int    `json:"limit"`
+			ArtifactID string `json:"artifact_id"`
+		}
+		if err := decodeArgs(raw, &fileArgs); err != nil {
+			return "", err
+		}
+		if fileArgs.ArtifactID != "" {
+			if fileArgs.Action != "read" || fileArgs.Line < 0 || fileArgs.Limit < 0 {
+				return "", ErrInvalid
+			}
+			// Verify workspace authorization has not been revoked before reading artifact.
+			if r.ProjectDir != "" && rm.WorkDir != r.ProjectDir {
+				return "", ErrDenied
+			}
+			return s.artifacts.Read(fileArgs.ArtifactID, r.RootID, r.ProjectDir, fileArgs.Line, fileArgs.Limit)
+		}
 		if r.Phase == "review" && (e.check == nil || e.check.Basis != "source") || rm.WorkDir == "" || rm.WorkDir != r.ProjectDir {
 			return "", ErrDenied
 		}
 		// Never hold the room service lock while traversing a source tree.
 		grant, ctx, goal := e.grant, e.ctx, r.Goal
+		workDir, projectDir, rootID, roomID := rm.WorkDir, r.ProjectDir, r.RootID, r.RoomID
+		danger := rm.DangerMode && rm.CopyBase == ""
 		s.mu.Unlock()
-		data, err := inspectSource(ctx, rm.WorkDir, rm.DangerMode && rm.CopyBase == "", goal, raw)
+		data, err := inspectSource(ctx, workDir, danger, goal, raw)
 		s.mu.Lock()
 		if s.live[runID] != e || e.grant != grant || e.run.MessageID != stepID || e.stopping || e.interrupt || e.sealed || ctx.Err() != nil {
 			return "", ErrFinished
+		}
+		curRoom, ok := s.rooms[r.RoomID]
+		if !ok || curRoom.WorkDir == "" || curRoom.WorkDir != workDir || curRoom.WorkDir != projectDir || (danger && !(curRoom.DangerMode && curRoom.CopyBase == "")) {
+			return "", ErrDenied
+		}
+		if err == nil && len(data) > artifactInlineThreshold && s.artifacts != nil {
+			stub, _, stored := s.artifacts.Put(rootID, roomID, projectDir, "tomo_files", data, false)
+			if stored {
+				return stub, nil
+			}
 		}
 		return data, err
 	}
@@ -208,7 +268,14 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 		if !e.terminalAllowed || !s.canUseTerminalLocked(r) {
 			return "", ErrDenied
 		}
-		return s.agentTerminalLocked(e, raw)
+		out, err := s.agentTerminalLocked(e, raw)
+		if err == nil && len(out) > artifactInlineThreshold && s.artifacts != nil {
+			stub, _, stored := s.artifacts.Put(r.RootID, r.RoomID, r.ProjectDir, "tomo_terminal", out, true)
+			if stored {
+				return stub, nil
+			}
+		}
+		return out, err
 	case "tomo_delegate":
 		if rm.TeamMode == "off" {
 			return "", ErrDenied
@@ -260,7 +327,9 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 					break
 				}
 			}
-			if routineReadOnly && len(e.wave) == 0 {
+			if preset(root.BudgetProfile).name != "daily" && r.ParentID == "" && !e.autoResumeExplicit {
+				r.AutoResume = true
+			} else if routineReadOnly && len(e.wave) == 0 {
 				r.AutoResume = false
 				e.autoResumeExplicit = false
 			} else if !routineReadOnly && !e.autoResumeExplicit {
@@ -319,6 +388,9 @@ func (s *Service) invokeLocked(runID, stepID, name string, raw json.RawMessage) 
 			}
 		}
 		replyTo := s.peerReplyLocked(e, dest)
+		if replyTo == "" && s.stopLossReasonLocked(root) != "" {
+			return "", ErrStopLoss
+		}
 		if replyTo == "" && (root.Used >= root.Budget || len(dest.notes) >= maxFeedback) {
 			return "", ErrLimit
 		}
@@ -426,6 +498,14 @@ func (s *Service) SetAutoResume(id string, enabled bool) (model.Run, error) {
 // Aggregate returns the human-readable result with links to the originating
 // assignments without exposing intermediate model reasoning.
 func (s *Service) Aggregate(id string) (string, error) {
+	s.mu.RLock()
+	var checkIDs []string
+	if r := s.runs[id]; r != nil {
+		checkIDs = append(checkIDs, id)
+		checkIDs = append(checkIDs, r.Children...)
+	}
+	s.mu.RUnlock()
+	s.refreshFreshness(checkIDs...)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r := s.runs[id]

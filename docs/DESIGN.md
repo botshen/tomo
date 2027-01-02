@@ -1,6 +1,6 @@
 # Tomo 设计规范
 
-2027-01-01 更新
+2027-01-02 更新
 
 ## 方向
 
@@ -10,7 +10,10 @@
 
 ## 品牌资产
 
-- 沿用 `app/assets/icon.png`、`app/assets/bots` 的 8 款陶瓷机器人和自定义头像。列表、菜单和历史回复使用静态头像。
+- 「优创」标志是一枚仰望橙色星芒的蓝色对话气泡。「灵光」预设沿用同一轮廓。侧栏用 `app/assets/mark.png`（96 px），macOS 应用图标用同源的 `app/assets/icon.png`（1024 px，带透明留白和圆角）。修改图标后，先处理未发送的草稿和附件，再退出 Tomo Dev 窗口并运行 `./scripts/tomo dev start`。Dock 图标由原生宿主启动时读取。
+- 8 款预设和自定义形象共用 `app/src/ui/botArt.ts` 的原生 Canvas 绘制。造型、眼神、配色和材质都能独立切换，随机生成在本地完成。保留 `v2:studio:` 预设编号、`v1:` 自定义格式及旧字符映射，历史消息使用发送时的头像信息。
+- 参考 [DS-Bot 头像动效设计](https://github.com/Fei-Craft/DS-Bot/blob/22a99ffa0f06482004e2a65cdf9ca346d528f2c5/docs/plans/2026-11-24-avatar-motion.md) 中造型、表情和动作分离的思路。Tomo 用独立绘制的轮廓和 NSH 原生关键帧，眼睛、嘴形、耳朵、叶片和尾鳍分开控制。
+- `app/src/botMood.ts` 根据消息和任务区分思考、执行工具、发言和等待答复。完成和异常只在同一条消息结束时播放一次。列表、菜单、历史回复及重新打开时已在进行的任务直接显示静态姿态。失焦、隐藏或开启「减少动态效果」时停用动作。装扮页可以点大头像重播。
 - `app/src/ui/Horizon.tsx` 用 NSH 图形绘制分层山脊、天文台、飞鸟和日月。画面随外观切换，无循环动画。
 - 文字在 `app/src/i18n.ts` 与 `app/src/collabText.ts` 中维护。图标复用 `app/src/ui/Icon.tsx`。界面使用 NSH 和 `nsh/base` 的原生控件。
 

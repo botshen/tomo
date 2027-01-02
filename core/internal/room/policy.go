@@ -2,6 +2,7 @@ package room
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -101,6 +102,47 @@ func LoadRepoPolicy(workDir string) RepoPolicy {
 	return policy
 }
 
+// HasCommandGates reports whether command-level policy gates (deny, ask-first,
+// protected paths, or a fail-closed parse error) are active.
+func (p RepoPolicy) HasCommandGates() bool {
+	return p.Active && (p.ParseError != "" || len(p.DenyCommands) > 0 || len(p.AskFirst) > 0 || len(p.ProtectedPaths) > 0)
+}
+
+// normalizePolicyText collapses shell quoting, escapes, and whitespace runs so
+// trivial obfuscation like "git\tpush" or `git "push"` still matches patterns.
+func normalizePolicyText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		switch r {
+		case '"', '\'', '\\':
+			continue
+		case ' ', '\t', '\r', '\n':
+			if !inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+		default:
+			b.WriteRune(r)
+			inSpace = false
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func matchesPolicyPattern(rawLower, normalized, pat string) bool {
+	patLower := strings.ToLower(strings.TrimSpace(pat))
+	if patLower == "" {
+		return false
+	}
+	if strings.Contains(rawLower, patLower) {
+		return true
+	}
+	patNorm := normalizePolicyText(pat)
+	return patNorm != "" && strings.Contains(normalized, patNorm)
+}
+
 // EvaluateCommand classifies a shell command against the repository policy:
 // "deny" (hard block), "ask" (must obtain human approval), or "allow".
 func (p RepoPolicy) EvaluateCommand(command string) (decision, matched string) {
@@ -111,18 +153,19 @@ func (p RepoPolicy) EvaluateCommand(command string) (decision, matched string) {
 		return "ask", p.ParseError
 	}
 	lower := strings.ToLower(strings.TrimSpace(command))
+	normalized := normalizePolicyText(command)
 	for _, pat := range p.DenyCommands {
-		if strings.Contains(lower, strings.ToLower(pat)) {
+		if matchesPolicyPattern(lower, normalized, pat) {
 			return "deny", pat
 		}
 	}
 	for _, pat := range p.AskFirst {
-		if strings.Contains(lower, strings.ToLower(pat)) {
+		if matchesPolicyPattern(lower, normalized, pat) {
 			return "ask", pat
 		}
 	}
 	for _, path := range p.ProtectedPaths {
-		if strings.Contains(lower, strings.ToLower(path)) {
+		if matchesPolicyPattern(lower, normalized, path) {
 			return "ask", path
 		}
 	}
@@ -145,6 +188,9 @@ func (p RepoPolicy) PromptRules() []string {
 	}
 	if len(p.ProtectedPaths) > 0 {
 		out = append(out, "Protected paths requiring approval: "+strings.Join(p.ProtectedPaths, ", "))
+	}
+	if p.MaxRepeatSteps > 0 {
+		out = append(out, fmt.Sprintf("Stop and wrap up if repeating the same tool call more than %d times", p.MaxRepeatSteps))
 	}
 	return out
 }

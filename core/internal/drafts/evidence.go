@@ -154,7 +154,8 @@ var ErrEvidence = fmt.Errorf("source citation does not match")
 func sourceName(root *os.Root, name string) bool {
 	for dir := name; dir != "."; dir = filepath.Dir(dir) {
 		base := strings.ToLower(filepath.Base(dir))
-		if strings.HasPrefix(base, ".") || strings.Contains(base, "secret") || strings.Contains(base, "credential") || base == "node_modules" || base == "vendor" {
+		allowedDotDir := dir != name && (base == ".github" || base == ".tomo")
+		if (!allowedDotDir && strings.HasPrefix(base, ".")) || strings.Contains(base, "secret") || strings.Contains(base, "credential") || base == "node_modules" || base == "vendor" {
 			return false
 		}
 		info, err := root.Lstat(dir)

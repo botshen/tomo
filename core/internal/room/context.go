@@ -12,14 +12,14 @@ import (
 )
 
 const (
-	maxDepth               = 4
-	maxBudget              = 32
-	defaultBudget          = 8
-	maxBatch               = 8
-	maxPrompt              = 24000
-	maxFeedback            = 16
-	defaultTokenLimit      = 400000
-	defaultDurationLimitMS = int64(20 * time.Minute / time.Millisecond)
+	maxDepth             = 4
+	maxBudget            = 32
+	dailyBudget          = 8
+	maxBatch             = 8
+	maxPrompt            = 24000
+	maxFeedback          = 16
+	dailyTokenLimit      = 400000
+	dailyDurationLimitMS = int64(20 * time.Minute / time.Millisecond)
 )
 
 var (
@@ -40,19 +40,26 @@ func (s *Service) stopLossReasonLocked(r *model.Run) string {
 	if root == nil {
 		root = r
 	}
+	if e := s.live[root.ID]; e != nil && e.summarizing {
+		return root.BudgetReason
+	}
+	if root.CostLimitUSD > 0 && root.EstimatedUSD >= root.CostLimitUSD {
+		return fmt.Sprintf("任务树预估费用达到上限 ($%.4f/$%.4f)", root.EstimatedUSD, root.CostLimitUSD)
+	}
 	tokLimit := root.TokenLimit
 	if tokLimit <= 0 {
-		tokLimit = defaultTokenLimit
+		tokLimit = preset(root.BudgetProfile).tokens
 	}
 	if root.TokensUsed >= tokLimit {
-		return fmt.Sprintf("任务树累计 Token 已达止损线 (%d/%d)，已暂停新派发，请汇总现有结果等待用户指令", root.TokensUsed, tokLimit)
+		return fmt.Sprintf("任务树累计 Token 已达止损线 (%d/%d)", root.TokensUsed, tokLimit)
 	}
 	durLimit := root.DurationLimitMS
 	if durLimit <= 0 {
-		durLimit = defaultDurationLimitMS
+		durLimit = preset(root.BudgetProfile).duration.Milliseconds()
 	}
-	if root.ElapsedMS >= durLimit {
-		return fmt.Sprintf("任务树累计耗时已达止损线 (%ds/%ds)，已暂停新派发，请汇总现有结果等待用户指令", root.ElapsedMS/1000, durLimit/1000)
+	elapsed := s.elapsedLocked(root, time.Now())
+	if elapsed >= durLimit {
+		return fmt.Sprintf("任务树累计耗时已达止损线 (%ds/%ds)", elapsed/1000, durLimit/1000)
 	}
 	return ""
 }
@@ -76,7 +83,22 @@ func (s *Service) SetRunStopLoss(runID string, tokenLimit int, durationLimitMS i
 	}
 	root.TokenLimit = tokenLimit
 	root.DurationLimitMS = durationLimitMS
-	root.BudgetPaused = s.stopLossReasonLocked(root) != ""
+	root.BudgetReason = s.stopLossReasonLocked(root)
+	root.BudgetPaused = root.BudgetReason != ""
+	if !root.BudgetPaused {
+		var toAdvance []*execution
+		for _, liveExec := range s.live {
+			if liveExec.run.RootID == root.ID && liveExec.run.BudgetChoice != "" && liveExec.run.Status == model.RunInput {
+				liveExec.run.BudgetChoice, liveExec.run.Question, liveExec.run.BudgetReason, liveExec.run.BudgetPaused = "", "", "", false
+				toAdvance = append(toAdvance, liveExec)
+			}
+		}
+		for _, liveExec := range toAdvance {
+			if s.live[liveExec.run.ID] == liveExec {
+				s.advanceLocked(liveExec)
+			}
+		}
+	}
 	s.saveLocked()
 	return nil
 }

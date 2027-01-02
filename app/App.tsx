@@ -1,9 +1,9 @@
 import { formatMessageFooter, toolTrail } from "./src/ui/toolTrail";
 import { ToolTrail } from "./src/components/ToolTrail";
 import { ThinkingBlock } from "./src/components/ThinkingBlock";
-import { usageDetails } from "./src/usage";
+import { messageUsageDetails } from "./src/usage";
 import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Text, token, View, windowSize } from "nsh";
-import tomoIcon from "./assets/icon.png";
+import tomoIcon from "./assets/mark.png";
 import type { InputRef, ListRef, ScrollEvent } from "nsh";
 import { Input, TextView, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { ChatReference, CopyButton, SourceButton, referenceTarget, type ChatActions } from "./src/components/ChatReference";
@@ -47,7 +47,7 @@ import {
 } from "./src/chatFsm";
 import type { StorageIssue } from "./src/roomStream";
 import type { ChatEvent, ChatRoomState } from "./src/chatFsm";
-import type { BotMood } from "./src/botAppearance";
+import { memberMood } from "./src/botMood";
 import { Icon } from "./src/ui/Icon";
 import { windowMessages } from "./src/ui/motion";
 import { focusMainWindow, openAuxiliary, type WindowOrigin } from "./src/ui/windowFocus";
@@ -61,7 +61,7 @@ import {
   paneComposer,
 } from "./src/ui/glass";
 import { settingsShortcut } from "./src/components/GeneralSettings";
-import { Avatar, ConversationAvatar } from "./src/components/Avatar";
+import { Avatar, ConversationAvatar, ReplyAvatar } from "./src/components/Avatar";
 import { ProjectScope, shortWorkDir } from "./src/components/ProjectScope";
 import { Home } from "./src/components/Home";
 import { HOME_DRAFT, homeDraft } from "./src/home";
@@ -123,30 +123,12 @@ function formatMeta(m: Message, full = false): string {
     parts.push(`${(m.elapsed_ms / 1000).toFixed(1)}s`);
   }
   if (!full && parts.length) return parts.join(" · ");
-  if (m.tps && m.tps > 0) {
-    parts.push(m.tps >= 100 ? `${Math.round(m.tps)} tok/s` : `${m.tps.toFixed(1)} tok/s`);
-  }
-  if (full && m.usage) return [parts.join(" · "), usageDetails(m.usage)].filter(Boolean).join("\n");
-  if (m.completion_tokens && m.completion_tokens > 0) {
-    parts.push(
-      m.completion_tokens >= 1000
-        ? `${(m.completion_tokens / 1000).toFixed(1)}k tokens`
-        : `${m.completion_tokens} tokens`,
-    );
-  }
-  return parts.join(" · ");
+  return [parts.join(" · "), messageUsageDetails(m, locale() === "en")].filter(Boolean).join("\n");
 }
 
 function hasMarkdownSyntax(text: string): boolean {
   if (text.includes("\n")) return true;
   return /[*_`~#[\]|>]/.test(text);
-}
-
-function messageMood(msg: Message): BotMood {
-  if (msg.error || msg.status === "error") return "error";
-  if ((msg.status === "waiting" || msg.status === "streaming") && !msg.content) return "thinking";
-  if (msg.status === "streaming" && Boolean(msg.content)) return "speaking";
-  return "idle";
 }
 
 export function App() {
@@ -468,16 +450,7 @@ export function App() {
     return rooms().filter((r) => r.parent_id === rm.id || rm.linked_room_ids?.includes(r.id));
   });
   const timeline = computed(() => chatTimeline(activeMessages(), sourceMessage() || highlighted(), activeRoom()));
-  const memberLiveMood = (memberId: string): BotMood => {
-    const list = activeMessages();
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      if (m.author_kind === "bot" && m.member_id === memberId) {
-        return messageMood(m);
-      }
-    }
-    return "idle";
-  };
+  const memberLiveMood = (id: string) => memberMood(id, activeMessages(), activeRoom());
   const existingAgentIds = computed(() => {
     const rm = activeRoom();
     return rm ? rm.members.map((m) => m.agent_id || m.id) : [];
@@ -557,14 +530,27 @@ export function App() {
     };
   });
 
+  const throughput = signal(0);
+  const throughputHint = () => throughput() > 0
+    ? local("全部机器人 · 近 3 秒合计", "All agents · Last 3 seconds") + " ≈" + throughput().toFixed(1) + " tok/s"
+    : word("inbox");
+
   // A single subscription owns the sidebar and the selected room's history.
   effect(() => {
     if (!connected()) return;
+    let expire: ReturnType<typeof setTimeout> | undefined;
     const id = subscribedRoom();
     const extras = auxRooms().split(",").filter(Boolean);
     const frames = transcriptFrames((event) => {
       if (subscribedRoom() !== id) return;
-      if (event.type === "observer_changed") {
+      if (event.type === "output_rate") {
+        const age = Math.max(0, Date.now() - event.output_at_ms);
+        if (age < 3000 && Number.isFinite(event.output_tps) && event.output_tps > 0) {
+          clearTimeout(expire);
+          throughput.set(event.output_tps);
+          expire = setTimeout(() => throughput.set(0), 3000 - age);
+        }
+      } else if (event.type === "observer_changed") {
         void notes.refresh(event.room_id);
       } else if (event.type === "storage_changed") {
         storage.set(event.storage ?? "");
@@ -624,6 +610,8 @@ export function App() {
       }
     });
     return () => {
+      clearTimeout(expire);
+      throughput.set(0);
       frames.discard();
       stop();
     };
@@ -1469,6 +1457,8 @@ export function App() {
             <View
               role="button"
               accessibilityLabel={word("inbox")}
+              tooltip={hint(throughputHint)}
+              accessibilityDescription={throughputHint()}
               onPress={showInbox}
               style={continuousSurface(10)}
               class={`flex-row items-center justify-between h-[34px] px-2.5 ${
@@ -1817,7 +1807,7 @@ export function App() {
                       style={continuousSurface(12)}
                       class={`p-0.5 border ${target() === m().id ? "border-foreground/65 bg-accent" : "border-transparent hover:bg-muted active:bg-accent"}`}>
                       <Avatar color={() => m().avatar_color} glyph={() => m().avatar_glyph}
-                        seedHint={() => m().alias} mood={() => memberLiveMood(m().id)} size={compact() ? 26 : 32} />
+                        seedHint={() => m().alias} interactive mood={() => memberLiveMood(m().id)} size={compact() ? 26 : 32} />
                     </View>
                   )}
                 </Each>
@@ -1899,7 +1889,7 @@ export function App() {
                     {(activeRoom()?.members ?? []).slice(0, 5).map((m) => (
                       <View role="button" accessibilityLabel={word("chatWith")+" "+m.alias}
                         onPress={()=>chooseMember(m.id)} class="rounded-2xl p-1 active:bg-muted">
-                        <Avatar color={m.avatar_color} glyph={m.avatar_glyph} seedHint={m.alias} size={48} />
+                        <Avatar color={m.avatar_color} glyph={m.avatar_glyph} seedHint={m.alias} size={48} interactive />
                       </View>
                     ))}
                   </View>
@@ -1981,13 +1971,7 @@ export function App() {
                   ) : (
                     <View class="flex-row items-start gap-3">
                       <View class="pt-0.5">
-                        <Avatar
-                          color={() => msg().avatar_color}
-                          glyph={() => msg().avatar_glyph}
-                          seedHint={() => msg().author_name}
-                          mood={() => messageMood(msg())}
-                          size={36}
-                        />
+                        <ReplyAvatar message={msg} room={activeRoom} size={36} />
                       </View>
                       <View class="flex-1 min-w-0 items-start gap-1.5">
                         <View class="flex-row items-center gap-2">
@@ -2005,11 +1989,7 @@ export function App() {
                         <View class="self-stretch min-w-0 gap-2">
                           {(shape.status() === "waiting" || shape.status() === "streaming") &&
                           !shape.content() ? (
-                            <PendingPill
-                              stage={() => msg().stage || tr().waitingDefault}
-                              createdAt={() => msg().created_at}
-                              tokens={() => msg().completion_tokens}
-                            />
+                            <PendingPill message={msg} />
                           ) : null}
 
                           <ToolTrail
@@ -2074,14 +2054,14 @@ export function App() {
                         {shape.status() === "done" || (msg().error && msg().run_id) ? (
                           <View class="flex-row items-center gap-2 pt-0.5">
                             <CopyButton text={() => msg().content} />
-                            {formatMessageFooter(msg(), locale() === "en") || formatMeta(msg()) ? (
+                            {formatMessageFooter(msg(), locale() === "en", compact()) || formatMeta(msg()) ? (
                               <View
                                 tooltip={hint(formatMeta(msg(), true))}
                                 accessibilityLabel={formatMeta(msg(), true)}
                                 class="shrink min-w-0 py-1"
                               >
                                 <Text class="text-xs font-mono text-muted-foreground/85 line-clamp-1">
-                                  {formatMessageFooter(msg(), locale() === "en") || formatMeta(msg())}
+                                  {formatMessageFooter(msg(), locale() === "en", compact()) || formatMeta(msg())}
                                 </Text>
                               </View>
                             ) : null}

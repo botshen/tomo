@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"tomo.dev/core/internal/drafts"
@@ -21,19 +22,21 @@ const maxReviewChars = 8000
 // Each phase gets a fresh room and tool grant. A verdict is about one
 // candidate, not about an agent. No profile gets a permanent reviewer role.
 type verification struct {
-	Subject   string
-	Author    string
-	Reviewer  string
-	Title     string
-	Criteria  string
-	Candidate string
-	Basis     string
-	WorkDir   string
-	Revisions int
-	Round     int
-	Edit      bool
-	Phase     string
-	Feedback  string
+	Subject       string
+	Author        string
+	Reviewer      string
+	Title         string
+	Criteria      string
+	Candidate     string
+	Basis         string
+	WorkDir       string
+	Revisions     int
+	Round         int
+	Edit          bool
+	Phase             string
+	Feedback          string
+	PreviousProof     string
+	ExplicitRevisions bool `json:"explicit_revisions,omitempty"`
 }
 
 // hadExecutableWorkLocked reports whether the subject run (or any child in its
@@ -86,41 +89,12 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 		if e.check == nil || r.Phase != "review" || e.report != nil || in.RunID != "" || in.Member != "" || in.Title != "" || in.Criteria != "" || in.Revisions != nil || in.Edit || in.Basis != "" {
 			return nil, ErrDenied
 		}
-		if in.Summary == "" || !slices.Contains([]string{"pass", "revise", "blocked"}, in.Verdict) || len(in.Evidence) > 6 || (in.Verdict != "blocked" && len(in.Evidence) == 0) {
-			return nil, fmt.Errorf("%w: provide a summary and 1-6 concrete citations for pass or revise", ErrInvalid)
+		var jobs []model.TerminalJob
+		if subject := s.runs[e.check.Subject]; subject != nil {
+			jobs = subject.Jobs
 		}
-		if e.check.Basis == "job" && in.Verdict == "pass" {
-			subject := s.runs[e.check.Subject]
-			if subject == nil || slices.ContainsFunc(subject.Jobs, func(job model.TerminalJob) bool {
-				return job.Status != "done" || job.ExitCode != 0
-			}) {
-				return nil, fmt.Errorf("%w: the job set includes unsuccessful or incomplete commands", ErrInvalid)
-			}
-		}
-		for i, proof := range in.Evidence {
-			n := utf8.RuneCountInString(strings.TrimSpace(proof.Contains))
-			if slices.Contains(in.Evidence[:i], proof) || n > 200 || strings.ContainsAny(proof.Contains, "\r\n\x00") {
-				return nil, ErrInvalid
-			}
-			switch e.check.Basis {
-			case "source":
-				if proof.Path == "" || len(proof.Path) > 400 || strings.ContainsAny(proof.Path, "\r\n\x00") || proof.Line <= 0 || proof.JobID != "" || n < 3 {
-					return nil, fmt.Errorf("%w: cite path, line and a literal fragment from that line", ErrInvalid)
-				}
-			case "answer":
-				if proof.Path != "" || proof.Line != 0 || proof.JobID != "" || n < 3 || !strings.Contains(e.check.Candidate, proof.Contains) {
-					return nil, fmt.Errorf("%w: quote the candidate literally", ErrInvalid)
-				}
-			case "job":
-				subject := s.runs[e.check.Subject]
-				if subject == nil || proof.JobID == "" || proof.Path != "" || proof.Line != 0 || proof.Contains != "" || !slices.ContainsFunc(subject.Jobs, func(j model.TerminalJob) bool {
-					return j.ID == proof.JobID && (j.Status == "done" && j.ExitCode == 0 || j.Status == "error" && in.Verdict != "pass")
-				}) {
-					return nil, fmt.Errorf("%w: job outcome does not support this verdict", ErrInvalid)
-				}
-			default:
-				return nil, ErrInvalid
-			}
+		if err := ValidateVerifyReport(e.check.Basis, in.Verdict, in.Summary, e.check.Candidate, in.Evidence, jobs); err != nil {
+			return nil, err
 		}
 		e.report = &in
 		return map[string]any{"recorded": true, "next": "Yield now. Tomo checks the cited evidence before accepting the report."}, nil
@@ -180,28 +154,16 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("%w: candidate exceeds %d characters; submit a focused summary as its own subject", ErrInvalid, maxReviewChars)
 	}
 	hadWork := s.hadExecutableWorkLocked(subject)
-	basis := in.Basis
-	if basis == "" {
-		switch {
-		case hadWork && targetDir != "":
-			basis = "source"
-		case hadWork && len(subject.Jobs) > 0:
-			basis = "job"
-		default:
-			basis = "answer"
-		}
+	basis, err := SelectVerifyBasis(hadWork, targetDir, len(subject.Jobs), in.Basis)
+	if err != nil {
+		return nil, err
 	}
-	if !slices.Contains([]string{"answer", "source", "job"}, basis) || basis == "source" && targetDir == "" || basis == "job" && len(subject.Jobs) == 0 {
-		return nil, ErrInvalid
-	}
-	if basis == "answer" && hadWork && (targetDir != "" || len(subject.Jobs) > 0) {
-		return nil, fmt.Errorf("%w: delegated or executed work cannot be self-attested with basis=answer; use basis=source or basis=job", ErrDenied)
-	}
-	revisions := 1
+	limit := preset(s.runs[r.RootID].BudgetProfile).rounds - 1
+	revisions := limit
 	if in.Revisions != nil {
 		revisions = *in.Revisions
 	}
-	if revisions < 0 || revisions > 2 {
+	if revisions < 0 || revisions > limit {
 		return nil, ErrInvalid
 	}
 	if in.Edit && (basis == "job" || !rm.SharedTools || subject.AnalysisOnly || r.AnalysisOnly || s.rooms[subject.RoomID].CopyBase != "" || revisions == 0) {
@@ -218,11 +180,13 @@ func (s *Service) verifyLocked(e *execution, raw json.RawMessage) (any, error) {
 		Phase: "review", Subject: subject.ID, Author: authorID, Reviewer: reviewer.ID,
 		Title: truncateRunes(title, 32), Criteria: in.Criteria, Candidate: candidate,
 		Basis: basis, WorkDir: targetDir, Revisions: revisions, Round: 1, Edit: in.Edit,
+		ExplicitRevisions: in.Revisions != nil,
 	}
 	task, err := s.sendPhaseLocked(e, flow)
 	if err != nil {
 		return nil, err
 	}
+	r.AutoResume = true
 	return map[string]any{"review": task, "next": "Yield now. Independent review, any allowed revisions and rechecks will return to this task."}, nil
 }
 
@@ -288,6 +252,11 @@ func reviewEvidence(proofs []model.Evidence) string {
 	return b.String()
 }
 
+func stopReview(r *model.Run, why string) {
+	r.Issue, r.Verdict, r.Status, r.Error = "review_stopped", "blocked", model.RunError, why
+	milestone(r, "blocked", "review_stopped")
+}
+
 func (s *Service) nextPhaseLocked(e, parent *execution) {
 	r := e.run
 	if e.check == nil || parent == nil || parent.stopping || parent.ctx.Err() != nil || r.Status != model.RunDone {
@@ -296,7 +265,13 @@ func (s *Service) nextPhaseLocked(e, parent *execution) {
 	flow := *e.check
 	switch {
 	case r.Phase == "review" && r.Verdict == "revise" && flow.Round <= flow.Revisions:
-		flow.Feedback = r.Finding + reviewEvidence(r.Evidence)
+		feedback := r.Finding + reviewEvidence(r.Evidence)
+		if flow.Round > 1 && feedback == flow.Feedback {
+			stopReview(r, "复核未通过，连续两轮发现相同问题，已停止自动返修。")
+			return
+		}
+		flow.PreviousProof = r.ProofSum
+		flow.Feedback = feedback
 		flow.Phase = "revision"
 	case r.Phase == "revision":
 		if utf8.RuneCountInString(r.Result) > maxReviewChars {
@@ -305,10 +280,22 @@ func (s *Service) nextPhaseLocked(e, parent *execution) {
 			milestone(r, "blocked", "review_stopped")
 			return
 		}
+		if (flow.Basis == "answer" && strings.TrimSpace(flow.Candidate) == strings.TrimSpace(r.Result)) || (flow.Basis == "source" && flow.PreviousProof != "" && r.ProofSum == flow.PreviousProof) {
+			stopReview(r, "修订后复核对象没有变化，已停止重复复核。")
+			return
+		}
 		flow.Candidate = r.Result
 		flow.Round++
 		flow.Phase = "review"
 	default:
+		return
+	}
+	root := s.runs[parent.run.RootID]
+	if root == nil {
+		root = parent.run
+	}
+	if s.stopLossReasonLocked(root) != "" || root.Used >= root.Budget {
+		parent.pendingPhases = append(parent.pendingPhases, pendingVerification{FromID: r.ID, Flow: flow})
 		return
 	}
 	next, err := s.sendPhaseLocked(parent, flow)
@@ -339,6 +326,7 @@ func (s *Service) checkedRun(ctx context.Context, req runtime.Request, msg model
 	// A late provider callback must not alter an already captured verdict.
 	s.mu.Lock()
 	var refs []model.Evidence
+	revisionDir := ""
 	if e := s.live[msg.RunID]; e != nil && e.run.MessageID == msg.ID {
 		e.sealed, e.grant = true, ""
 		if err == nil && e.run.Phase == "" && len(e.calls) == 0 && len(e.wave) == 0 && len(e.run.Jobs) == e.jobStart && e.run.Question == "" &&
@@ -347,11 +335,24 @@ func (s *Service) checkedRun(ctx context.Context, req runtime.Request, msg model
 				err = errors.New(runtime.IssueText("empty"))
 			}
 		}
+		if e.check != nil && e.check.Phase == "revision" && e.check.Basis == "source" && e.check.PreviousProof != "" {
+			revisionDir = e.check.WorkDir
+		}
 		if e.report != nil {
 			refs = slices.Clone(e.report.Evidence)
 		}
 	}
 	s.mu.Unlock()
+	if revisionDir != "" && ctx.Err() == nil && err == nil {
+		if proof, problem := drafts.Measure(ctx, revisionDir, nil); problem == nil {
+			s.mu.Lock()
+			if e := s.live[msg.RunID]; e != nil && e.run.MessageID == msg.ID {
+				e.run.ProofSum = proof.Hex()
+				e.run.ProofHead = proof.Head
+			}
+			s.mu.Unlock()
+		}
+	}
 	if !source || ctx.Err() != nil || err != nil {
 		return result, err
 	}
@@ -369,11 +370,16 @@ func (s *Service) checkedRun(ctx context.Context, req runtime.Request, msg model
 		e.run.ProofHead = after.Head
 		e.run.ProofSum = after.Hex()
 		e.run.ProofStale = false
+		s.markRunDirtyLocked(e.run.ID)
 		if e.report != nil && e.report.Verdict == "pass" && e.check != nil {
 			if subject := s.runs[e.check.Subject]; subject != nil {
 				subject.ProofHead = after.Head
 				subject.ProofSum = after.Hex()
 				subject.ProofStale = false
+				if subject.Status.Terminal() {
+					subject.HostOutcome = adjudicateOutcome(subject, s.repairsLocked())
+				}
+				s.markRunDirtyLocked(subject.ID)
 			}
 		}
 	}
@@ -397,19 +403,55 @@ func (s *Service) VerifyFreshness(ctx context.Context, runID string) (bool, erro
 		return true, nil
 	}
 	current, err := drafts.Measure(ctx, dir, nil)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true, err
+	}
 	fresh := err == nil && current.Head == head && current.Hex() == sum
 	if !fresh {
 		s.mu.Lock()
-		if cur := s.runs[runID]; cur != nil && cur.ProofSum == sum {
+		if cur := s.runs[runID]; cur != nil && cur.ProofHead == head && cur.ProofSum == sum && cmp.Or(cur.ProjectDir, s.rooms[cur.RoomID].WorkDir) == dir {
 			cur.ProofStale = true
 			if cur.Status.Terminal() {
 				cur.HostOutcome = adjudicateOutcome(cur, s.repairsLocked())
 			}
+			s.markRunDirtyLocked(cur.ID)
 			s.saveLocked()
 		}
 		s.mu.Unlock()
 	}
 	return fresh, nil
+}
+
+// refreshFreshness re-validates pinned source proofs on read paths without
+// holding Service.mu during disk/Git measurement.
+func (s *Service) refreshFreshness(runIDs ...string) {
+	if len(runIDs) == 0 {
+		return
+	}
+	s.mu.RLock()
+	var check []string
+	for _, id := range runIDs {
+		r := s.runs[id]
+		if r == nil || r.ProofSum == "" || r.ProofStale {
+			continue
+		}
+		check = append(check, id)
+		if len(check) >= 16 {
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if len(check) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, id := range check {
+		if ctx.Err() != nil {
+			return
+		}
+		_, _ = s.VerifyFreshness(ctx, id)
+	}
 }
 
 var errCitation = errors.New("引用的文件、行号与原文不符，不能通过复核。")

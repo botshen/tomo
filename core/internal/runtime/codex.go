@@ -52,6 +52,7 @@ type codexThreadState struct {
 	snapshot      promptSnapshot
 	hadQuotes     bool
 	total         tokenCounts
+	reasoning     *int
 	collaboration bool
 	terminal      bool
 	threadID      string
@@ -66,21 +67,21 @@ type codexMessage struct {
 }
 
 type codexTurnState struct {
-	total        tokenCounts
-	meter        usageMeter
-	seenItems    map[string]bool
-	messages     []*codexMessage
-	team         *Team
-	restricted   bool
-	turnID       string
-	ready        chan struct{}
-	completed    bool
-	mu           sync.Mutex
-	emit         func(Chunk)
-	estTokens    int
-	realTokens   int
-	firstTokenAt time.Time
-	done         chan error
+	total      tokenCounts
+	reasoning  *int
+	meter      usageMeter
+	seenItems  map[string]bool
+	messages   []*codexMessage
+	team       *Team
+	restricted bool
+	turnID     string
+	ready      chan struct{}
+	completed  bool
+	mu         sync.Mutex
+	emit       func(Chunk)
+	estimate   outputCounter
+	realTokens int
+	done       chan error
 }
 
 func newCodexAppClient() *codexAppClient {
@@ -196,7 +197,7 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 		if err := json.Unmarshal(raw, &resp); err != nil || resp.Thread.ID == "" {
 			return Result{}, SetupError(errors.New("Codex 未返回有效的 thread ID"))
 		}
-		th = &codexThreadState{rules: rules, total: tokenCounts{Input: counter(0), Output: counter(0), Read: counter(0), Write: counter(0)},
+		th = &codexThreadState{rules: rules, reasoning: counter(0), total: tokenCounts{Input: counter(0), Output: counter(0), Read: counter(0), Write: counter(0)},
 			threadID: resp.Thread.ID, collaboration: req.Team != nil, terminal: withTerminal,
 			cwd: dir, sandbox: sandbox,
 		}
@@ -207,8 +208,9 @@ func (c *codexAppClient) RunTurn(ctx context.Context, req Request, emit func(Chu
 
 	turn := &codexTurnState{
 		team: req.Team, restricted: sandbox != "danger-full-access", ready: make(chan struct{}),
-		emit: emit,
-		done: make(chan error, 1),
+		estimate: newOutputCounter(req.Member),
+		emit:     emit,
+		done:     make(chan error, 1),
 	}
 	c.turnsMu.Lock()
 	if c.turns[th.threadID] != nil {
@@ -319,9 +321,10 @@ loop:
 	turn.mu.Lock()
 	turn.meter.bytes = promptBytes
 	turn.meter.counts = turn.total.since(th.total)
-	usage := turn.meter.usage()
+	turn.meter.reasoning = difference(turn.reasoning, th.reasoning)
 	th.total = turn.total
-	if turnErr == nil && usage.Compactions == nil {
+	th.reasoning = turn.reasoning
+	if turnErr == nil && turn.meter.compactions == nil {
 		parts.rules = ""
 		th.snapshot = parts.snapshot()
 		th.hadQuotes = parts.quotes != ""
@@ -330,15 +333,16 @@ loop:
 		th.hadQuotes = true
 		th.lastMsgID = ""
 	}
-	tokens := max(turn.realTokens, turn.estTokens)
-	genStart := turn.firstTokenAt
-	turn.mu.Unlock()
-	if genStart.IsZero() {
-		genStart = start
+	tokens := turn.estimate.count()
+	if tokens == 0 && turn.meter.tools == nil {
+		// "last" describes one invocation, never the entire thread.
+		tokens = turn.realTokens
 	}
-	res := finishMetrics(genStart, tokens)
-	res.Usage = usage
-	res.ElapsedMS = max(time.Since(start).Milliseconds(), 1)
+	if turnErr == nil && turn.meter.tools == nil && (turn.meter.reasoning == nil || *turn.meter.reasoning == 0) {
+		turn.estimate.learn(turn.meter.counts.Output)
+	}
+	res := turn.meter.finish(finishMetrics(start, tokens))
+	turn.mu.Unlock()
 	return res, turnErr
 }
 
@@ -497,10 +501,7 @@ func (turn *codexTurnState) messageEvent(method, id, phase, text string) {
 	var ch Chunk
 	switch method {
 	case "item/agentMessage/delta":
-		if turn.firstTokenAt.IsZero() {
-			turn.firstTokenAt = time.Now()
-		}
-		turn.estTokens += max(1, len([]rune(text))/2)
+		turn.estimate.add(text)
 		sep := ""
 		if item.Text.Len() == 0 {
 			for _, prev := range turn.messages[:index] {
@@ -518,9 +519,13 @@ func (turn *codexTurnState) messageEvent(method, id, phase, text string) {
 			ch.TextDelta = sep + text
 			ch.Stage = "回复中…"
 		}
-		ch.CompletionTokens = turn.estTokens
+		ch.CompletionTokens = turn.estimate.count()
 	case "item/completed":
 		if text != "" {
+			if item.Text.Len() == 0 {
+				turn.estimate.add(text)
+				ch.CompletionTokens = turn.estimate.count()
+			}
 			item.Text.Reset()
 			item.Text.WriteString(text)
 		}
@@ -700,7 +705,11 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		}
 		if json.Unmarshal(paramsRaw, &p) == nil && p.Delta != "" {
 			if turn := c.getTurn(p.ThreadID); turn != nil {
-				turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: p.Delta})
+				turn.mu.Lock()
+				turn.estimate.add(p.Delta)
+				tokens := turn.estimate.count()
+				turn.mu.Unlock()
+				turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: p.Delta, CompletionTokens: tokens})
 			}
 		}
 
@@ -730,8 +739,11 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		var p struct {
 			ThreadID   string `json:"threadId"`
 			TokenUsage *struct {
-				Total tokenCounts `json:"total"`
-				Last  *struct {
+				Total struct {
+					tokenCounts
+					Reasoning *int `json:"reasoningOutputTokens"`
+				} `json:"total"`
+				Last *struct {
 					OutputTokens int `json:"outputTokens"`
 				} `json:"last"`
 			} `json:"tokenUsage"`
@@ -739,7 +751,8 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		if json.Unmarshal(paramsRaw, &p) == nil && p.TokenUsage != nil {
 			if turn := c.getTurn(p.ThreadID); turn != nil {
 				turn.mu.Lock()
-				turn.total = p.TokenUsage.Total
+				turn.total = p.TokenUsage.Total.tokenCounts
+				turn.reasoning = p.TokenUsage.Total.Reasoning
 				if p.TokenUsage.Last != nil && p.TokenUsage.Last.OutputTokens > 0 {
 					turn.realTokens = p.TokenUsage.Last.OutputTokens
 				}

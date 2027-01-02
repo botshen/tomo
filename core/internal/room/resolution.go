@@ -148,6 +148,9 @@ func (idx *repairIndex) badges(r *model.Run) (string, int) {
 func (idx *repairIndex) snapshot(r *model.Run) model.Run {
 	out := cloneRun(r)
 	out.Resolution, out.Failures = idx.badges(r)
+	if out.Status.Terminal() {
+		out.HostOutcome = adjudicateOutcome(r, idx)
+	}
 	return out
 }
 

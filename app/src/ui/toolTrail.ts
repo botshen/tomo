@@ -204,22 +204,42 @@ export function describeLiveActivity(
   return { kind: "connecting", label: formatStage(stage), since: msg.created_at };
 }
 
-/**
- * Formats live token throughput during streaming (e.g. "1.2k tok · 38.4 tok/s")
- * so users can immediately tell whether a model is actively generating or hung.
- */
-export function formatLiveMetrics(tokens?: number, elapsedMs?: number): string {
-  if (!tokens || tokens <= 0) return "";
-  const count = tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k tok` : `${tokens} tok`;
-  if (!elapsedMs || elapsedMs < 1000) return count;
-  const tps = (tokens * 1000) / elapsedMs;
-  if (!Number.isFinite(tps) || tps < 0.1) return count;
-  return `${count} · ${tps.toFixed(1)} tok/s`;
+type LiveOutput = Pick<Message, "completion_tokens" | "live_tps" | "live_at_ms">;
+type FinalOutput = Pick<Message, "elapsed_ms" | "completion_tokens" | "usage" | "tps">;
+
+// The backend samples before coalescing events. Never reconstruct a live
+// speed from the age of a message or a delayed parent-card snapshot.
+export function formatLiveMetrics(m: LiveOutput, now: number, paused = false): string {
+  const tokens = m.completion_tokens ?? 0;
+  if (!Number.isFinite(tokens) || tokens <= 0) return "";
+  const count = "≈" + compactTokenNum(tokens) + " tok";
+  const speed = m.live_tps ?? 0;
+  const age = now - (m.live_at_ms ?? 0);
+  if (paused || !m.live_at_ms || age < -1000 || age >= 3000 || !Number.isFinite(speed) || speed < 0.1 || speed > 10000) return count;
+  return `${count} · ≈${speed.toFixed(1)} tok/s`;
+}
+
+// Pre-upgrade tps values may use a different count or clock. Always derive
+// the average from the same output and elapsed time as the visible footer.
+export function formatFinalOutput(m: FinalOutput, english: boolean, explain = false): string {
+  const reported = m.usage?.output_tokens;
+  const exact = reported != null && Number.isFinite(reported) && reported >= 0;
+  const tokens = exact ? reported : m.completion_tokens ?? 0;
+  if (!Number.isFinite(tokens) || tokens < 0 || (!exact && tokens === 0)) return "";
+  const prefix = exact ? "" : "≈";
+  const count = prefix + compactTokenNum(tokens) + " tok";
+  const ms = m.elapsed_ms ?? 0;
+  if (ms < 100 || tokens === 0) return count;
+  const speed = (tokens * 1000) / ms;
+  if (!Number.isFinite(speed) || speed < 0.1) return count;
+  const pace = speed >= 100 ? Math.round(speed) : speed.toFixed(1);
+  const note = explain ? (english ? " · includes waits and tools" : " · 含首包等待和工具调用") : "";
+  return `${count} · ${english ? "avg" : "均速"} ${prefix}${pace} tok/s${note}`;
 }
 
 /**
  * Compact elapsed timer ("68s", "1m12s") and live overview line
- * ("工具 56 次 · 已查看 api.ts · 13.2k tok · 191.9 tok/s") for a child
+ * ("≈13.2k tok · ≈191.9 tok/s · 工具 56 次 · 已查看 api.ts") for a child
  * assignment row in CollaborationCard.
  */
 export function formatTaskCardTelemetry(
@@ -231,6 +251,9 @@ export function formatTaskCardTelemetry(
     | "task_tool_calls"
     | "task_overview"
     | "completion_tokens"
+    | "usage"
+    | "live_tps"
+    | "live_at_ms"
     | "elapsed_ms"
     | "tps"
   >,
@@ -238,44 +261,27 @@ export function formatTaskCardTelemetry(
   english: boolean,
 ): { elapsed: string; summary: string } {
   const working = msg.subthread_status === "working";
-  let elapsedMs = 0;
   let elapsed = "";
   if (working) {
     const start = Date.parse(msg.task_started_at ?? msg.created_at ?? "");
     if (Number.isFinite(start)) {
-      elapsedMs = Math.max(0, now - start);
-      const secs = Math.floor(elapsedMs / 1000);
+      const secs = Math.floor(Math.max(0, now - start) / 1000);
       if (secs >= 1) {
         elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
       }
     }
   } else if (msg.elapsed_ms && msg.elapsed_ms > 0) {
-    elapsedMs = msg.elapsed_ms;
     elapsed = formatToolDuration(msg.elapsed_ms);
   }
 
   const parts: string[] = [];
+  const output = working ? formatLiveMetrics(msg, now) : formatFinalOutput(msg, english);
+  if (output) parts.push(output);
   if (msg.task_tool_calls && msg.task_tool_calls > 0) {
     parts.push(english ? `${msg.task_tool_calls} tools` : `工具 ${msg.task_tool_calls} 次`);
   }
   if (working && msg.task_overview) {
     parts.push(msg.task_overview);
-  }
-  if (working) {
-    const live = formatLiveMetrics(msg.completion_tokens, elapsedMs);
-    if (live) parts.push(live);
-  } else if (msg.completion_tokens && msg.completion_tokens > 0) {
-    const count =
-      msg.completion_tokens >= 1000
-        ? `${(msg.completion_tokens / 1000).toFixed(1)}k tok`
-        : `${msg.completion_tokens} tok`;
-    if (msg.tps && msg.tps >= 0.1) {
-      parts.push(`${count} · ${msg.tps.toFixed(1)} tok/s`);
-    } else if (elapsedMs >= 1000) {
-      parts.push(formatLiveMetrics(msg.completion_tokens, elapsedMs));
-    } else {
-      parts.push(count);
-    }
   }
   return { elapsed, summary: parts.join(" · ") };
 }
@@ -292,29 +298,17 @@ function compactTokenNum(n: number): string {
  * after a reply finishes (full diagnostics stay in the hover tooltip).
  */
 export function formatMessageFooter(
-  m: Pick<Message, "elapsed_ms" | "tps" | "completion_tokens" | "usage">,
+  m: FinalOutput,
   english: boolean,
+  compact = false,
 ): string {
   const parts: string[] = [];
   if (m.elapsed_ms && m.elapsed_ms > 0) {
     parts.push(formatToolDuration(m.elapsed_ms));
   }
-  const outTokens =
-    m.usage?.output_tokens && m.usage.output_tokens > 0
-      ? m.usage.output_tokens
-      : m.completion_tokens && m.completion_tokens > 0
-        ? m.completion_tokens
-        : 0;
-  if (outTokens > 0) {
-    parts.push(`${compactTokenNum(outTokens)} tok`);
-  }
-  let speed = m.tps && m.tps >= 0.1 ? m.tps : 0;
-  if (!speed && outTokens > 0 && m.elapsed_ms && m.elapsed_ms >= 1000) {
-    speed = (outTokens * 1000) / m.elapsed_ms;
-  }
-  if (speed >= 0.1) {
-    parts.push(speed >= 100 ? `${Math.round(speed)} tok/s` : `${speed.toFixed(1)} tok/s`);
-  }
+  const output = formatFinalOutput(m, english);
+  if (output) parts.push(output);
+  if (compact && output) return parts.join(" · ");
   const cacheRead = m.usage?.cache_read_tokens ?? 0;
   if (cacheRead > 0) {
     parts.push((english ? "cache " : "缓存 ") + compactTokenNum(cacheRead));

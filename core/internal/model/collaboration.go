@@ -34,6 +34,9 @@ type RunSummary struct {
 	HostOutcome   string     `json:"host_outcome,omitempty"`
 	TokensUsed    int        `json:"tokens_used,omitempty"`
 	ElapsedMS     int64      `json:"elapsed_ms,omitempty"`
+	BudgetReason  string     `json:"budget_reason,omitempty"`
+	BudgetChoice  string     `json:"budget_choice,omitempty"`
+	BudgetProfile string     `json:"budget_profile,omitempty"`
 	BudgetPaused  bool       `json:"budget_paused,omitempty"`
 	Progress      string     `json:"progress,omitempty"`
 	Activity      string     `json:"activity,omitempty"`
@@ -122,28 +125,35 @@ type Run struct {
 	// CorrectionIDs retain the order of the user's updates across providers.
 	CorrectionIDs []string `json:"correction_ids,omitempty"`
 	RunSummary
-	Goal            string        `json:"goal"`
-	Unanswered      string        `json:"unanswered,omitempty"`
-	ExternalAction  bool          `json:"external_action,omitempty"`
-	ResumedFrom     string        `json:"resumed_from,omitempty"`
-	FollowsID       string        `json:"follows_id,omitempty"`
-	InputID         string        `json:"input_id,omitempty"`
-	MessageID       string        `json:"message_id,omitempty"`
-	Children        []string      `json:"children,omitempty"`
-	Jobs            []TerminalJob `json:"jobs,omitempty"`
-	AwaitingMessage string        `json:"awaiting_message,omitempty"`
-	Dependencies    []string      `json:"dependencies,omitempty"`
-	Review          bool          `json:"review,omitempty"`
-	Depth           int           `json:"depth"`
-	Used            int           `json:"used,omitempty"`
-	Budget          int           `json:"budget"`
-	TokenLimit      int           `json:"token_limit,omitempty"`
-	DurationLimitMS int64         `json:"duration_limit_ms,omitempty"`
-	Result          string        `json:"result,omitempty"`
-	Error           string        `json:"error,omitempty"`
-	CreatedAt       time.Time     `json:"created_at"`
-	UpdatedAt       time.Time     `json:"updated_at"`
-	FinishedAt      *time.Time    `json:"finished_at,omitempty"`
+	Goal             string        `json:"goal"`
+	Unanswered       string        `json:"unanswered,omitempty"`
+	ExternalAction   bool          `json:"external_action,omitempty"`
+	ResumedFrom      string        `json:"resumed_from,omitempty"`
+	FollowsID        string        `json:"follows_id,omitempty"`
+	InputID          string        `json:"input_id,omitempty"`
+	MessageID        string        `json:"message_id,omitempty"`
+	Children         []string      `json:"children,omitempty"`
+	Jobs             []TerminalJob `json:"jobs,omitempty"`
+	AwaitingMessage  string        `json:"awaiting_message,omitempty"`
+	Dependencies     []string      `json:"dependencies,omitempty"`
+	Review           bool          `json:"review,omitempty"`
+	Depth            int           `json:"depth"`
+	Used             int           `json:"used,omitempty"`
+	Budget           int           `json:"budget"`
+	InputTokens      int           `json:"input_tokens,omitempty"`
+	OutputTokens     int           `json:"output_tokens,omitempty"`
+	CacheReadTokens  int           `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int           `json:"cache_write_tokens,omitempty"`
+	EstimatedUSD     float64       `json:"estimated_usd,omitempty"`
+	CostLimitUSD     float64       `json:"cost_limit_usd,omitempty"`
+	Unpriced         bool          `json:"unpriced,omitempty"`
+	TokenLimit       int           `json:"token_limit,omitempty"`
+	DurationLimitMS  int64         `json:"duration_limit_ms,omitempty"`
+	Result           string        `json:"result,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
+	FinishedAt       *time.Time    `json:"finished_at,omitempty"`
 }
 
 // A reference freezes the text visible to the user at the point of delegation.

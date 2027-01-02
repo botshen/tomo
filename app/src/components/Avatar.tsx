@@ -1,5 +1,7 @@
-import { computed, View } from "nsh";
-import type { Room } from "../types";
+import { computed, effect, signal, View } from "nsh";
+import { messageMood } from "../botMood";
+import { clips } from "../ui/botMotion";
+import type { Message, Room } from "../types";
 import { BotAvatar, type BotAvatarProps } from "./BotAvatar";
 
 export type AvatarProps = BotAvatarProps;
@@ -66,4 +68,38 @@ export function RunAvatar(props: {
     <Avatar color={() => member()?.avatar_color} glyph={() => member()?.avatar_glyph}
       seedHint={() => member()?.alias} size={props.size ?? 28} animate={false} />
   ) : null;
+}
+
+// A row can be recycled by the native list. Celebrate only a completion
+// observed on this same, mounted message, never when scrolling into history.
+export function ReplyAvatar(props: {
+  message: () => Message;
+  room: () => Room | undefined;
+  history?: () => string;
+  size: number;
+}) {
+  const id = computed(() => props.message().id);
+  const status = computed(() => props.message().status);
+  const reaction = signal<"happy" | "error" | null>(null);
+  const live = computed(() => !props.history?.() && (status() === "waiting" || status() === "streaming"));
+  let previous = "";
+  effect(() => {
+    const completed = previous === id() && !!previous && !props.history?.();
+    previous = live() ? id() : "";
+    const next = completed && status() === "done" ? "happy" : completed && status() === "error" ? "error" : null;
+    reaction.set(next);
+    if (next) {
+      const timer = setTimeout(() => reaction.set(null), clips[next].duration);
+      return () => clearTimeout(timer);
+    }
+  });
+  const mood = computed(() => {
+    const m = messageMood(props.message(), live() ? props.room() : undefined);
+    return reaction() === "happy" && m === "idle" ? "happy" : m;
+  });
+  return (
+    <Avatar color={() => props.message().avatar_color} glyph={() => props.message().avatar_glyph}
+      seedHint={() => props.message().author_name} mood={mood} size={props.size}
+      animate={props.history?.() ? false : undefined} />
+  );
 }

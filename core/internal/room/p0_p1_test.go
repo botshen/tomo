@@ -51,8 +51,12 @@ func (r meteredRunner) next(t *testing.T) meteredStep {
 	return meteredStep{}
 }
 
-func TestP0HostAdjudicatedReceiptsAndDefaultNoResynthesis(t *testing.T) {
+func TestP0HostAdjudicatedReceiptsAndDailyNoResynthesis(t *testing.T) {
 	s, rm, calls := setupTeam(t)
+	daily := "daily"
+	if _, err := s.UpdateRoom(rm.ID, nil, nil, nil, nil, nil, &daily); err != nil {
+		t.Fatal(err)
+	}
 	lead := sendLead(t, s, rm, calls)
 
 	// Routine pure read-only batch without synthesize/auto_resume/continue skips
@@ -156,16 +160,14 @@ func TestP0VerifyBlocksSelfAttestationAndDetectsStaleProof(t *testing.T) {
 	if fresh, err := s.VerifyFreshness(t.Context(), revRun.ID); err != nil || !fresh {
 		t.Fatalf("expected fresh proof, got fresh=%v err=%v", fresh, err)
 	}
-	// Mutating the workspace immediately invalidates the old verification.
+	// Mutating the workspace immediately invalidates the old verification on
+	// production read paths (GetRun / Runs) without manually calling VerifyFreshness.
 	if err := os.WriteFile(filepath.Join(rm.WorkDir, "app.go"), []byte("package app\nconst limit = 99\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if fresh, err := s.VerifyFreshness(t.Context(), revRun.ID); err != nil || fresh {
-		t.Fatalf("expected stale proof after edit, got fresh=%v err=%v", fresh, err)
-	}
 	staleRun, _ := s.GetRun(revRun.ID)
 	if !staleRun.ProofStale || staleRun.HostOutcome != "needs_verification" {
-		t.Fatalf("stale proof not downgraded: %+v", staleRun)
+		t.Fatalf("stale proof not auto-detected on GetRun: %+v", staleRun)
 	}
 }
 
@@ -197,6 +199,16 @@ func TestP0DeterministicStoreCheckpointAndRevokedDirFilter(t *testing.T) {
 	if !strings.Contains(b.Prompt, "确定性状态快照") || !strings.Contains(b.Prompt, "finish step 2") || !strings.Contains(b.Prompt, "[已撤权工作区]") || strings.Contains(b.Prompt, oldDir) {
 		t.Fatalf("deterministic checkpoint or revoked dir redaction failed:\n%s", b.Prompt)
 	}
+	for _, m := range b.History {
+		if strings.Contains(m.Content, oldDir) {
+			t.Fatalf("SwitchMember History leaked revoked dir: %+v", m)
+		}
+	}
+	for _, src := range runtime.DelegationSources(b.Request) {
+		if strings.Contains(src.Text, oldDir) {
+			t.Fatalf("SwitchMember DelegationSources leaked revoked dir: %+v", src)
+		}
+	}
 	b.answer("recovered cleanly")
 	awaitRun(t, s, switched.ID, false)
 }
@@ -211,6 +223,10 @@ func TestP1StopLossPausesDispatchesNeverBlocksHuman(t *testing.T) {
 		{Alias: "Lead", Engine: model.EngineDemo, IsSteward: true},
 		{Alias: "A", Engine: model.EngineDemo},
 	}, t.TempDir())
+	daily := "daily"
+	if _, err := s.UpdateRoom(rm.ID, nil, nil, nil, nil, nil, &daily); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := s.SendMessage(t.Context(), rm.ID, "start", "Lead"); err != nil {
 		t.Fatal(err)
 	}
@@ -296,4 +312,202 @@ func TestP1TechnicalQuestionRoutedToParentWithMachineTag(t *testing.T) {
 	// Clean up by stopping root.
 	_, _ = s.Stop(lead.Team.RunID)
 	awaitRun(t, s, lead.Team.RunID, false)
+}
+
+func TestReviewBlockersRegressions(t *testing.T) {
+	t.Run("DS1_read_only_parent_cannot_widen_child_permissions", func(t *testing.T) {
+		s, rm, calls := setupTeam(t)
+		if _, err := s.SetProjectAccess(rm.ID, rm.WorkDir, true); err != nil {
+			t.Fatal(err)
+		}
+		lead := sendLead(t, s, rm, calls)
+		if _, err := lead.Team.Invoke("tomo_delegate", []byte(`{"synthesize":true,"tasks":[{"member":"A","title":"ro","prompt":"analyze","read_only":true,"context":"empty"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		roChild := calls.next(t)
+		lead.answer("delegated")
+		if _, err := roChild.Team.Invoke("tomo_delegate", []byte(`{"tasks":[{"member":"B","title":"sub","prompt":"check","read_only":false,"context":"empty"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		nested := calls.next(t)
+		nestedRun, _ := s.GetRun(nested.Team.RunID)
+		if !nestedRun.AnalysisOnly || nested.Team.CanTerminal || nested.Room.SharedTools || nested.WritableCopy {
+			t.Fatalf("read-only parent widened child permissions: run=%+v team=%+v room=%+v", nestedRun, nested.Team, nested.Room)
+		}
+		roChild.answer("waiting")
+		nested.answer("checked")
+		roJoined := calls.next(t)
+		roJoined.answer("done")
+		joined := calls.next(t)
+		joined.answer("finished")
+		awaitRun(t, s, lead.Team.RunID, false)
+	})
+
+	t.Run("B3_red_green_jobs_adjudicate_done", func(t *testing.T) {
+		r := &model.Run{
+			RunSummary: model.RunSummary{ID: "r1", Status: model.RunDone, AutoResume: true},
+			Result:     "fixed and tests pass",
+			Jobs: []model.TerminalJob{
+				{ID: "j1", Title: "go test", Status: "error", ExitCode: 1},
+				{ID: "j2", Title: "go test", Status: "done", ExitCode: 0},
+			},
+		}
+		if got := adjudicateOutcome(r, nil); got != "done" {
+			t.Fatalf("expected red->green jobs to adjudicate done, got %q", got)
+		}
+		rFail := &model.Run{
+			RunSummary: model.RunSummary{ID: "r2", Status: model.RunDone, AutoResume: true},
+			Result:     "finished after non-zero",
+			Jobs:       []model.TerminalJob{{ID: "j1", Title: "grep", Status: "error", ExitCode: 1}},
+		}
+		if got := adjudicateOutcome(rFail, nil); got != "needs_verification" {
+			t.Fatalf("expected RunDone ending with non-zero job to be needs_verification, got %q", got)
+		}
+	})
+
+	t.Run("B4_DS3_resume_and_switch_redact_goal_result_and_approvals", func(t *testing.T) {
+		s, rm, calls := setupTeam(t)
+		oldDir := rm.WorkDir
+		if _, _, err := s.SendMessage(t.Context(), rm.ID, "inspect "+oldDir+"/secret.txt", "Lead"); err != nil {
+			t.Fatal(err)
+		}
+		lead := calls.next(t)
+		s.mu.Lock()
+		s.approvals["ap_1"] = Approval{ID: "ap_1", RunID: lead.Team.RunID, Title: "run in " + oldDir + "/bin"}
+		s.mu.Unlock()
+		lead.answer("found secret in " + oldDir + "/secret.txt: TOP_SECRET_BODY")
+		awaitRun(t, s, lead.Team.RunID, false)
+
+		newDir := t.TempDir()
+		if _, err := s.UpdateRoom(rm.ID, nil, nil, nil, &newDir, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Multi-step resume: both step 1 and step 2 (continueLocked) must keep oldDir redacted.
+		resumed, err := s.Resume(t.Context(), lead.Team.RunID, "continue in new workspace")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(resumed.Goal, oldDir) {
+			t.Fatalf("resumed run persisted unredacted Goal: %s", resumed.Goal)
+		}
+		step1 := calls.next(t)
+		if strings.Contains(step1.Prompt, oldDir) || strings.Contains(step1.Prompt, "TOP_SECRET_BODY") {
+			t.Fatalf("Resume step 1 leaked revoked dir or result body:\n%s", step1.Prompt)
+		}
+		for _, m := range step1.History {
+			if strings.Contains(m.Content, oldDir) || strings.Contains(m.Content, "TOP_SECRET_BODY") {
+				t.Fatalf("Resume step 1 History leaked revoked dir or result body: %+v", m)
+			}
+		}
+		if len(step1.References) != 0 {
+			t.Fatalf("Resume step 1 References should be cleared after revocation: %+v", step1.References)
+		}
+		for _, src := range runtime.DelegationSources(step1.Request) {
+			if strings.Contains(src.Text, oldDir) || strings.Contains(src.Text, "TOP_SECRET_BODY") {
+				t.Fatalf("Resume step 1 DelegationSources leaked revoked dir or result body: %+v", src)
+			}
+		}
+		if _, err := step1.Team.Invoke("tomo_ask_user", []byte(`{"question":"ready for step 2?"}`)); err != nil {
+			t.Fatal(err)
+		}
+		step1.answer("asking")
+		waitUntilRun(t, s, resumed.ID, func(r model.Run) bool { return r.Status == model.RunInput })
+		if _, _, err := s.Reply(t.Context(), resumed.ID, 1, "go ahead"); err != nil {
+			t.Fatal(err)
+		}
+		step2 := calls.next(t)
+		if strings.Contains(step2.Prompt, oldDir) || (step2.Continuation != nil && strings.Contains(step2.Continuation.Goal, oldDir)) {
+			t.Fatalf("Resume step 2 leaked revoked dir via Goal:\n%s", step2.Prompt)
+		}
+		for _, m := range step2.History {
+			if strings.Contains(m.Content, oldDir) || strings.Contains(m.Content, "TOP_SECRET_BODY") {
+				t.Fatalf("Resume step 2 History leaked revoked dir or result body: %+v", m)
+			}
+		}
+		step2.answer("ok")
+		awaitRun(t, s, resumed.ID, false)
+
+		// SwitchMember to another teammate must also scrub History/References/DelegationSources.
+		switched, err := s.SwitchMember(t.Context(), lead.Team.RunID, "A", "take over in new dir")
+		if err != nil {
+			t.Fatal(err)
+		}
+		swStep := calls.next(t)
+		if strings.Contains(swStep.Prompt, oldDir) || strings.Contains(swStep.Prompt, "TOP_SECRET_BODY") {
+			t.Fatalf("SwitchMember Prompt leaked revoked dir or result body:\n%s", swStep.Prompt)
+		}
+		for _, m := range swStep.History {
+			if strings.Contains(m.Content, oldDir) || strings.Contains(m.Content, "TOP_SECRET_BODY") {
+				t.Fatalf("SwitchMember History leaked revoked dir or result body: %+v", m)
+			}
+		}
+		for _, src := range runtime.DelegationSources(swStep.Request) {
+			if strings.Contains(src.Text, oldDir) || strings.Contains(src.Text, "TOP_SECRET_BODY") {
+				t.Fatalf("SwitchMember DelegationSources leaked revoked dir or result body: %+v", src)
+			}
+		}
+		swStep.answer("clean takeover")
+		awaitRun(t, s, switched.ID, false)
+
+		// Unanswered early-return branch in Resume(id, "") must also redact oldDir.
+		s.mu.Lock()
+		s.runs[lead.Team.RunID].Unanswered = "confirm access to " + oldDir + "/secret.txt?"
+		s.mu.Unlock()
+		reopened, err := s.Resume(t.Context(), lead.Team.RunID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(reopened.Question, oldDir) || !strings.Contains(reopened.Question, "[已撤权工作区]") {
+			t.Fatalf("Resume unanswered early-return leaked oldDir: %q", reopened.Question)
+		}
+		_, _ = s.Stop(reopened.ID)
+		awaitRun(t, s, reopened.ID, false)
+	})
+
+	t.Run("B3_parent_adjudication_synthesized_and_red_green_child", func(t *testing.T) {
+		// Scenario A: AutoResume=false batch woken on failure -> synthesized step 2 finishes RunDone -> done.
+		s, rm, calls := setupTeam(t)
+		lead := sendLead(t, s, rm, calls)
+		if _, err := lead.Team.Invoke("tomo_delegate", []byte(`{"tasks":[{"member":"A","title":"fail A","prompt":"read A","read_only":true,"context":"empty"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		child := calls.next(t)
+		lead.answer("delegated")
+		child.finish <- errors.New("boom")
+		woken := calls.next(t)
+		woken.answer("reported child failure cleanly")
+		final := awaitRun(t, s, lead.Team.RunID, false)
+		if final.HostOutcome != "done" {
+			t.Fatalf("expected synthesized parent to adjudicate done, got %q", final.HostOutcome)
+		}
+
+		// Scenario B: AutoResume=false single-step parent with red->green child -> done.
+		idx := &repairIndex{
+			runs: map[string]*model.Run{
+				"p": {
+					RunSummary: model.RunSummary{ID: "p", RootID: "p", Status: model.RunDone, Step: 1, AutoResume: false},
+					Result:     "receipt",
+					Children:   []string{"c"},
+				},
+				"c": {
+					RunSummary: model.RunSummary{ID: "c", RootID: "p", ParentID: "p", Status: model.RunDone, Step: 2, AutoResume: true},
+					Result:     "fixed",
+					Jobs: []model.TerminalJob{
+						{ID: "j1", Title: "go test", Status: "error", ExitCode: 1},
+						{ID: "j2", Title: "go test", Status: "done", ExitCode: 0},
+					},
+				},
+			},
+			memo: map[string]string{},
+		}
+		if got := adjudicateOutcome(idx.runs["p"], idx); got != "done" {
+			t.Fatalf("expected parent with red->green child to adjudicate done, got %q", got)
+		}
+
+		// Scenario C: AutoResume=false single-step parent with failed child -> needs_verification.
+		idx.runs["c"].Status = model.RunError
+		if got := adjudicateOutcome(idx.runs["p"], idx); got != "needs_verification" {
+			t.Fatalf("expected un-synthesized parent with failed child to be needs_verification, got %q", got)
+		}
+	})
 }

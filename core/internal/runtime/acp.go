@@ -79,9 +79,9 @@ type acpTurnState struct {
 	denial       string
 	mu           sync.Mutex
 	emit         func(Chunk)
-	estTokens    int
+	estimate     outputCounter
+	hasAnswer    bool
 	reportedUsed int
-	firstTokenAt time.Time
 }
 
 func newACPClient(binary string, args ...string) *acpClient {
@@ -241,7 +241,7 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 		team.mcpName = sess.mcpName
 		req.Team = &team
 	}
-	turn := &acpTurnState{emit: emit, team: req.Team}
+	turn := &acpTurnState{emit: emit, team: req.Team, estimate: newOutputCounter(req.Member)}
 	c.turnsMu.Lock()
 	c.turns[sess.sessionID] = turn
 	c.turnsMu.Unlock()
@@ -297,10 +297,12 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 	if len(turn.toolIDs) > 0 {
 		meter.tools = counter(len(turn.toolIDs))
 	}
-	tokens := max(turn.estTokens, 0)
-	genStart := turn.firstTokenAt
-	if ctx.Err() == nil && (turnErr == nil || errors.Is(turnErr, context.Canceled)) && genStart.IsZero() && turn.denial != "" {
+	tokens := turn.estimate.count()
+	if ctx.Err() == nil && (turnErr == nil || errors.Is(turnErr, context.Canceled)) && !turn.hasAnswer && turn.denial != "" {
 		turnErr = errors.New(turn.denial)
+	}
+	if turnErr == nil && ctx.Err() == nil && len(turn.toolIDs) == 0 {
+		turn.estimate.learn(meter.counts.Output)
 	}
 	turn.mu.Unlock()
 	if turnErr == nil {
@@ -318,12 +320,7 @@ func (c *acpClient) RunTurn(ctx context.Context, req Request, emit func(Chunk)) 
 		forget()
 	}
 
-	if genStart.IsZero() {
-		genStart = start
-	}
-	res := finishMetrics(genStart, tokens)
-	res.ElapsedMS = max(time.Since(start).Milliseconds(), 1)
-	res.Usage = meter.usage()
+	res := meter.finish(finishMetrics(start, tokens))
 	if used > 0 {
 		res.Usage.ContextUsed = counter(used)
 	}
@@ -651,19 +648,17 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 	case "agent_thought_chunk":
 		if txt := extractACPText(upd.Content); txt != "" {
 			turn.mu.Lock()
-			turn.estTokens += max(1, len([]rune(txt))/2)
-			tok := turn.estTokens
+			turn.estimate.add(txt)
+			tok := turn.estimate.count()
 			turn.mu.Unlock()
 			turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: txt, CompletionTokens: tok})
 		}
 	case "agent_message_chunk":
 		if txt := extractACPText(upd.Content); txt != "" {
 			turn.mu.Lock()
-			if turn.firstTokenAt.IsZero() {
-				turn.firstTokenAt = time.Now()
-			}
-			turn.estTokens += max(1, len([]rune(txt))/2)
-			tok := turn.estTokens
+			turn.hasAnswer = true
+			turn.estimate.add(txt)
+			tok := turn.estimate.count()
 			turn.mu.Unlock()
 			turn.emit(Chunk{Stage: "回复中…", TextDelta: txt, CompletionTokens: tok})
 		}

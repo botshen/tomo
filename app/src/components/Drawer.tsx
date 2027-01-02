@@ -1,4 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
+import { limits, defaultProfile, profileName, profiles, profileHint } from "../budget";
 import { Input } from "nsh/base";
 import { ConversationPicker } from "./ConversationPicker";
 import { setConversationLink, pickDirectory } from "../api";
@@ -22,7 +23,7 @@ interface DrawerProps {
   relatedRooms: () => Room[];
   memberMood?: (memberId: string) => BotMood;
   onUpdate: (room: Room) => void;
-  onPatch: (id: string, patch: Partial<Pick<Room, "title" | "handoff_budget" | "steward_id">>) => Promise<void>;
+  onPatch: (id: string, patch: Partial<Pick<Room, "title" | "budget_profile" | "handoff_budget" | "steward_id">>) => Promise<void>;
   onChangeTeam: (mode: TeamMode) => Promise<void>;
   onSaveWorkspace: (id: string, dir: string) => Promise<void>;
   onQuote: import("../diffQuote").AddDiffQuote;
@@ -71,7 +72,16 @@ export function Drawer(props: DrawerProps) {
     catch (e) { nameError.set(String(e)); }
     finally { patching.set(false); }
   };
-  const budget = () => props.room()?.handoff_budget || 8;
+  const profile = () => props.room()?.budget_profile || defaultProfile;
+  const budget = () => props.room()?.handoff_budget || limits[profile()].calls;
+  const chooseProfile = async (key: typeof profiles[number]) => {
+    if (patching() || isBusy(props.room()) || profile() === key) return;
+    teamError.set("");
+    patching.set(true);
+    try { await props.onPatch(rm.id, { budget_profile: key, handoff_budget: 0 }); }
+    catch (e) { teamError.set(String(e)); }
+    finally { patching.set(false); }
+  };
   const setBudget = async (next: number) => {
     if (patching() || isBusy(props.room()) || budget() === next) return;
     teamError.set("");
@@ -256,9 +266,22 @@ export function Drawer(props: DrawerProps) {
             {word(isBusy(props.room()) ? "waitSettings" : mode() === "invited" ? "invitedHint" : mode() === "off" ? "offHint" : "rosterHint")}
           </Text>
           <View class="h-[1px] bg-border/60" />
+          <Text class="text-xs font-medium text-foreground">{local("自主协作预算", "Autonomous work budget")}</Text>
+          <View class="flex-row gap-1.5">
+            {profiles.map(key => (
+              <View role="button" accessibilityLabel={profileName(key)}
+                accessibilityState={{ disabled: patching() || isBusy(props.room()), selected: profile() === key }}
+                onPress={() => void chooseProfile(key)} style={continuousSurface(8)}
+                class={`flex-1 h-8 items-center justify-center ${profile() === key ? "bg-primary" : "bg-muted"}`}>
+                <Text class={`text-xs font-medium ${profile() === key ? "text-primary-foreground" : "text-foreground"}`}>{profileName(key)}</Text>
+              </View>
+            ))}
+          </View>
+          <Text class="text-xs text-muted-foreground">{profileHint(profile(), budget())}</Text>
+          <Text class="text-xs text-muted-foreground">{local("对本会话的新任务生效。编程和深度档默认自动续跑，可能增加费用。", "Applies to new tasks here. Coding and Deep resume automatically and may cost more.")}</Text>
           <Text class="text-xs font-medium text-foreground">{word("budget")} · {budget()}</Text>
           <View class="flex-row gap-1.5">
-            {[4, 8, 16, 32].map((n) => (
+            {[4, 8, 16, 24, 32].map((n) => (
               <View role="button" accessibilityLabel={word("budget") + " " + n}
                 accessibilityState={{ disabled: patching() || isBusy(props.room()) }}
                 onPress={() => void setBudget(n)}
