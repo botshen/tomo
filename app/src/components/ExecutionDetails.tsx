@@ -261,27 +261,29 @@ export function ExecutionDetails(props: {
                     </View>
                   </View>
                 ) : null}
-                <View class="gap-0.5 min-w-0">
+                <View class="min-w-0 rounded-md overflow-hidden border border-border/45 bg-background/70">
                   <Each of={parseDiffLines((detailState() as ToolDetail).diff!)} key={(_, i) => String(i)}>
                     {(line) => (
                       <View
-                        class={`px-1.5 py-0.5 rounded-sm ${
+                        class={`px-2 py-0 ${
                           line().kind === "add"
-                            ? "bg-emerald-500/12"
+                            ? "bg-emerald-500/12 border-l-2 border-emerald-500/70"
                             : line().kind === "del"
-                              ? "bg-destructive/12"
-                              : ""
+                              ? "bg-destructive/10 border-l-2 border-destructive/65"
+                              : line().kind === "meta"
+                                ? "bg-muted/60 py-0.5"
+                                : "border-l-2 border-transparent"
                         }`}
                       >
                         <Text
-                          class={`text-[11px] font-mono leading-4 ${
+                          class={`text-[11px] font-mono leading-[18px] ${
                             line().kind === "add"
                               ? "text-emerald-700"
                               : line().kind === "del"
                                 ? "text-destructive"
                                 : line().kind === "meta"
                                   ? "text-muted-foreground/75"
-                                  : "text-foreground/80"
+                                  : "text-foreground/75"
                           }`}
                         >
                           {line().text}

@@ -115,6 +115,16 @@ const labels = {
   sideBySide: ["左右对比", "Side by side"],
   unified: ["统一视图", "Unified"],
   noChanges: ["还没有文件改动", "No changes yet"],
+  allChanges: ["全部改动", "All changes"],
+  diffTruncatedHint: [
+    "改动较多，已按单文件加载 · 点击左侧切换文件",
+    "Large diff — loading one file at a time. Select a file on the left.",
+  ],
+  binaryNoPreview: ["二进制文件，无法预览补丁", "Binary file — patch preview unavailable"],
+  workspaceDiffHint: [
+    "当前工作区实时 Git 改动（相对 HEAD）。",
+    "Live workspace git changes (vs HEAD).",
+  ],
   stagedHint: [
     "改动只保留在副本，尚未应用到原项目。",
     "Changes remain in the copy, separate from the original project.",

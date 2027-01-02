@@ -129,4 +129,14 @@ func TestInspectWorkspaceAndFileFilter(t *testing.T) {
 	if len(only.Files) != 1 || only.Files[0].Path != "extra.go" || strings.Contains(only.Patch, "+uncommitted") {
 		t.Fatalf("expected filtered diff for extra.go only, got %+v", only)
 	}
+	// Binary files must never cause InspectWorkspace to fail or bloat the patch.
+	bigBin := make([]byte, 3<<20)
+	bigBin[0], bigBin[1] = 0, 0xff
+	if err := os.WriteFile(filepath.Join(src, "asset.bin"), bigBin, 0644); err != nil {
+		t.Fatal(err)
+	}
+	withBin, err := InspectWorkspace(t.Context(), src, true, "")
+	if err != nil || len(withBin.Files) != 3 || !strings.Contains(withBin.Patch, "+func hi()") {
+		t.Fatalf("binary file broke workspace inspect: err=%v files=%d", err, len(withBin.Files))
+	}
 }

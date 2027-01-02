@@ -81,8 +81,9 @@ func splitCleanLines(s string) []string {
 	return lines
 }
 
-// computeDiffPreview computes accurate added/removed line counts after trimming
-// unchanged leading/trailing context lines and builds a compact unified preview.
+// computeDiffPreview computes accurate added/removed line counts using a real
+// line-level LCS diff (after fast prefix/suffix trimming) and emits compact
+// unified hunks with 1 line of context around each actual change.
 func computeDiffPreview(oldText, newText string) (added, removed int, preview string) {
 	oldLines := splitCleanLines(oldText)
 	newLines := splitCleanLines(newText)
@@ -97,24 +98,107 @@ func computeDiffPreview(oldText, newText string) (added, removed int, preview st
 	}
 	rem := oldLines[prefix:oldEnd]
 	add := newLines[prefix:newEnd]
-	removed, added = len(rem), len(add)
-	if removed == 0 && added == 0 {
+	if len(rem) == 0 && len(add) == 0 {
 		return 0, 0, ""
+	}
+	type diffOp struct {
+		kind byte // ' ', '-', '+'
+		text string
+	}
+	var ops []diffOp
+	// Exact LCS when the changed middle window is bounded (covers up to 500x500 lines).
+	if len(rem)*len(add) <= 250_000 {
+		m, n := len(rem), len(add)
+		dp := make([]int, (m+1)*(n+1))
+		cols := n + 1
+		for i := m - 1; i >= 0; i-- {
+			for j := n - 1; j >= 0; j-- {
+				if rem[i] == add[j] {
+					dp[i*cols+j] = dp[(i+1)*cols+(j+1)] + 1
+				} else if dp[(i+1)*cols+j] >= dp[i*cols+(j+1)] {
+					dp[i*cols+j] = dp[(i+1)*cols+j]
+				} else {
+					dp[i*cols+j] = dp[i*cols+(j+1)]
+				}
+			}
+		}
+		i, j := 0, 0
+		for i < m && j < n {
+			if rem[i] == add[j] {
+				ops = append(ops, diffOp{' ', rem[i]})
+				i++
+				j++
+			} else if dp[(i+1)*cols+j] >= dp[i*cols+(j+1)] {
+				ops = append(ops, diffOp{'-', rem[i]})
+				removed++
+				i++
+			} else {
+				ops = append(ops, diffOp{'+', add[j]})
+				added++
+				j++
+			}
+		}
+		for ; i < m; i++ {
+			ops = append(ops, diffOp{'-', rem[i]})
+			removed++
+		}
+		for ; j < n; j++ {
+			ops = append(ops, diffOp{'+', add[j]})
+			added++
+		}
+	} else {
+		removed, added = len(rem), len(add)
+		for _, l := range rem {
+			ops = append(ops, diffOp{'-', l})
+		}
+		for _, l := range add {
+			ops = append(ops, diffOp{'+', l})
+		}
+	}
+	if added == 0 && removed == 0 {
+		return 0, 0, ""
+	}
+	// Mark which ops to keep: every changed line plus 1 context line on each side.
+	keep := make([]bool, len(ops))
+	for idx, op := range ops {
+		if op.kind == ' ' {
+			continue
+		}
+		keep[idx] = true
+		if idx > 0 {
+			keep[idx-1] = true
+		}
+		if idx+1 < len(ops) {
+			keep[idx+1] = true
+		}
 	}
 	var out []string
 	if prefix > 0 {
 		out = append(out, "  "+oldLines[prefix-1])
 	}
-	for _, l := range rem {
-		out = append(out, "- "+l)
-	}
-	for _, l := range add {
-		out = append(out, "+ "+l)
+	skipped := false
+	for idx, op := range ops {
+		if !keep[idx] {
+			skipped = true
+			continue
+		}
+		if skipped && len(out) > 0 {
+			out = append(out, "@@ … @@")
+			skipped = false
+		}
+		switch op.kind {
+		case '-':
+			out = append(out, "- "+op.text)
+		case '+':
+			out = append(out, "+ "+op.text)
+		default:
+			out = append(out, "  "+op.text)
+		}
 	}
 	if oldEnd < len(oldLines) {
 		out = append(out, "  "+oldLines[oldEnd])
 	}
-	return added, removed, redactTraceText(strings.Join(out, "\n"), 1200, 24, false)
+	return added, removed, redactTraceText(strings.Join(out, "\n"), 1600, 28, false)
 }
 
 func parseUnifiedDiffStats(diff string) (added, removed int, preview string) {

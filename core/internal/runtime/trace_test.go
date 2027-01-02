@@ -133,3 +133,36 @@ func TestToolDiffRedactionAndPlanExtraction(t *testing.T) {
 		t.Fatalf("ACP ReplacementChunks not extracted: tool=%+v det=%+v", acpRaw.Tool, acpRaw.ToolDetail)
 	}
 }
+
+func TestComputeDiffPreviewLCS(t *testing.T) {
+	// Mirror the real stream.go edit: 3 changed lines separated by 20 unchanged lines.
+	oldText := strings.Join([]string{
+		"func q() {",
+		"\tnow := time.Now()",
+		"\ta()", "\tb()", "\tc()", "\td()", "\te()", "\tf()", "\tg()", "\th()",
+		"\ttimer = time.AfterFunc(d, func() {",
+		"\t\ti()", "\t\tj()", "\t\tk()", "\t\tl()", "\t\tm()", "\t\tn()",
+		"\t\tpublish(time.Now())",
+		"\t})",
+		"}",
+	}, "\n")
+	newText := strings.Join([]string{
+		"func q() {",
+		"\tnow := s.now()",
+		"\ta()", "\tb()", "\tc()", "\td()", "\te()", "\tf()", "\tg()", "\th()",
+		"\ttimer = s.afterFunc(d, func() {",
+		"\t\ti()", "\t\tj()", "\t\tk()", "\t\tl()", "\t\tm()", "\t\tn()",
+		"\t\tpublish(s.now())",
+		"\t})",
+		"}",
+	}, "\n")
+	add, rem, prev := computeDiffPreview(oldText, newText)
+	if add != 3 || rem != 3 {
+		t.Fatalf("expected exact +3 -3 from LCS diff, got +%d -%d\n%s", add, rem, prev)
+	}
+	for _, want := range []string{"- \tnow := time.Now()", "+ \tnow := s.now()", "- \t\tpublish(time.Now())", "+ \t\tpublish(s.now())", "@@ … @@"} {
+		if !strings.Contains(prev, want) {
+			t.Fatalf("missing expected hunk piece %q in:\n%s", want, prev)
+		}
+	}
+}

@@ -412,15 +412,18 @@ export interface DiffReview {
   directory: string;
   files: { path:string; added:number; removed:number; binary?:boolean }[];
   patch?: string;
+  patch_file?: string;
+  patch_truncated?: boolean;
 }
 export const getChanges = (id:string,signal:AbortSignal) => reqJSON<DiffReview>(
   `/api/rooms/${encodeURIComponent(id)}/changes?patch=true`,
   {signal,headers:{"X-Tomo-Local":"interactive"}},
 );
-export const getWorkspaceDiff = (id:string,file:string|undefined,signal:AbortSignal) => {
-  const qs = file ? `?patch=true&file=${encodeURIComponent(file)}` : "?patch=true";
+export const getWorkspaceDiff = (id:string,file:string|undefined,signal:AbortSignal,patch=true) => {
+  const params = [`patch=${patch ? "true" : "false"}`];
+  if (file) params.push(`file=${encodeURIComponent(file)}`);
   return reqJSON<DiffReview>(
-    `/api/rooms/${encodeURIComponent(id)}/diff${qs}`,
+    `/api/rooms/${encodeURIComponent(id)}/diff?${params.join("&")}`,
     {signal,headers:{"X-Tomo-Local":"interactive"}},
   );
 };

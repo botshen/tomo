@@ -1,4 +1,4 @@
-import { Clipboard, computed, effect, keymap, signal, Text, View, windowSize } from "nsh";
+import { Clipboard, computed, effect, keymap, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Dialog, DiffView, Input, type DiffViewRef } from "nsh/base";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
@@ -108,6 +108,12 @@ export function ChangesButton(props: { room: () => Room | undefined; onQuote: Ad
   );
 }
 
+function splitDiffPath(path: string): { name: string; dir: string } {
+  const idx = path.lastIndexOf("/");
+  if (idx < 0) return { name: path, dir: "" };
+  return { name: path.slice(idx + 1), dir: path.slice(0, idx) };
+}
+
 export function ReviewDialog(props: {
   room: Room;
   close: () => void;
@@ -117,11 +123,14 @@ export function ReviewDialog(props: {
 }) {
   const room = props.room;
   const activeFile = signal(props.file ?? "");
+  const allFiles = signal<DiffReview["files"]>([]);
+  const patchTruncated = signal(false);
   const loading = signal(true);
   const error = signal("");
   const copied = signal("");
-  const split = signal(windowSize().width > 850);
+  const split = signal(windowSize().width > 980);
   const revision = signal(0);
+  let loadedAllRev = -1;
   let view: DiffViewRef | null = null;
   const selected = signal(false);
   const working = signal(false);
@@ -143,8 +152,16 @@ export function ReviewDialog(props: {
   };
   keymap.bind("mod+alt+l", () => void quote());
   const review = signal<DiffReview | null>(null);
+  const sidebarFiles = computed(() => (allFiles().length > 0 ? allFiles() : (review()?.files ?? [])));
+  const showSidebar = computed(() => Boolean(props.workspace) && sidebarFiles().length > 0 && windowSize().width >= 760);
+  const displayedFile = computed(() => activeFile() || review()?.patch_file || "");
+  const activeIsBinary = computed(() => {
+    const current = displayedFile();
+    if (!current) return false;
+    return sidebarFiles().some((f) => f.path === current && f.binary);
+  });
   const stats = computed(() =>
-    (review()?.files ?? []).reduce(
+    sidebarFiles().reduce(
       (sum, file) => ({
         added: sum.added + file.added,
         removed: sum.removed + file.removed,
@@ -153,7 +170,7 @@ export function ReviewDialog(props: {
     ),
   );
   effect(() => {
-    revision();
+    const rev = revision();
     const filter = activeFile();
     selected.set(false);
     snippet.set(null);
@@ -161,12 +178,31 @@ export function ReviewDialog(props: {
     loading.set(true);
     error.set("");
     copied.set("");
+    if (props.workspace && filter && loadedAllRev !== rev) {
+      void getWorkspaceDiff(room.id, undefined, controller.signal, false)
+        .then((meta) => {
+          if (!controller.signal.aborted) {
+            loadedAllRev = rev;
+            allFiles.set(meta.files ?? []);
+          }
+        })
+        .catch(() => {});
+    }
     const load = props.workspace
       ? getWorkspaceDiff(room.id, filter || undefined, controller.signal)
       : getChanges(room.id, controller.signal);
     void load
       .then((data) => {
-        if (!controller.signal.aborted) review.set(data);
+        if (!controller.signal.aborted) {
+          review.set(data);
+          if (!props.workspace || !filter) {
+            loadedAllRev = rev;
+            allFiles.set(data.files ?? []);
+          }
+          if (!filter) {
+            patchTruncated.set(Boolean(data.patch_truncated));
+          }
+        }
       })
       .catch((e) => {
         if (!controller.signal.aborted) error.set(String(e));
@@ -196,11 +232,11 @@ export function ReviewDialog(props: {
       style={{ pointerEvents: "box-none" }}
       class="flex-1 w-full h-full items-center justify-center p-6"
     >
-      <View style={continuousSurface(20)} class="flex-col w-[1040px] h-[760px] max-w-full max-h-full border border-border bg-card overflow-hidden shadow-xl">
+      <View style={continuousSurface(20)} class="flex-col w-[1160px] h-[780px] max-w-full max-h-full border border-border bg-card overflow-hidden shadow-xl">
         <View class="shrink-0 h-[56px] flex-row items-center gap-3 px-5 border-b border-border/70">
           <View class="flex-1 min-w-0 gap-0.5">
             <Text class="text-[15px] text-foreground font-semibold line-clamp-1">
-              {activeFile() ? activeFile() : room.title}
+              {displayedFile() ? splitDiffPath(displayedFile()).name : room.title}
             </Text>
             <Text class="text-xs font-mono text-muted-foreground line-clamp-1">
               {props.workspace
@@ -208,14 +244,14 @@ export function ReviewDialog(props: {
                 : word("copyMode") + " · " + (room.copy_base?.slice(0, 8) ?? "")}
             </Text>
           </View>
-          {props.workspace && activeFile() ? (
+          {props.workspace && activeFile() && !showSidebar() ? (
             <View
               role="button"
               onPress={() => activeFile.set("")}
               style={continuousSurface(8)}
               class="px-2.5 h-8 bg-muted justify-center active:bg-accent"
             >
-              <Text class="text-xs font-medium text-foreground">{word("changedFiles")}</Text>
+              <Text class="text-xs font-medium text-foreground">{word("allChanges")}</Text>
             </View>
           ) : null}
           <View
@@ -250,14 +286,12 @@ export function ReviewDialog(props: {
         </View>
         <View class="shrink-0 px-5 py-2.5 flex-row items-center gap-3 bg-muted/40 border-b border-border/70">
           <Text class="text-xs font-medium text-foreground">
-            {word("changedFiles")} · {review()?.files.length ?? 0}
+            {word("changedFiles")} · {sidebarFiles().length}
           </Text>
           <Text class="text-xs font-mono font-medium text-emerald-600">+{stats().added}</Text>
           <Text class="text-xs font-mono font-medium text-destructive">−{stats().removed}</Text>
           <Text class="text-xs font-mono text-muted-foreground flex-1 line-clamp-1">
-            {review()
-              ?.files.map((f) => f.path)
-              .join("   ")}
+            {displayedFile() || sidebarFiles().map((f) => f.path).join("   ")}
           </Text>
           {review()?.patch && stats().added + stats().removed > 1 ? (
             <View class="flex-row items-center gap-1">
@@ -283,30 +317,97 @@ export function ReviewDialog(props: {
           ) : null}
         </View>
         {error() ? <Text class="shrink-0 text-xs text-destructive px-5 py-2">{error()}</Text> : null}
-        {loading() || !review()?.patch ? (
-          <View class="flex-1 items-center justify-center">
-            <Text class="text-sm text-muted-foreground">
-              {loading() ? "…" : error() ? "" : word("noChanges")}
-            </Text>
+        <View class="flex-1 min-h-0 flex-row">
+          {showSidebar() ? (
+            <View class="w-[244px] shrink-0 border-r border-border/70 bg-muted/20 flex-col">
+              {!patchTruncated() && sidebarFiles().length > 1 ? (
+                <View
+                  role="button"
+                  onPress={() => activeFile.set("")}
+                  class={`px-3 py-2 border-b border-border/60 flex-row items-center gap-2 ${
+                    !activeFile() ? "bg-accent/90 border-l-2 border-l-primary" : "active:bg-accent/40"
+                  }`}
+                >
+                  <Text class="flex-1 text-xs font-medium text-foreground">{word("allChanges")}</Text>
+                  <Text class="text-[11px] font-mono text-muted-foreground">{sidebarFiles().length}</Text>
+                </View>
+              ) : null}
+              <Scroll class="flex-1 min-h-0">
+                <View class="flex-col">
+                  {sidebarFiles().map((file) => {
+                    const info = splitDiffPath(file.path);
+                    const isSelected = displayedFile() === file.path;
+                    return (
+                      <View
+                        role="button"
+                        onPress={() => activeFile.set(file.path)}
+                        class={`px-3 py-2 border-b border-border/30 gap-0.5 ${
+                          isSelected ? "bg-accent/90 border-l-2 border-l-primary" : "active:bg-accent/40"
+                        }`}
+                      >
+                        <View class="flex-row items-center gap-1.5">
+                          <Text class={`flex-1 min-w-0 text-xs line-clamp-1 ${isSelected ? "font-semibold text-foreground" : "font-medium text-foreground/90"}`}>
+                            {info.name}
+                          </Text>
+                          {file.binary ? (
+                            <Text class="shrink-0 text-[10px] font-mono text-muted-foreground">BIN</Text>
+                          ) : (
+                            <View class="shrink-0 flex-row items-center gap-1">
+                              {file.added > 0 ? (
+                                <Text class="text-[10.5px] font-mono text-emerald-600">+{file.added}</Text>
+                              ) : null}
+                              {file.removed > 0 ? (
+                                <Text class="text-[10.5px] font-mono text-destructive">−{file.removed}</Text>
+                              ) : null}
+                            </View>
+                          )}
+                        </View>
+                        {info.dir ? (
+                          <Text class="text-[10px] font-mono text-muted-foreground line-clamp-1">
+                            {info.dir}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              </Scroll>
+            </View>
+          ) : null}
+          <View class="flex-1 min-w-0 min-h-0 flex-col">
+            {review()?.patch_truncated && !loading() ? (
+              <View class="shrink-0 px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/20 flex-row items-center gap-2">
+                <Text class="text-[11.5px] text-amber-700 flex-1 line-clamp-1">
+                  {word("diffTruncatedHint")}
+                </Text>
+              </View>
+            ) : null}
+            {loading() || !review()?.patch ? (
+              <View class="flex-1 items-center justify-center px-6">
+                <Text class="text-sm text-muted-foreground">
+                  {loading() ? "…" : error() ? "" : activeIsBinary() ? word("binaryNoPreview") : word("noChanges")}
+                </Text>
+              </View>
+            ) : (
+              <DiffView
+                ref={(ref) => {
+                  view = ref;
+                }}
+                onLineSelectionChange={({ range }) => {
+                  selected.set(range !== null);
+                  error.set("");
+                }}
+                patch={review()?.patch}
+                layout={split() ? "split" : "unified"}
+                indicators="classic"
+                fontSize={13}
+                lineHeight={21}
+                lineNumbers
+                class="flex-1 min-w-0"
+              />
+            )}
           </View>
-        ) : (
-          <DiffView
-            ref={(ref) => {
-              view = ref;
-            }}
-            onLineSelectionChange={({ range }) => {
-              selected.set(range !== null);
-              error.set("");
-            }}
-            patch={review()?.patch}
-            layout={split() ? "split" : "unified"}
-            indicators="classic"
-            fontSize={13}
-            lineHeight={21}
-            lineNumbers
-            class="flex-1 min-w-0"
-          />
-        )}
+        </View>
         {review()?.patch && !loading() ? (
           <View class="shrink-0 px-5 py-2 border-t border-border/70 bg-muted/20 flex-row items-center gap-3">
             <Text class="flex-1 text-xs text-muted-foreground">{word("lineHint")}</Text>
@@ -338,7 +439,9 @@ export function ReviewDialog(props: {
         ) : null}
         <View class="shrink-0 px-5 py-3 border-t border-border flex-row items-center gap-3 flex-wrap">
           <View class="flex-1 min-w-0 gap-1">
-            <Text class="text-xs text-foreground">{word("stagedHint")}</Text>
+            <Text class="text-xs text-foreground">
+              {word(props.workspace ? "workspaceDiffHint" : "stagedHint")}
+            </Text>
             <Text class="text-xs text-muted-foreground line-clamp-1">{room.work_dir}</Text>
           </View>
           <View
