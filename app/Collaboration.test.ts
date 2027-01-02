@@ -806,22 +806,22 @@ test("recent outcomes expose failures inside successful root tasks and link to t
   await app.waitFor("任务记录");
   expect(app.requests().some((r) => r.method === "POST")).toBe(false);
 });
-test("citing a response preserves the current draft and does not send it", async () => {
+test("finished reply shows copy button and hides unused quote button", async () => {
   const reply: Message = {
     ...messages[0],
     id: "answer",
     content: "确认 63 人",
     author_name: "A",
     author_kind: "bot",
+    elapsed_ms: 12_400,
+    tps: 185,
+    completion_tokens: 2300,
   };
   const app = await openGroup(room("root"), 1180, [room("review", "root")], [...messages, reply]);
-  await app.waitFor("引用 · 确认 63 人");
-  await app.press("引用 · 确认 63 人");
-  await app.waitFor("加入哪个草稿 · review");
-  await app.press("加入哪个草稿 · review");
-  await app.press("加入草稿");
-  await app.waitFor("发消息给 review…");
-  expect(app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/messages")).length).toBe(0);
+  await app.waitFor("确认 63 人");
+  expect(app.shows("引用 · 确认 63 人")).toBe(false);
+  expect(app.shows("复制消息")).toBe(true);
+  expect(app.texts().some((t) => t.includes("12.4s") && t.includes("185 tok/s"))).toBe(true);
 });
 
 test("a chat quote is constrained to its original group and a peer reply points to the question", () => {
@@ -2709,4 +2709,28 @@ test("single request keeps completed thoughts and diagnostics compact", async ()
   expect(app.shows("已收到模型活动")).toBe(false);
   await app.press("思考过程");
   await app.waitFor(thinking);
+});
+
+test("budget profile defaults to coding and can switch to daily", async () => {
+  const app = await openGroup({ ...room("root"), handoff_budget: 0 });
+  await app.waitFor("会话设置");
+  await app.press("会话设置");
+  await app.waitFor("自主协作预算");
+  await app.waitFor("15M Token · 90 分钟 · 24 次派发 · 最多 5 轮复核");
+  await app.press("日常");
+  const patch = app.requests().find(r => r.method === "PATCH" && r.body?.includes("budget_profile"));
+  expect(JSON.parse(patch?.body || "{}")).toEqual({ budget_profile: "daily", handoff_budget: 0 });
+});
+
+test("budget pause gives explicit choices scoped to the active step", async () => {
+  const r = room("root");
+  r.active_runs = [{ ...run("held", "held", "a"), step: 3, status: "waiting_input", question: "Token 已达上限",
+    budget_profile: "coding", budget_choice: "choice1", budget_paused: true }];
+  const app = await openGroup(r);
+  await app.waitFor("追加预算并继续");
+  await app.press("调整预算");
+  await app.waitFor("结束并汇总");
+  await app.press("追加预算并继续");
+  const request = app.requests().find(q => q.url.includes("/runs/held/budget"));
+  expect(JSON.parse(request?.body || "{}")).toEqual({ step: 3, choice: "choice1", action: "coding" });
 });

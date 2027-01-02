@@ -1,5 +1,6 @@
-import { computed, signal, Scroll, Text, View } from "nsh";
+import { Clipboard, computed, signal, Scroll, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
+import { local } from "../i18n";
 import { resultStatus } from "../activity";
 import { hint } from "../ui/Actions";
 import { Icon } from "../ui/Icon";
@@ -59,6 +60,42 @@ export function draftRooms(rooms: Room[], source: string, shown: string[]) {
   }
   const ordered = new Set([...path.slice(1), ...shown, source, ...group.keys()]);
   return [...ordered].flatMap((id) => (group.has(id) ? [group.get(id)!] : []));
+}
+
+export function CopyButton(props: { text: () => string }) {
+  const copied = signal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const copy = async () => {
+    const body = props.text().trim();
+    if (!body) return;
+    try {
+      const res = await Clipboard.writeText(body);
+      if (res === "failed") return;
+      copied.set(true);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => copied.set(false), 1600);
+    } catch {
+      // Ignore clipboard unavailability in headless tests.
+    }
+  };
+  return (
+    <>
+      {props.text().trim() ? (
+        <View
+          role="button"
+          accessibilityLabel={local("复制消息", "Copy message")}
+          tooltip={hint(copied() ? local("已复制", "Copied") : local("复制消息", "Copy message"))}
+          onPress={() => void copy()}
+          class="flex-row items-center gap-1 px-1.5 py-1 -ml-1.5 rounded-md hover:bg-muted active:bg-accent"
+        >
+          <Icon name={copied() ? "check" : "copy"} size={13} tone={copied() ? "emerald" : "muted"} />
+          {copied() ? (
+            <Text class="text-xs font-medium text-emerald-600">{local("已复制", "Copied")}</Text>
+          ) : null}
+        </View>
+      ) : null}
+    </>
+  );
 }
 
 export function CitationButton(props: { message: () => Message; actions: ChatActions }) {

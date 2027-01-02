@@ -40,7 +40,8 @@ export type IconName =
   | "chat"
   | "play"
   | "chevron-up"
-  | "refresh";
+  | "refresh"
+  | "copy";
 
 export type IconTone =
   | "foreground"
@@ -557,6 +558,21 @@ function drawGlyph(cx: CanvasRenderingContext2D, name: IconName) {
       cx.moveTo(15.5, 5.2);
       cx.lineTo(18.5, 8.2);
       cx.lineTo(14.6, 9.2);
+      cx.stroke();
+      break;
+
+    case "copy":
+      roundedBox(cx, 9, 9, 11, 11, 2.2);
+      cx.stroke();
+      cx.beginPath();
+      cx.moveTo(6.5, 15);
+      cx.lineTo(5.8, 15);
+      cx.quadraticCurveTo(4, 15, 4, 13.2);
+      cx.lineTo(4, 5.8);
+      cx.quadraticCurveTo(4, 4, 5.8, 4);
+      cx.lineTo(13.2, 4);
+      cx.quadraticCurveTo(15, 4, 15, 5.8);
+      cx.lineTo(15, 6.5);
       cx.stroke();
       break;
   }

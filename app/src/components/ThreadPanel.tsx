@@ -16,7 +16,9 @@ import {
   type FocusTarget,
 } from "../collaboration";
 import { failureText, statusDotClass, statusLabel, word } from "../collabText";
-import { tr } from "../i18n";
+import { locale, tr } from "../i18n";
+import { formatMessageFooter } from "../ui/toolTrail";
+import { usageDetails } from "../usage";
 import { resultLabel, resultStatus } from "../activity";
 import type { Message, Room } from "../types";
 import type { DraftRouting } from "../draftRouting";
@@ -25,7 +27,7 @@ import { createMentionMenu, Recipients, MentionSuggestions } from "./Recipients"
 import { chatTimeline, messageShape, CollaborationCard } from "./CollaborationCard";
 import { Avatar, ConversationAvatar } from "./Avatar";
 import { ContextShelf, ProgressNote, RunNotice, RunStopButton } from "./RunControls";
-import { CitationButton, SourceButton, type ChatActions } from "./ChatReference";
+import { CopyButton, SourceButton, type ChatActions } from "./ChatReference";
 import { DeliveryReceipt } from "./DeliveryReceipt";
 import { LiveActivityBar, PendingPill } from "./PendingPill";
 import { maxFile, type AttachmentDrafts } from "../attachments";
@@ -368,7 +370,6 @@ export function ThreadPanel(props: {
                         </Text>
                       ) : null}
                       <View class="flex-1" />
-                      <CitationButton message={msg} actions={props.actions} />
                     </View>
                     {shape.kind() === "relay" ? <MessageAttachments message={msg} viewer={viewer} /> : null}
                     <ToolTrail
@@ -417,6 +418,21 @@ export function ThreadPanel(props: {
                       />
                     ) : null}
                     {shape.writing() ? <LiveActivityBar message={msg} /> : null}
+                    {shape.status() === "done" && shape.content() ? (
+                      <View class="flex-row items-center gap-2 pt-0.5">
+                        <CopyButton text={() => msg().content} />
+                        {formatMessageFooter(msg(), locale() === "en") ? (
+                          <View
+                            tooltip={hint(msg().usage ? usageDetails(msg().usage!) : formatMessageFooter(msg(), locale() === "en"))}
+                            class="shrink min-w-0 py-1"
+                          >
+                            <Text class="text-xs font-mono text-muted-foreground/85 line-clamp-1">
+                              {formatMessageFooter(msg(), locale() === "en")}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                     {shape.status() === "cancelled" ? (
                       <Text class="text-xs text-muted-foreground">{msg().stage || word("cancelled")}</Text>
                     ) : null}

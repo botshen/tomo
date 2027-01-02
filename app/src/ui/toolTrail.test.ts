@@ -7,6 +7,7 @@ import {
   formatByteSize,
   formatCharCount,
   formatLiveMetrics,
+  formatMessageFooter,
   formatTaskCardTelemetry,
   formatThinkingPreview,
   formatToolDuration,
@@ -215,5 +216,22 @@ describe("toolTrail formatting helpers", () => {
     const long = thoughtStepHeadline("Investigating why ACP edits did not emit diff stats in ExecutionDetails and fixing the parser", 40);
     expect(long.startsWith("Investigating")).toBe(true);
     expect(long.endsWith("…")).toBe(true);
+  });
+
+  test("formatMessageFooter keeps elapsed, tokens, speed, cache and context visible after completion", () => {
+    const footer = formatMessageFooter(
+      {
+        elapsed_ms: 38_600,
+        tps: 289,
+        completion_tokens: 4254,
+        usage: {
+          output_tokens: 4254,
+          cache_read_tokens: 60300,
+          context_used: 37068,
+        },
+      },
+      false,
+    );
+    expect(footer).toBe("38.6s · 4.3k tok · 289 tok/s · 缓存 60.3k · 上下文 37.1k");
   });
 });

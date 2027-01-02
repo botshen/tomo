@@ -280,6 +280,52 @@ export function formatTaskCardTelemetry(
   return { elapsed, summary: parts.join(" · ") };
 }
 
+function compactTokenNum(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+/**
+ * Formats high-signal post-turn telemetry for the message footer so elapsed
+ * time, token count, speed, cache reads and context occupancy remain visible
+ * after a reply finishes (full diagnostics stay in the hover tooltip).
+ */
+export function formatMessageFooter(
+  m: Pick<Message, "elapsed_ms" | "tps" | "completion_tokens" | "usage">,
+  english: boolean,
+): string {
+  const parts: string[] = [];
+  if (m.elapsed_ms && m.elapsed_ms > 0) {
+    parts.push(formatToolDuration(m.elapsed_ms));
+  }
+  const outTokens =
+    m.usage?.output_tokens && m.usage.output_tokens > 0
+      ? m.usage.output_tokens
+      : m.completion_tokens && m.completion_tokens > 0
+        ? m.completion_tokens
+        : 0;
+  if (outTokens > 0) {
+    parts.push(`${compactTokenNum(outTokens)} tok`);
+  }
+  let speed = m.tps && m.tps >= 0.1 ? m.tps : 0;
+  if (!speed && outTokens > 0 && m.elapsed_ms && m.elapsed_ms >= 1000) {
+    speed = (outTokens * 1000) / m.elapsed_ms;
+  }
+  if (speed >= 0.1) {
+    parts.push(speed >= 100 ? `${Math.round(speed)} tok/s` : `${speed.toFixed(1)} tok/s`);
+  }
+  const cacheRead = m.usage?.cache_read_tokens ?? 0;
+  if (cacheRead > 0) {
+    parts.push((english ? "cache " : "缓存 ") + compactTokenNum(cacheRead));
+  }
+  const ctx = m.usage?.context_used ?? 0;
+  if (ctx > 0) {
+    parts.push((english ? "ctx " : "上下文 ") + compactTokenNum(ctx));
+  }
+  return parts.join(" · ");
+}
+
 /**
  * Produces a concise single-line snippet of the latest reasoning text for the
  * collapsed ThinkingBlock header row.

@@ -1,4 +1,4 @@
-import { toolTrail } from "./src/ui/toolTrail";
+import { formatMessageFooter, toolTrail } from "./src/ui/toolTrail";
 import { ToolTrail } from "./src/components/ToolTrail";
 import { ThinkingBlock } from "./src/components/ThinkingBlock";
 import { usageDetails } from "./src/usage";
@@ -6,7 +6,7 @@ import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Te
 import tomoIcon from "./assets/icon.png";
 import type { InputRef, ListRef, ScrollEvent } from "nsh";
 import { Input, TextView, ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { ChatReference, CitationButton, SourceButton, referenceTarget, type ChatActions } from "./src/components/ChatReference";
+import { ChatReference, CopyButton, SourceButton, referenceTarget, type ChatActions } from "./src/components/ChatReference";
 import { CollaborationCard, chatTimeline, messageShape } from "./src/components/CollaborationCard";
 import { ConversationPicker } from "./src/components/ConversationPicker";
 import { conversationFrames, createPanelLayout, handleClass, thumbClass, type WindowFrame } from "./src/panelLayout";
@@ -1959,7 +1959,6 @@ export function App() {
                         <Text class="text-xs font-medium text-foreground">{msg().author_name}</Text>
                         <Text class="text-xs text-accent-foreground">{word(msg().delivery === "cancelled" ? "relayCancelled" : msg().caller_alias ? "assignment" : msg().peer_question ? "peerQuestion" : msg().in_reply_to ? "peerAnswer" : "relay")}</Text>
                         <SourceButton message={msg} actions={chatActions} />
-                        <CitationButton message={msg} actions={chatActions} />
                         {msg().delivery === "queued" ? <Text class="text-xs text-muted-foreground">{word("queuedNote")}</Text> : null}
                       </View>
                       <MessageAttachments message={msg} viewer={fileViewer} />
@@ -2073,12 +2072,17 @@ export function App() {
                         ) : null}
 
                         {shape.status() === "done" || (msg().error && msg().run_id) ? (
-                          <View class="flex-row items-center gap-2">
-                            <CitationButton message={msg} actions={chatActions} />
-                            {formatMeta(msg()) ? (
-                              <View tooltip={hint(formatMeta(msg(), true))} accessibilityLabel={formatMeta(msg(), true)}
-                                class="shrink min-w-0 py-1">
-                                <Text class="text-xs text-muted-foreground line-clamp-1">{formatMeta(msg())}</Text>
+                          <View class="flex-row items-center gap-2 pt-0.5">
+                            <CopyButton text={() => msg().content} />
+                            {formatMessageFooter(msg(), locale() === "en") || formatMeta(msg()) ? (
+                              <View
+                                tooltip={hint(formatMeta(msg(), true))}
+                                accessibilityLabel={formatMeta(msg(), true)}
+                                class="shrink min-w-0 py-1"
+                              >
+                                <Text class="text-xs font-mono text-muted-foreground/85 line-clamp-1">
+                                  {formatMessageFooter(msg(), locale() === "en") || formatMeta(msg())}
+                                </Text>
                               </View>
                             ) : null}
                           </View>
