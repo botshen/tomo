@@ -229,10 +229,11 @@ export function ExecutionDetails(props: {
 
   const renderDetailBox = (toolId: () => string, diffFile?: () => string | undefined) => {
     const detailState = () => detailCache()[toolId()];
+    const hasAbove = () => !!(detailState() && detailState() !== "loading" && ((detailState() as ToolDetail).summary || (detailState() as ToolDetail).diff));
     return (
       <View
         style={continuousSurface(10)}
-        class="mt-1 px-3 py-2 bg-muted/40 border border-border/60 gap-1.5 min-w-0 max-w-[640px]"
+        class="mt-1 px-3 py-2 bg-muted/40 border border-border/60 gap-1.5 min-w-0 w-full"
       >
         {detailState() === "loading" ? (
           <Text class="text-xs text-muted-foreground">{local("正在读取详情…", "Loading details…")}</Text>
@@ -292,7 +293,7 @@ export function ExecutionDetails(props: {
               </View>
             ) : null}
             {(detailState() as ToolDetail).output ? (
-              <View class="pt-1 border-t border-border/45">
+              <View class={hasAbove() ? "pt-1 border-t border-border/45" : ""}>
                 <Text class="text-[11px] font-mono text-muted-foreground leading-4">
                   {(detailState() as ToolDetail).output}
                 </Text>
@@ -345,16 +346,16 @@ export function ExecutionDetails(props: {
     const rowInner = (
       <View
         style={inspectable() ? continuousSurface(7) : undefined}
-        class={`self-start max-w-full flex-row items-center gap-1.5 py-0.5 min-w-0 ${
+        class={`w-full flex-row items-center gap-1.5 py-0.5 min-w-0 ${
           inspectable() ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
         }`}
       >
         {running() ? (
           <View class="shrink-0 w-1.5 h-1.5 rounded-full bg-sky-500" />
         ) : failed() ? (
-          <Icon name="close" size={11} tone="destructive" />
+          <Icon name="close" size={11} tone="amber" />
         ) : null}
-        <Text class={`shrink-0 text-[13px] ${failed() ? "text-destructive font-medium" : "text-muted-foreground"}`}>
+        <Text class={`shrink-0 text-[13px] ${failed() ? "text-amber-600" : "text-muted-foreground"}`}>
           {verb().label}
         </Text>
         {ext() ? (
@@ -364,7 +365,7 @@ export function ExecutionDetails(props: {
         ) : null}
         <Text
           class={`shrink min-w-0 text-[13px] font-medium line-clamp-1 ${
-            failed() ? "text-destructive" : "text-foreground/90"
+            failed() ? "text-foreground/80" : "text-foreground/90"
           }`}
         >
           {displayTarget()}
@@ -383,8 +384,8 @@ export function ExecutionDetails(props: {
           </View>
         ) : null}
         {row().exit_code != null && row().exit_code !== 0 ? (
-          <View style={continuousSurface(4)} class="shrink-0 px-1 py-0.5 bg-destructive/12">
-            <Text class="text-[10px] font-mono text-destructive">exit {row().exit_code}</Text>
+          <View style={continuousSurface(4)} class="shrink-0 px-1 py-0.5 bg-amber-500/12">
+            <Text class="text-[10px] font-mono text-amber-700">exit {row().exit_code}</Text>
           </View>
         ) : null}
         {running() ? (
@@ -401,14 +402,14 @@ export function ExecutionDetails(props: {
     );
 
     return (
-      <View class="min-w-0">
+      <View class="w-full min-w-0">
         {inspectable() ? (
           <View
             role="button"
             accessibilityLabel={local("查看工具详情 " + rawTarget(), "Inspect " + rawTarget())}
             accessibilityState={{ expanded: isExpanded() }}
             onPress={handleRowPress}
-            class="self-start max-w-full min-w-0"
+            class="w-full min-w-0"
           >
             {rowInner}
           </View>
@@ -437,7 +438,7 @@ export function ExecutionDetails(props: {
           accessibilityState={{ expanded: isOpen() }}
           onPress={() => toggleThought(entry().key)}
           style={continuousSurface(7)}
-          class="self-start max-w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70"
+          class="w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70 min-w-0"
         >
           <Text class="shrink-0 text-[13px] text-muted-foreground">{title()}</Text>
           {!entry().durationSec && entry().snippet ? (
@@ -448,7 +449,7 @@ export function ExecutionDetails(props: {
           <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
         </View>
         {isOpen() ? (
-          <View class="mt-1 pl-3 border-l border-border/65 max-w-[640px]">
+          <View class="mt-1 pl-3 border-l border-border/65 w-full">
             <Text class="text-[13px] leading-[20px] text-muted-foreground/90">
               {entry().text}
             </Text>
@@ -471,7 +472,7 @@ export function ExecutionDetails(props: {
           accessibilityLabel={local("展开连续" + verb().groupLabel + " " + count() + " 次", "Expand " + count() + " " + verb().groupLabel + " calls")}
           onPress={() => toggleRun(run().key)}
           style={continuousSurface(7)}
-          class="self-start max-w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70"
+          class="w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70 min-w-0"
         >
           <Text class="shrink-0 text-[13px] text-muted-foreground">{verb().label}</Text>
           <Text class="shrink min-w-0 text-[13px] font-medium text-foreground/90 line-clamp-1">
@@ -495,7 +496,7 @@ export function ExecutionDetails(props: {
     total() ? local("工具调用 " + total() + " 次", total() + " tool calls") : local("请求详情", "Request details");
 
   return (
-    <>{visible() ? <View class="gap-2 min-w-0 max-w-[680px]">
+    <>{visible() ? <View class="gap-2 min-w-0 w-full max-w-[640px]">
       <View
         role="button"
         accessibilityLabel={local("查看执行记录", "Show activity")}
@@ -520,7 +521,7 @@ export function ExecutionDetails(props: {
           <View class="w-1.5 h-1.5 rounded-full bg-sky-500" />
         ) : null}
         {failedCount() > 0 ? (
-          <Text class="text-xs font-medium text-destructive">
+          <Text class="text-xs font-medium text-amber-600/90">
             {local("失败 " + failedCount(), failedCount() + " failed")}
           </Text>
         ) : null}
@@ -536,7 +537,7 @@ export function ExecutionDetails(props: {
       {plan().length > 0 && (open() || live()) ? (
         <View
           style={continuousSurface(12)}
-          class="px-3.5 py-2.5 bg-background/85 border border-border/75 gap-1.5 max-w-[640px]"
+          class="px-3.5 py-2.5 bg-background/85 border border-border/75 gap-1.5 w-full"
         >
           <View class="flex-row items-center justify-between">
             <Text class="text-xs font-medium text-muted-foreground">
@@ -679,7 +680,7 @@ export function ExecutionDetails(props: {
       {changedFiles().count > 0 ? (
         <View
           style={continuousSurface(12)}
-          class="px-3.5 py-2 bg-background/85 border border-border/75 gap-1.5 max-w-[640px]"
+          class="px-3.5 py-2 bg-background/85 border border-border/75 gap-1.5 w-full"
         >
           <View class="flex-row items-center gap-2 min-w-0">
             <View
@@ -731,7 +732,7 @@ export function ExecutionDetails(props: {
                             : undefined
                         }
                         style={clickable() ? continuousSurface(6) : undefined}
-                        class={`self-start max-w-full flex-row items-center gap-1.5 py-0.5 ${
+                        class={`w-full flex-row items-center gap-1.5 py-0.5 min-w-0 ${
                           clickable() ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
                         }`}
                       >

@@ -696,12 +696,7 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			attachOutputDetail(&ch, upd.Kind, upd.Status == "failed", upd.RawOutput)
 		}
 		if upd.Status == "" || upd.Status == "pending" || upd.Status == "in_progress" || upd.Status == "running" {
-			title := strings.TrimSpace(upd.Title)
-			stage := "正在调用工具…"
-			if title != "" {
-				stage = "正在执行 " + truncate(title, 36) + "…"
-			}
-			ch.Stage = stage
+			ch.Stage = acpToolStage(upd.Kind, ch.Tool.Target, upd.Title)
 			ch.ExternalAction = upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)
 			turn.emit(ch)
 		} else {
@@ -720,6 +715,35 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			turn.mu.Unlock()
 		}
 	}
+}
+
+func acpToolStage(kind, target, title string) string {
+	verb := "正在调用"
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read":
+		verb = "正在查看"
+	case "edit", "write":
+		verb = "正在修改"
+	case "search":
+		verb = "正在搜索"
+	case "execute":
+		verb = "正在执行"
+	}
+	label := strings.TrimSpace(target)
+	if label == "" {
+		clean := strings.TrimSpace(title)
+		clean = strings.TrimPrefix(clean, "File ")
+		if strings.Contains(clean, "/") {
+			if base := traceName(filepath.Base(clean)); base != "" {
+				clean = base
+			}
+		}
+		label = strings.TrimRight(clean, ".… ")
+	}
+	if label == "" {
+		return verb + "工具…"
+	}
+	return verb + " " + strings.TrimRight(truncate(label, 32), ".…") + "…"
 }
 
 type acpToolCall struct {

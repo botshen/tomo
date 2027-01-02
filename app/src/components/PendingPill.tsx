@@ -33,7 +33,10 @@ export function PendingPill(props: PendingPillProps) {
   });
 
   const summary = computed(() => {
-    const parts = [stageLabel(props.stage())];
+    const rawStage = stageLabel(props.stage())
+      .replace(/\.{2,}…|…\.{2,}|\.{4,}/g, "…")
+      .replace(/\s+File\s+(?:\.\.\/)+[^\s…]*\//g, " ");
+    const parts = [rawStage];
     const s = sec();
     if (s) parts.push(`${s}s`);
     const m = metrics();
