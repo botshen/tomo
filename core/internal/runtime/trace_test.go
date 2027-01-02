@@ -75,3 +75,47 @@ func TestCLITraceDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestToolDiffRedactionAndPlanExtraction(t *testing.T) {
+	// Edit diff counts only actual changed lines after stripping common context.
+	ch := Chunk{Tool: toolEvent("e1", "edit", "running")}
+	ch.toolInput(json.RawMessage(`{"path":"core/runner.go","oldText":"line1\noldA\noldB\nline4","newText":"line1\nnewA\nline4"}`))
+	if ch.Tool.Added != 1 || ch.Tool.Removed != 2 || !ch.Tool.HasDetail || ch.ToolDetail == nil || ch.ToolDetail.Kind != "diff" {
+		t.Fatalf("unexpected edit diff stats: tool=%+v detail=%+v", ch.Tool, ch.ToolDetail)
+	}
+	if !strings.Contains(ch.ToolDetail.Diff, "- oldA") || !strings.Contains(ch.ToolDetail.Diff, "+ newA") {
+		t.Fatalf("missing diff lines: %q", ch.ToolDetail.Diff)
+	}
+	// JSON-marshaled ToolRecord must never include raw source/secrets.
+	rawTool, _ := json.Marshal(ch.Tool)
+	if strings.Contains(string(rawTool), "oldA") || strings.Contains(string(rawTool), "newA") {
+		t.Fatalf("ToolRecord leaked diff text: %s", rawTool)
+	}
+
+	// Command redaction strips Bearer tokens, sk- keys, and env assignments.
+	cmd := Chunk{Tool: toolEvent("c1", "bash", "running")}
+	cmd.toolInput(json.RawMessage(`{"command":"API_KEY=supersecret curl -H 'Authorization: Bearer my-secret-token-1234' https://user:pass@api.test/v1 sk-1234567890abcdef"}`))
+	if cmd.ToolDetail == nil || strings.Contains(cmd.ToolDetail.Summary, "supersecret") ||
+		strings.Contains(cmd.ToolDetail.Summary, "my-secret-token-1234") ||
+		strings.Contains(cmd.ToolDetail.Summary, "1234567890abcdef") ||
+		strings.Contains(cmd.ToolDetail.Summary, "user:pass") {
+		t.Fatalf("command redaction leaked secret: %+v", cmd.ToolDetail)
+	}
+
+	// Command results keep bounded redacted output; read results never do.
+	bashRes := toolResultWithOutput("c1", "bash", false, []byte(`{"content":[{"type":"text","text":"ok\nPASS\nBearer secret-99999999"}]}`))
+	if bashRes.ToolDetail == nil || !strings.Contains(bashRes.ToolDetail.Output, "PASS") || strings.Contains(bashRes.ToolDetail.Output, "secret-99999999") {
+		t.Fatalf("unexpected bash output detail: %+v", bashRes.ToolDetail)
+	}
+	readRes := toolResultWithOutput("r1", "read", false, []byte(`{"content":[{"type":"text","text":"secret-file-body"}]}`))
+	if readRes.ToolDetail != nil || readRes.Tool.HasDetail {
+		t.Fatalf("read tool must never capture file body into ToolDetail: %+v", readRes.ToolDetail)
+	}
+
+	// TodoWrite extracts structured plan steps.
+	planCh := Chunk{Tool: toolEvent("p1", "TodoWrite", "running")}
+	planCh.toolInput(json.RawMessage(`{"todos":[{"content":"Inspect bridge","status":"completed"},{"content":"Add tests","status":"in_progress"}]}`))
+	if len(planCh.Plan) != 2 || planCh.Plan[0].Status != "completed" || planCh.Plan[1].Status != "in_progress" {
+		t.Fatalf("unexpected plan steps: %+v", planCh.Plan)
+	}
+}

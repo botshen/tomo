@@ -34,11 +34,34 @@ export interface ToolRecord {
   id: string;
   name: string;
   target?: string;
+  lines?: string;
+  added?: number;
+  removed?: number;
+  has_detail?: boolean;
   started: string;
   state: string;
   elapsed_ms?: number;
   result_bytes?: number;
   exit_code?: number;
+}
+
+export interface ToolDetail {
+  kind?: "diff" | "command" | "search" | "read" | "other";
+  summary?: string;
+  diff?: string;
+  output?: string;
+}
+
+export interface ThoughtSpan {
+  start: number;
+  end: number;
+  after_tool: number;
+  started?: string;
+}
+
+export interface PlanStep {
+  label: string;
+  status: "pending" | "in_progress" | "completed";
 }
 
 export interface RequestTrace {
@@ -60,6 +83,8 @@ export interface RequestTrace {
 export interface TurnTrace {
   requests?: RequestTrace[];
   tools?: ToolRecord[];
+  thoughts?: ThoughtSpan[];
+  plan?: PlanStep[];
   dropped?: number;
 }
 
@@ -281,4 +306,90 @@ export function turnDurationLabel(
   if (msg.status === "cancelled") return (english ? "Stopped after " : "已停止 · ") + took;
   if (msg.status === "error") return (english ? "Interrupted after " : "已中断 · ") + took;
   return (english ? "Took " : "用时 ") + took;
+}
+
+export type TimelineEntry =
+  | { type: "thought"; key: string; text: string; snippet: string; started?: string }
+  | { type: "run"; key: string; run: ToolRun };
+
+/**
+ * Interleaves ThoughtSpan slices (UTF-16 offsets into message.thinking) with
+ * folded tool runs in chronological order for the visible tool slice
+ * [windowStart, windowEnd).
+ */
+export function buildInterleavedTimeline(
+  runs: ToolRun[],
+  thoughts: ThoughtSpan[] | undefined,
+  thinking: string | undefined,
+  windowStart: number,
+  windowEnd: number,
+  includeTrailing: boolean,
+): TimelineEntry[] {
+  if (!thoughts?.length || !thinking) {
+    return runs.map((run) => ({ type: "run", key: run.key, run }));
+  }
+  const out: TimelineEntry[] = [];
+  const emitted = new Set<number>();
+  const pushThoughtsUpTo = (pos: number, minPos: number) => {
+    for (let i = 0; i < thoughts.length; i++) {
+      if (emitted.has(i)) continue;
+      const sp = thoughts[i];
+      if (sp.after_tool < minPos || sp.after_tool > pos) continue;
+      emitted.add(i);
+      const raw = thinking.slice(sp.start, sp.end).trim();
+      if (!raw) continue;
+      out.push({
+        type: "thought",
+        key: `thought:${sp.after_tool}:${sp.start}`,
+        text: raw,
+        snippet: thinkingHeaderSnippet(raw, 72),
+        started: sp.started,
+      });
+    }
+  };
+
+  let cursor = windowStart;
+  for (const run of runs) {
+    pushThoughtsUpTo(cursor, windowStart);
+    out.push({ type: "run", key: run.key, run });
+    cursor += run.items.length;
+  }
+  if (includeTrailing) {
+    pushThoughtsUpTo(Number.MAX_SAFE_INTEGER, windowStart);
+  } else {
+    pushThoughtsUpTo(windowEnd, windowStart);
+  }
+  return out;
+}
+
+export function summarizePlanProgress(plan?: PlanStep[]): {
+  completed: number;
+  total: number;
+  activeLabel: string;
+} {
+  if (!plan?.length) return { completed: 0, total: 0, activeLabel: "" };
+  let completed = 0;
+  let activeLabel = "";
+  for (const step of plan) {
+    if (step.status === "completed") completed++;
+    else if (step.status === "in_progress" && !activeLabel) activeLabel = step.label;
+  }
+  return { completed, total: plan.length, activeLabel };
+}
+
+export interface DiffLine {
+  kind: "add" | "del" | "meta" | "ctx";
+  text: string;
+}
+
+export function parseDiffLines(diff: string): DiffLine[] {
+  if (!diff) return [];
+  return diff.split("\n").map((line) => {
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") || line.startsWith("…")) {
+      return { kind: "meta", text: line };
+    }
+    if (line.startsWith("+")) return { kind: "add", text: line };
+    if (line.startsWith("-")) return { kind: "del", text: line };
+    return { kind: "ctx", text: line };
+  });
 }

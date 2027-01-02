@@ -104,6 +104,21 @@ export function retrySave() {
   return reqJSON<{saved:boolean}>("/api/storage/retry", {method:"POST"});
 }
 
+export async function fetchToolDetail(
+  roomId: string,
+  messageId: string,
+  toolId: string,
+): Promise<{ kind?: "diff" | "command" | "search" | "read" | "other"; summary?: string; diff?: string; output?: string } | null> {
+  if (!roomId || !messageId || !toolId) return null;
+  try {
+    return await reqJSON<{ kind?: "diff" | "command" | "search" | "read" | "other"; summary?: string; diff?: string; output?: string }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/tools/${encodeURIComponent(toolId)}`,
+    );
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchHealth(): Promise<boolean> {
   try {
     const data = await reqJSON<{ ok: boolean; profile?: string }>("/api/health");

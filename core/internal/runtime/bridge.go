@@ -191,6 +191,72 @@ var hopHeaders = map[string]bool{
 	"Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "Content-Length": true,
 }
 
+type bridgeModelCaps struct {
+	ContextWindow int
+	MaxTokens     int
+	Reasoning     bool
+}
+
+// inferBridgeModelCaps gives Pi realistic context-window, output-limit and
+// reasoning hints for models on custom OpenAI-compatible gateways so Pi neither
+// compacts 256k/1M models prematurely nor overflows 32k models.
+func inferBridgeModelCaps(modelID, effort string) bridgeModelCaps {
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	caps := bridgeModelCaps{ContextWindow: 128_000, MaxTokens: 16_384}
+	switch {
+	case strings.Contains(m, "gemini-2.5") || strings.Contains(m, "gemini-3") || strings.Contains(m, "gemini-4"):
+		caps = bridgeModelCaps{ContextWindow: 1_000_000, MaxTokens: 65_536, Reasoning: true}
+	case strings.Contains(m, "claude-"):
+		caps = bridgeModelCaps{ContextWindow: 200_000, MaxTokens: 32_768, Reasoning: !strings.Contains(m, "haiku-3")}
+	case strings.Contains(m, "deepseek-v4"):
+		caps = bridgeModelCaps{ContextWindow: 256_000, MaxTokens: 65_536, Reasoning: true}
+	case strings.Contains(m, "deepseek-r1") || strings.Contains(m, "deepseek-reasoner"):
+		caps = bridgeModelCaps{ContextWindow: 128_000, MaxTokens: 32_768, Reasoning: true}
+	case strings.Contains(m, "deepseek"):
+		caps = bridgeModelCaps{ContextWindow: 128_000, MaxTokens: 16_384}
+	case strings.Contains(m, "kimi-k2") || strings.Contains(m, "kimi-k3"):
+		caps = bridgeModelCaps{ContextWindow: 256_000, MaxTokens: 32_768, Reasoning: true}
+	case strings.Contains(m, "qwen3") || strings.Contains(m, "qwen4") || strings.Contains(m, "qwq"):
+		caps = bridgeModelCaps{ContextWindow: 256_000, MaxTokens: 32_768, Reasoning: true}
+	case strings.Contains(m, "glm-5") || strings.Contains(m, "glm-4.5"):
+		caps = bridgeModelCaps{ContextWindow: 200_000, MaxTokens: 32_768, Reasoning: true}
+	case strings.Contains(m, "gpt-5") || strings.Contains(m, "gpt-6") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
+		caps = bridgeModelCaps{ContextWindow: 256_000, MaxTokens: 32_768, Reasoning: true}
+	case strings.Contains(m, "doubao-seed"):
+		caps = bridgeModelCaps{ContextWindow: 256_000, MaxTokens: 32_768, Reasoning: !strings.Contains(m, "nothinking")}
+	case strings.Contains(m, "minimax-m2") || strings.Contains(m, "minimax-m4"):
+		caps = bridgeModelCaps{ContextWindow: 200_000, MaxTokens: 32_768, Reasoning: true}
+	}
+	if strings.Contains(m, "thinking") || strings.Contains(m, "reason") {
+		caps.Reasoning = true
+	}
+	if strings.Contains(m, "nothinking") {
+		caps.Reasoning = false
+	}
+	// Honor explicit context suffixes such as "-4k", "-32k", "-128k", "-256k".
+	switch {
+	case strings.HasSuffix(m, "-4k"):
+		caps.ContextWindow = 4_096
+		caps.MaxTokens = min(caps.MaxTokens, 2_048)
+	case strings.HasSuffix(m, "-8k"):
+		caps.ContextWindow = 8_192
+		caps.MaxTokens = min(caps.MaxTokens, 4_096)
+	case strings.HasSuffix(m, "-32k"):
+		caps.ContextWindow = 32_768
+		caps.MaxTokens = min(caps.MaxTokens, 8_192)
+	case strings.HasSuffix(m, "-128k"):
+		caps.ContextWindow = 128_000
+	case strings.HasSuffix(m, "-256k"):
+		caps.ContextWindow = 256_000
+	case strings.HasSuffix(m, "-1m"):
+		caps.ContextWindow = 1_000_000
+	}
+	if eff := strings.ToLower(strings.TrimSpace(effort)); eff != "" {
+		caps.Reasoning = eff != "off"
+	}
+	return caps
+}
+
 func forwardBridge(w http.ResponseWriter, r *http.Request, g *bridgeGrant, body []byte) {
 	round := int(g.rounds.Add(1))
 	emit := g.emit
@@ -253,9 +319,11 @@ func forwardBridge(w http.ResponseWriter, r *http.Request, g *bridgeGrant, body 
 	g.recordStatus(res.StatusCode, nil, "")
 	w.WriteHeader(res.StatusCode)
 	rc := http.NewResponseController(w)
+	idleBody := newIdleTimeoutReader(res.Body, chatStreamIdleTimeout)
+	defer idleBody.Close()
 	buf := make([]byte, 32<<10)
 	for {
-		n, readErr := res.Body.Read(buf)
+		n, readErr := idleBody.Read(buf)
 		if n > 0 {
 			if _, err := w.Write(buf[:n]); err != nil {
 				return
@@ -264,7 +332,14 @@ func forwardBridge(w http.ResponseWriter, r *http.Request, g *bridgeGrant, body 
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
-				emit(Chunk{Stage: "模型流中断，Pi 正在恢复…"})
+				if errors.Is(readErr, errChatStreamIdle) {
+					emit(Chunk{Stage: "模型流长时间无响应，Pi 正在重试…"})
+				} else {
+					emit(Chunk{Stage: "模型流中断，Pi 正在恢复…"})
+				}
+				// Force an abrupt connection close instead of a clean chunked
+				// EOF so Pi treats the stalled stream as interrupted and retries.
+				panic(http.ErrAbortHandler)
 			}
 			return
 		}

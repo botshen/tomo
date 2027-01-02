@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tomo.dev/core/internal/discover"
+	"tomo.dev/core/internal/model"
 )
 
 // codexAppClient manages a persistent warm `codex app-server --listen stdio://`
@@ -600,9 +601,14 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		var p struct {
 			Item struct {
 				ID, Type, Phase, Text, Status, Tool, Command string
-				Changes                                      []struct{ Path string }
-				ExitCode                                     *int
-				Arguments                                    json.RawMessage
+				AggregatedOutput                             string `json:"aggregatedOutput"`
+				Changes                                      []struct {
+					Path string `json:"path"`
+					Kind string `json:"kind"`
+					Diff string `json:"diff"`
+				}
+				ExitCode  *int
+				Arguments json.RawMessage
 			}
 		}
 		if json.Unmarshal(paramsRaw, &p) != nil {
@@ -625,10 +631,41 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 				ch.toolInput(p.Item.Arguments)
 				if p.Item.Type == "commandExecution" {
 					ch.Tool.Target = commandLabel(p.Item.Command)
+					var det model.ToolDetail
+					det.Kind = "command"
+					if clean := redactTraceText(p.Item.Command, 320, 4, false); clean != "" {
+						det.Summary = "$ " + clean
+					}
+					if p.Item.AggregatedOutput != "" {
+						det.Output = redactTraceText(p.Item.AggregatedOutput, 1200, 18, true)
+					}
+					if det.Summary != "" || det.Output != "" {
+						ch.Tool.HasDetail = true
+						ch.ToolDetail = &det
+					}
 				}
 				if len(p.Item.Changes) > 0 {
 					raw, _ := json.Marshal(p.Item.Changes[0])
 					ch.toolInput(raw)
+					var totalAdd, totalRem int
+					var diffs []string
+					for _, change := range p.Item.Changes {
+						if change.Diff != "" {
+							a, r, prev := parseUnifiedDiffStats(change.Diff)
+							totalAdd += a
+							totalRem += r
+							if prev != "" && len(diffs) < 2 {
+								diffs = append(diffs, prev)
+							}
+						}
+					}
+					if totalAdd > 0 || totalRem > 0 {
+						ch.Tool.Added, ch.Tool.Removed = totalAdd, totalRem
+					}
+					if len(diffs) > 0 {
+						ch.Tool.HasDetail = true
+						ch.ToolDetail = &model.ToolDetail{Kind: "diff", Diff: redactTraceText(strings.Join(diffs, "\n"), 1200, 26, false)}
+					}
 				}
 				if method == "item/started" {
 					ch.Stage = "正在调用工具…"
@@ -664,6 +701,28 @@ func (c *codexAppClient) handleNotification(method string, paramsRaw json.RawMes
 		if json.Unmarshal(paramsRaw, &p) == nil && p.Delta != "" {
 			if turn := c.getTurn(p.ThreadID); turn != nil {
 				turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: p.Delta})
+			}
+		}
+
+	case "turn/plan/updated":
+		var p struct {
+			ThreadID string `json:"threadId"`
+			Plan     []struct {
+				Step   string `json:"step"`
+				Status string `json:"status"`
+			} `json:"plan"`
+		}
+		if json.Unmarshal(paramsRaw, &p) == nil && len(p.Plan) > 0 {
+			if turn := c.getTurn(p.ThreadID); turn != nil {
+				var steps []model.PlanStep
+				for _, item := range p.Plan {
+					if lbl := strings.TrimSpace(item.Step); lbl != "" {
+						steps = append(steps, model.PlanStep{Label: redactTraceText(lbl, 160, 1, false), Status: normalizePlanStatus(item.Status)})
+					}
+				}
+				if len(steps) > 0 {
+					turn.emit(Chunk{Plan: steps})
+				}
 			}
 		}
 

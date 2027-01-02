@@ -304,6 +304,14 @@ func (s *Server) collaborationRoutes() {
 	bridge := runtime.BridgeHandler()
 	s.mux.Handle("POST /api/bridge/{host}/v1/chat/completions", bridge)
 	s.mux.Handle("GET /api/bridge/{host}/v1/models", bridge)
+	s.mux.HandleFunc("GET /api/rooms/{id}/messages/{mid}/tools/{tid}", func(w http.ResponseWriter, r *http.Request) {
+		detail, ok := s.rooms.ToolDetail(r.PathValue("id"), r.PathValue("mid"), r.PathValue("tid"))
+		if !ok {
+			writeErr(w, http.StatusNotFound, "tool detail unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
+	})
 }
 
 func runResponse(w http.ResponseWriter, x model.Run, err error) {

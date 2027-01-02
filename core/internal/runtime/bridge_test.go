@@ -162,6 +162,70 @@ func TestExhaustedBalanceIsNotPermissionOrRateLimit(t *testing.T) {
 	}
 }
 
+func TestInferBridgeModelCaps(t *testing.T) {
+	ds4 := inferBridgeModelCaps("mlamp/deepseek-v4.1-flash", "")
+	if ds4.ContextWindow != 256_000 || !ds4.Reasoning {
+		t.Fatalf("expected DeepSeek V4 256k reasoning, got %+v", ds4)
+	}
+	gem := inferBridgeModelCaps("gemini-3.1-pro", "")
+	if gem.ContextWindow != 1_000_000 || !gem.Reasoning {
+		t.Fatalf("expected Gemini 1M reasoning, got %+v", gem)
+	}
+	small := inferBridgeModelCaps("Doubao-lite-32k", "")
+	if small.ContextWindow != 32_768 || small.MaxTokens != 8_192 {
+		t.Fatalf("expected 32k suffix respected, got %+v", small)
+	}
+	off := inferBridgeModelCaps("mlamp/deepseek-v4.1-flash", "off")
+	if off.Reasoning {
+		t.Fatalf("explicit effort=off must disable reasoning, got %+v", off)
+	}
+}
+
+func TestBridgeAbortsOnMidStreamIdle(t *testing.T) {
+	origIdle := chatStreamIdleTimeout
+	chatStreamIdleTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { chatStreamIdleTimeout = origIdle })
+
+	release := make(chan struct{})
+	defer close(release)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"part"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	local := httptest.NewServer(bridgeMux())
+	defer local.Close()
+	t.Setenv("TOMO_API_URL", local.URL)
+
+	var sawIdleStage atomic.Bool
+	token, _, revoke := issueBridgeGrant(upstream.URL+"/v1", "sk-real", "m1", func(c Chunk) {
+		if strings.Contains(c.Stage, "长时间无响应") {
+			sawIdleStage.Store(true)
+		}
+	})
+	defer revoke()
+
+	req, _ := http.NewRequest(http.MethodPost, bridgeBaseURL(upstream.URL+"/v1")+"/chat/completions", strings.NewReader(`{"model":"m1","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	_, readErr := io.ReadAll(res.Body)
+	if readErr == nil {
+		t.Fatal("expected abrupt stream read error on mid-stream idle stall, got clean EOF")
+	}
+	if !sawIdleStage.Load() {
+		t.Fatal("expected idle retry stage emitted")
+	}
+}
+
 func TestUseCodingHarness(t *testing.T) {
 	t.Setenv("TOMO_OPENAI_HARNESS", "")
 	ws := Request{Room: model.Room{WorkDir: "/tmp/project"}}

@@ -55,9 +55,11 @@ type ReplyText struct {
 
 // Chunk is emitted incrementally while a bot streams its turn.
 type Chunk struct {
-	ToolDelta bool
-	Tool      *model.ToolRecord
-	Request   *RequestEvent
+	ToolDelta  bool
+	Tool       *model.ToolRecord
+	ToolDetail *model.ToolDetail `json:"-"`
+	Plan       []model.PlanStep
+	Request    *RequestEvent
 	// A provider reported an action that may have side effects. No arguments
 	// or command content travel through this flag.
 	ExternalAction   bool
@@ -207,6 +209,7 @@ var piBridgeExtension []byte
 // tomod credential bridge instead of Pi's own configured providers.
 type piBridge struct {
 	baseURL, token, model, name string
+	contextWindow, maxTokens    int
 	reasoning, images           bool
 }
 
@@ -291,6 +294,7 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 		provider, _ := json.Marshal(map[string]any{
 			"baseUrl": bridge.baseURL, "model": bridge.model, "name": bridge.name,
 			"reasoning": bridge.reasoning, "images": bridge.images,
+			"contextWindow": bridge.contextWindow, "maxTokens": bridge.maxTokens,
 		})
 		cmd.Env = append(cmd.Env, "TOMO_BRIDGE_TOKEN="+bridge.token, "TOMO_BRIDGE_PROVIDER="+string(provider))
 		cmd.Env = withLoopbackNoProxy(cmd.Env)
@@ -347,7 +351,7 @@ func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chun
 				ch.toolInput(ev.Args)
 				emit(ch)
 			} else {
-				ch := toolResult(ev.ToolCallID, ev.ToolName, ev.IsError, len(ev.Result))
+				ch := toolResultWithOutput(ev.ToolCallID, ev.ToolName, ev.IsError, ev.Result)
 				ch.Stage = "正在处理工具结果…"
 				emit(ch)
 			}
@@ -467,6 +471,7 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 	tokens := 0
 	realTokens := 0
 	streamed := false
+	toolNames := map[string]string{}
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "{") {
@@ -512,7 +517,7 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 			if json.Unmarshal([]byte(line), &result) == nil {
 				for _, part := range result.Message.Content {
 					if part.Type == "tool_result" {
-						emit(toolResult(part.ID, "", part.Failed, len(part.Content)))
+						emit(toolResultWithOutput(part.ID, toolNames[part.ID], part.Failed, part.Content))
 					}
 				}
 			}
@@ -522,13 +527,17 @@ func (r *MultiRunner) runClaude(ctx context.Context, req Request, emit func(Chun
 		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Type == "content_block_start" && ev.Event.Block.Type == "tool_use" {
 			increment(&meter.tools)
+			if ev.Event.Block.ID != "" {
+				toolNames[ev.Event.Block.ID] = ev.Event.Block.Name
+			}
 			ch := Chunk{Tool: toolEvent(ev.Event.Block.ID, ev.Event.Block.Name, "running"), Stage: "正在调用工具…", ExternalAction: uncertainTool(ev.Event.Block.Name)}
 			ch.toolInput(ev.Event.Block.Input)
 			emit(ch)
 		}
 		if ev.Type == "stream_event" && ev.Event != nil && ev.Event.Delta != nil {
 			if ev.Event.Delta.Thinking != "" {
-				emit(Chunk{Stage: "思考中…", ThinkingDelta: ev.Event.Delta.Thinking})
+				tokens += max(1, len([]rune(ev.Event.Delta.Thinking))/2)
+				emit(Chunk{Stage: "思考中…", ThinkingDelta: ev.Event.Delta.Thinking, CompletionTokens: tokens})
 			}
 			if ev.Event.Delta.Text != "" {
 				streamed = true
@@ -698,13 +707,16 @@ func (r *MultiRunner) runOpenAIViaPi(ctx context.Context, req Request, emit func
 			images = true
 		}
 	}
+	caps := inferBridgeModelCaps(modelID, req.Member.Effort)
 	res, err := r.runPiWith(ctx, req, safeEmit, &piBridge{
-		baseURL:   bridgeBaseURL(base),
-		token:     token,
-		model:     modelID,
-		name:      gatewayHost(base),
-		reasoning: strings.TrimSpace(req.Member.Effort) != "",
-		images:    images,
+		baseURL:       bridgeBaseURL(base),
+		token:         token,
+		model:         modelID,
+		name:          gatewayHost(base),
+		contextWindow: caps.ContextWindow,
+		maxTokens:     caps.MaxTokens,
+		reasoning:     caps.Reasoning,
+		images:        images,
 	})
 	if err != nil && ctx.Err() == nil && !grant.used() && !produced.Load() {
 		return res, err, true

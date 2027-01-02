@@ -2619,3 +2619,70 @@ test("persistent execution details reopen from history after an idle retry", asy
   await app.press("查看执行记录");
   expect(app.shows("请求诊断")).toBe(false);
 });
+
+test("execution details render plan progress, interleaved thought steps, diff stats and expandable details", async () => {
+  const started = messages[0].created_at;
+  const thinking = "先检查网关超时逻辑然后补齐单元测试";
+  const bot: Message = {
+    ...messages[0],
+    id: "rich-trace",
+    author_kind: "bot",
+    author_name: "Lead",
+    content: "已完成修复",
+    thinking,
+    elapsed_ms: 14_200,
+    usage: { tool_calls: 2 },
+    trace: {
+      requests: [{ started, engine: "pi", model: "deepseek", round: 1, attempt: 1, phase: "output", status: 200, elapsed_ms: 14_200 }],
+      plan: [
+        { label: "补齐桥接超时", status: "completed" },
+        { label: "运行回归测试", status: "in_progress" },
+      ],
+      thoughts: [
+        { start: 0, end: 9, after_tool: 0, started },
+        { start: 9, end: 17, after_tool: 1, started },
+      ],
+      tools: [
+        { id: "e1", name: "edit", target: "bridge.go", added: 12, removed: 3, has_detail: true, started, state: "completed", elapsed_ms: 18 },
+        { id: "c1", name: "bash", target: "go test", has_detail: true, started, state: "completed", elapsed_ms: 920 },
+      ],
+    },
+  };
+  const app = await openGroup(room("root"), 1180, [], [...messages, bot]);
+  await app.waitFor("计划 1/2");
+  expect(app.shows("用时 14.2s")).toBe(true);
+  await app.press("查看执行记录");
+  await app.waitFor("执行计划");
+  const text = () => app.texts().join("\n");
+  expect(text().includes("补齐桥接超时")).toBe(true);
+  expect(text().includes("先检查网关超时逻辑")).toBe(true);
+  expect(text().includes("+12")).toBe(true);
+  expect(text().includes("-3")).toBe(true);
+  await app.press("查看工具详情 bridge.go");
+  await app.waitFor("该操作详情仅保留在本次会话内存中。");
+});
+
+test("single request keeps completed thoughts and diagnostics compact", async () => {
+  const thinking = "用户发来一句问候，可以直接用中文回应。";
+  const bot: Message = {
+    ...messages[0], id: "simple-reply", author_name: "Lead", author_kind: "bot",
+    status: "done", content: "你好！有什么可以帮你的吗？", thinking, elapsed_ms: 333,
+    trace: {
+      tools: [],
+      requests: [{
+        started: messages[0].created_at, engine: "openai", model: "deepseek-v4.1-flash",
+        gateway: "gateway.test", round: 1, attempt: 1, phase: "output", status: 200,
+        sent_ms: 61, headers_ms: 272, first_ms: 273, elapsed_ms: 334,
+      }],
+    },
+  };
+  const app = await openGroup(room("root"), 1180, [], [...messages, bot]);
+  await app.waitFor("请求详情");
+  expect(app.shows(thinking)).toBe(false);
+  await app.press("查看执行记录");
+  await app.waitFor("HTTP 200");
+  expect(app.shows("请求诊断")).toBe(false);
+  expect(app.shows("已收到模型活动")).toBe(false);
+  await app.press("思考过程");
+  await app.waitFor(thinking);
+});

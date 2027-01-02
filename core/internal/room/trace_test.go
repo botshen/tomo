@@ -113,3 +113,56 @@ func TestIdleCannotReplayActivity(t *testing.T) {
 		awaitRun(t, s, lead.Team.RunID, false)
 	}
 }
+
+func TestTraceInterleavedThoughtsPlanAndToolDetails(t *testing.T) {
+	m := &model.Message{ID: "m1", RoomID: "rm1"}
+	beginTrace(m, model.Member{Engine: model.EnginePi, Model: "deepseek"})
+
+	// Pass 1 thinking (with emoji to verify UTF-16 code-unit offsets)
+	d1 := "先看🔍代码"
+	traceChunk(m, runtime.Chunk{ThinkingDelta: d1})
+	m.Thinking += d1
+	d2 := "再检查测试"
+	traceChunk(m, runtime.Chunk{ThinkingDelta: d2})
+	m.Thinking += d2
+
+	// Tool 1 with ephemeral detail
+	tool1 := &model.ToolRecord{ID: "t1", Name: "edit", Target: "bridge.go", Added: 5, Removed: 2, HasDetail: true, State: "running"}
+	traceChunk(m, runtime.Chunk{
+		Tool:       tool1,
+		ToolDetail: &model.ToolDetail{Kind: "diff", Diff: "- old\n+ new"},
+		Plan:       []model.PlanStep{{Label: "Fix bridge", Status: "completed"}, {Label: "Add UI", Status: "in_progress"}},
+	})
+	traceChunk(m, runtime.Chunk{
+		Tool: &model.ToolRecord{ID: "t1", Name: "edit", State: "completed"},
+	})
+
+	// Pass 2 thinking after tool 1
+	d3 := "修改完成，准备验证"
+	traceChunk(m, runtime.Chunk{ThinkingDelta: d3})
+	m.Thinking += d3
+
+	if m.Trace == nil || len(m.Trace.Thoughts) != 2 {
+		t.Fatalf("expected 2 interleaved thought spans, got %+v", m.Trace)
+	}
+	if m.Trace.Thoughts[0].Start != 0 || m.Trace.Thoughts[0].End != utf16Len(d1+d2) || m.Trace.Thoughts[0].AfterTool != 0 {
+		t.Fatalf("bad span 0: %+v", m.Trace.Thoughts[0])
+	}
+	if m.Trace.Thoughts[1].Start != utf16Len(d1+d2) || m.Trace.Thoughts[1].End != utf16Len(d1+d2+d3) || m.Trace.Thoughts[1].AfterTool != 1 {
+		t.Fatalf("bad span 1: %+v", m.Trace.Thoughts[1])
+	}
+	if len(m.Trace.Plan) != 2 || m.Trace.Plan[0].Status != "completed" {
+		t.Fatalf("missing plan steps: %+v", m.Trace.Plan)
+	}
+	// TurnTrace JSON must not contain ephemeral diff content.
+	raw, _ := json.Marshal(m.Trace)
+	if strings.Contains(string(raw), "+ new") {
+		t.Fatalf("ephemeral diff leaked into TurnTrace JSON: %s", raw)
+	}
+	// Service.ToolDetail returns the in-memory diff on demand.
+	var svc *Service
+	det, ok := svc.ToolDetail("rm1", "m1", "t1")
+	if !ok || det.Diff != "- old\n+ new" {
+		t.Fatalf("expected in-memory tool detail, got ok=%v det=%+v", ok, det)
+	}
+}

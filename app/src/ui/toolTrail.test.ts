@@ -1,5 +1,6 @@
 import { describe, expect, test } from "nsh/test";
 import {
+  buildInterleavedTimeline,
   cleanToolTarget,
   describeLiveActivity,
   formatByteSize,
@@ -8,6 +9,8 @@ import {
   formatThinkingPreview,
   formatToolDuration,
   foldToolRuns,
+  parseDiffLines,
+  summarizePlanProgress,
   summarizeRunTargets,
   thinkingHeaderSnippet,
   toolKind,
@@ -119,5 +122,33 @@ describe("toolTrail formatting helpers", () => {
     expect(turnDurationLabel({ status: "cancelled", created_at: start, elapsed_ms: 8_000 }, now, true)).toBe("Stopped after 8.0s");
     expect(turnDurationLabel({ status: "error", created_at: start, elapsed_ms: 8_000 }, now, false)).toBe("已中断 · 8.0s");
     expect(turnDurationLabel({ status: "done", created_at: start }, now, false)).toBe("");
+  });
+
+  test("buildInterleavedTimeline weaves thinking spans chronologically around tool runs", () => {
+    const t = (id: string, name: string): ToolRecord =>
+      ({ id, name, state: "completed", target: id + ".go", started: "2027-01-02T01:54:00Z" });
+    const runs = foldToolRuns([t("1", "read"), t("2", "edit")]);
+    const thinking = "先看代码准备修改验证结果";
+    const spans = [
+      { start: 0, end: 4, after_tool: 0 },
+      { start: 4, end: 8, after_tool: 1 },
+      { start: 8, end: 12, after_tool: 2 },
+    ];
+    const entries = buildInterleavedTimeline(runs, spans, thinking, 0, 2, true);
+    expect(entries.map((e) => e.type)).toEqual(["thought", "run", "thought", "run", "thought"]);
+    expect(entries[0].type === "thought" && entries[0].text).toBe("先看代码");
+    expect(entries[2].type === "thought" && entries[2].text).toBe("准备修改");
+    expect(entries[4].type === "thought" && entries[4].text).toBe("验证结果");
+  });
+
+  test("summarizePlanProgress and parseDiffLines format checklists and diffs cleanly", () => {
+    const plan = summarizePlanProgress([
+      { label: "Inspect bridge", status: "completed" },
+      { label: "Add UI", status: "in_progress" },
+      { label: "Run tests", status: "pending" },
+    ]);
+    expect(plan).toEqual({ completed: 1, total: 3, activeLabel: "Add UI" });
+    const diff = parseDiffLines("@@ -1,2 +1,2 @@\n- old\n+ new\n  ctx");
+    expect(diff.map((l) => l.kind)).toEqual(["meta", "del", "add", "ctx"]);
   });
 });
