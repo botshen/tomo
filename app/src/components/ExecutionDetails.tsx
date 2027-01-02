@@ -6,13 +6,16 @@ import { motionInWindow, onElapsedSecond } from "../ui/motion";
 import {
   buildInterleavedTimeline,
   cleanToolTarget,
+  fileTypeBadge,
   foldToolRuns,
   formatByteSize,
   formatToolDuration,
   parseDiffLines,
+  summarizeChangedFiles,
   summarizePlanProgress,
   summarizeRunTargets,
   turnDurationLabel,
+  type FileTypeBadge,
   type RequestTrace,
   type TimelineEntry,
   type ToolDetail,
@@ -38,39 +41,63 @@ function phase(r: RequestTrace) {
   }
 }
 
-function actionLabel(name: string): { label: string; tone: "neutral" | "accent" | "warn" } {
+function actionVerb(name: string, running: boolean): { label: string; groupLabel: string; warn?: boolean } {
   const n = (name || "").replace(/^mcp__tomo__/, "").toLowerCase();
   if (n === "read" || n === "tomo_files" || n === "view" || n === "list" || n === "ls") {
-    return { label: local("读取", "Read"), tone: "neutral" };
+    return {
+      label: running ? local("正在读取", "Reading") : local("已查看", "Analyzed"),
+      groupLabel: local("读取", "Read"),
+    };
   }
   if (n === "grep" || n === "search" || n === "find" || n === "glob" || n === "websearch") {
-    return { label: local("搜索", "Search"), tone: "neutral" };
+    return {
+      label: running ? local("正在搜索", "Searching") : local("已搜索", "Searched"),
+      groupLabel: local("搜索", "Search"),
+    };
   }
   if (n === "execute" || n === "bash" || n === "shell" || n === "tomo_terminal" || n === "run" || n === "commandexecution") {
-    return { label: local("命令", "Run"), tone: "accent" };
+    return {
+      label: running ? local("正在执行", "Running") : local("已运行", "Ran"),
+      groupLabel: local("执行", "Run"),
+    };
   }
   if (n === "edit" || n === "write" || n === "patch" || n === "replace" || n === "filechange" || n === "edit_file" || n === "write_file" || n === "multiedit") {
-    return { label: local("修改", "Edit"), tone: "warn" };
+    return {
+      label: running ? local("正在修改", "Editing") : local("已修改", "Edited"),
+      groupLabel: local("修改", "Edit"),
+      warn: true,
+    };
   }
-  if (n === "tomo_delegate") return { label: local("委派", "Delegate"), tone: "accent" };
-  if (n === "tomo_verify") return { label: local("复核", "Verify"), tone: "accent" };
-  if (n === "tomo_checkpoint") return { label: local("快照", "Checkpoint"), tone: "neutral" };
-  if (n === "tomo_send") return { label: local("消息", "Relay"), tone: "neutral" };
-  if (n === "tomo_ask_user") return { label: local("询问", "Ask"), tone: "warn" };
-  return { label: n.replace(/^tomo_/, "") || local("工具", "Tool"), tone: "neutral" };
+  if (n === "tomo_delegate") return { label: local("已委派", "Delegated"), groupLabel: local("委派", "Delegate") };
+  if (n === "tomo_verify") return { label: local("已复核", "Verified"), groupLabel: local("复核", "Verify") };
+  if (n === "tomo_checkpoint") return { label: local("已记录快照", "Checkpointed"), groupLabel: local("快照", "Checkpoint") };
+  if (n === "tomo_send") return { label: local("已转发", "Relayed"), groupLabel: local("消息", "Relay") };
+  if (n === "tomo_ask_user") return { label: local("已询问", "Asked"), groupLabel: local("询问", "Ask"), warn: true };
+  const clean = n.replace(/^tomo_/, "") || local("工具", "Tool");
+  return { label: clean, groupLabel: clean };
 }
 
-function dotClass(state: string): string {
-  switch (state) {
-    case "completed":
-      return "bg-emerald-500/85";
-    case "failed":
-      return "bg-destructive";
-    case "running":
-      return "bg-sky-500";
+function fileBadgeColor(tone: FileTypeBadge["tone"]): string {
+  switch (tone) {
+    case "blue":
+      return "text-blue-600";
+    case "sky":
+      return "text-sky-600";
+    case "cyan":
+      return "text-cyan-600";
+    case "emerald":
+      return "text-emerald-600";
+    case "amber":
+      return "text-amber-600";
+    case "indigo":
+      return "text-indigo-600";
     default:
-      return "bg-muted-foreground/45";
+      return "text-muted-foreground";
   }
+}
+
+function stripLeadingVerb(target: string): string {
+  return target.replace(/^(read|search|grep|find|list|edit|write)\s+/i, "").trim() || target;
 }
 
 function diagnosticMeta(r: RequestTrace, multiple: boolean) {
@@ -115,10 +142,12 @@ export function ExecutionDetails(props: { message: () => Message }) {
   const live = computed(() => ["waiting", "streaming"].includes(props.message().status));
   const open = signal(false);
   const page = signal(0);
+  const filesOpen = signal(false);
   const older = () => (page() + 1) * pageSize < tools().length;
   const dropped = computed(() => trace()?.dropped ?? 0);
   const plan = computed(() => trace()?.plan ?? []);
   const planStats = computed(() => summarizePlanProgress(plan()));
+  const changedFiles = computed(() => summarizeChangedFiles(tools()));
   const windowBounds = computed(() => {
     if (!open()) {
       if (!live()) return { start: 0, end: 0 };
@@ -132,9 +161,6 @@ export function ExecutionDetails(props: { message: () => Message }) {
     const { start, end } = windowBounds();
     return tools().slice(start, end);
   });
-  // Consecutive successful calls of one tool fold into a single row. The
-  // expanded sets are keyed by stable IDs, so streaming updates never
-  // collapse a run, thought pass, or tool detail the user opened.
   const runs = computed(() => foldToolRuns(rows()));
   const timeline = computed<TimelineEntry[]>(() => {
     if (!open()) {
@@ -159,19 +185,18 @@ export function ExecutionDetails(props: { message: () => Message }) {
     expandedRuns.update((list) => (list.includes(key) ? list.filter((k) => k !== key) : [...list, key]));
   const toggleThought = (key: string) =>
     expandedThoughts.update((list) => (list.includes(key) ? list.filter((k) => k !== key) : [...list, key]));
-  const toggleToolDetail = (tool: ToolRecord) => {
-    const id = tool.id;
-    const isOpen = expandedTools().includes(id);
-    expandedTools.update((list) => (isOpen ? list.filter((k) => k !== id) : [...list, id]));
-    if (!isOpen && detailCache()[id] === undefined) {
+  const toggleToolDetail = (toolId: string) => {
+    const isOpen = expandedTools().includes(toolId);
+    expandedTools.update((list) => (isOpen ? list.filter((k) => k !== toolId) : [...list, toolId]));
+    if (!isOpen && detailCache()[toolId] === undefined) {
       const m = props.message();
-      detailCache.update((prev) => ({ ...prev, [id]: "loading" }));
-      void fetchToolDetail(m.room_id, m.id, id).then((det) => {
-        detailCache.update((prev) => ({ ...prev, [id]: det }));
+      detailCache.update((prev) => ({ ...prev, [toolId]: "loading" }));
+      void fetchToolDetail(m.room_id, m.id, toolId).then((det) => {
+        detailCache.update((prev) => ({ ...prev, [toolId]: det }));
       });
     }
   };
-  const total = computed(() => props.message().usage?.tool_calls ?? tools().length + (trace()?.dropped ?? 0));
+  const total = computed(() => props.message().usage?.tool_calls ?? tools().length + dropped());
   const failedCount = computed(() => tools().filter((t) => t.state === "failed").length);
   const runningTool = computed(() => tools().find((t) => t.state === "running"));
   const motion = motionInWindow();
@@ -180,200 +205,200 @@ export function ExecutionDetails(props: { message: () => Message }) {
     if (!motion.visible() || !live()) return;
     return onElapsedSecond((ts) => now.set(ts));
   });
-  const duration = computed(() => turnDurationLabel(props.message(), now(), locale() === "en"));
+  const hasPendingPill = computed(() => live() && !(props.message().content ?? "").trim());
+  const visible = computed(() =>
+    !live() || tools().length > 0 || plan().length > 0 || !!last()?.issue || total() > 0,
+  );
+  const showHeaderDuration = computed(() => !hasPendingPill());
+  const duration = computed(() =>
+    showHeaderDuration() ? turnDurationLabel(props.message(), now(), locale() === "en") : "",
+  );
   const runningElapsed = (started?: string) => {
     const start = Date.parse(started ?? "");
     if (!Number.isFinite(start)) return "";
     const ms = Math.max(0, now() - start);
     return ms >= 1000 ? formatToolDuration(ms) : "";
   };
-  const renderRow = (row: () => ToolRecord) => {
-    const badge = () => actionLabel(row().name);
-    const target = () => cleanToolTarget(row().target) || row().name || local("操作", "Action");
-    const dur = () => formatToolDuration(row().elapsed_ms);
-    const size = () => formatByteSize(row().result_bytes);
-    const failed = () => row().state === "failed";
-    const inspectable = () => !!row().has_detail;
-    const isExpanded = () => expandedTools().includes(row().id);
-    const detailState = () => detailCache()[row().id];
-    const hasDiffStats = () => (row().added ?? 0) > 0 || (row().removed ?? 0) > 0;
-    const rowContent = (
-      <View class="flex-row items-center gap-2 py-0.5 min-w-0">
-        <View class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotClass(row().state)}`} />
-        <View
-          style={continuousSurface(5)}
-          class={`shrink-0 px-1.5 py-0.5 ${
-            failed()
-              ? "bg-destructive/12"
-              : badge().tone === "accent"
-                ? "bg-foreground/8"
-                : badge().tone === "warn"
-                  ? "bg-amber-500/12"
-                  : "bg-foreground/5"
-          }`}
-        >
-          <Text
-            class={`text-[10px] font-medium ${
-              failed()
-                ? "text-destructive"
-                : badge().tone === "warn"
-                  ? "text-amber-600"
-                  : "text-muted-foreground"
-            }`}
-          >
-            {badge().label}
-          </Text>
-        </View>
-        <Text
-          class={`flex-1 min-w-0 text-xs font-mono line-clamp-1 ${
-            failed() ? "text-destructive" : "text-foreground/90"
-          }`}
-        >
-          {target()}
-        </Text>
-        <View class="shrink-0 flex-row items-center gap-1.5">
-          {row().lines ? (
-            <Text class="text-[10px] font-mono text-muted-foreground/75">{row().lines}</Text>
-          ) : null}
-          {hasDiffStats() ? (
-            <View class="flex-row items-center gap-1">
-              {(row().added ?? 0) > 0 ? (
-                <Text class="text-[10px] font-mono font-medium text-emerald-600">+{row().added}</Text>
-              ) : null}
-              {(row().removed ?? 0) > 0 ? (
-                <Text class="text-[10px] font-mono font-medium text-destructive">-{row().removed}</Text>
-              ) : null}
-            </View>
-          ) : null}
-          {row().exit_code != null && row().exit_code !== 0 ? (
-            <View style={continuousSurface(4)} class="px-1 py-0.5 bg-destructive/12">
-              <Text class="text-[10px] font-mono text-destructive">exit {row().exit_code}</Text>
-            </View>
-          ) : null}
-          {open() && size() ? (
-            <Text class="text-[11px] font-mono text-muted-foreground/80">{size()}</Text>
-          ) : null}
-          {dur() ? (
-            <Text class="text-[11px] font-mono text-muted-foreground">{dur()}</Text>
-          ) : row().state === "running" ? (
-            <Text class="text-[11px] font-mono text-sky-600">
-              {runningElapsed(row().started)
-                ? local("运行中 ", "Running ") + runningElapsed(row().started)
-                : local("运行中", "Running")}
-            </Text>
-          ) : null}
-          {open() && row().started ? (
-            <Text class="text-[10px] font-mono text-muted-foreground/65">
-              {row().started.slice(11, 19)}
-            </Text>
-          ) : null}
-          {inspectable() ? (
-            <Icon name={isExpanded() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
-          ) : null}
-        </View>
-      </View>
-    );
+
+  const renderDetailBox = (toolId: () => string) => {
+    const detailState = () => detailCache()[toolId()];
     return (
-      <View class="gap-1 min-w-0">
-        {inspectable() ? (
-          <View
-            role="button"
-            accessibilityLabel={local("查看工具详情 " + target(), "Inspect " + target())}
-            accessibilityState={{ expanded: isExpanded() }}
-            onPress={() => toggleToolDetail(row())}
-            class="min-w-0 active:opacity-70"
-          >
-            {rowContent}
-          </View>
-        ) : (
-          rowContent
-        )}
-        {isExpanded() ? (
-          <View
-            style={continuousSurface(8)}
-            class="ml-3 px-2.5 py-2 bg-muted/45 border border-border/55 gap-1.5 min-w-0"
-          >
-            {detailState() === "loading" ? (
-              <Text class="text-[11px] text-muted-foreground">{local("正在读取详情…", "Loading details…")}</Text>
-            ) : detailState() && detailState() !== "loading" ? (
-              <>
-                {(detailState() as ToolDetail).summary ? (
-                  <Text class="text-[11px] font-mono text-foreground/90 leading-4">
-                    {(detailState() as ToolDetail).summary}
-                  </Text>
-                ) : null}
-                {(detailState() as ToolDetail).diff ? (
-                  <View class="gap-0.5 min-w-0">
-                    <Each of={parseDiffLines((detailState() as ToolDetail).diff!)} key={(_, i) => String(i)}>
-                      {(line) => (
-                        <View
-                          class={`px-1.5 py-0.5 rounded-sm ${
-                            line().kind === "add"
-                              ? "bg-emerald-500/12"
-                              : line().kind === "del"
-                                ? "bg-destructive/12"
-                                : ""
-                          }`}
-                        >
-                          <Text
-                            class={`text-[11px] font-mono leading-4 ${
-                              line().kind === "add"
-                                ? "text-emerald-700"
-                                : line().kind === "del"
-                                  ? "text-destructive"
-                                  : line().kind === "meta"
-                                    ? "text-muted-foreground/75"
-                                    : "text-foreground/80"
-                            }`}
-                          >
-                            {line().text}
-                          </Text>
-                        </View>
-                      )}
-                    </Each>
-                  </View>
-                ) : null}
-                {(detailState() as ToolDetail).output ? (
-                  <View class="pt-1 border-t border-border/45">
-                    <Text class="text-[11px] font-mono text-muted-foreground leading-4">
-                      {(detailState() as ToolDetail).output}
-                    </Text>
-                  </View>
-                ) : null}
-              </>
-            ) : (
-              <Text class="text-[11px] text-muted-foreground">
-                {local("该操作详情仅保留在本次会话内存中。", "Detailed preview is kept in memory for the active session only.")}
+      <View
+        style={continuousSurface(10)}
+        class="mt-1 px-3 py-2 bg-muted/40 border border-border/60 gap-1.5 min-w-0 max-w-[640px]"
+      >
+        {detailState() === "loading" ? (
+          <Text class="text-xs text-muted-foreground">{local("正在读取详情…", "Loading details…")}</Text>
+        ) : detailState() && detailState() !== "loading" ? (
+          <>
+            {(detailState() as ToolDetail).summary ? (
+              <Text class="text-xs font-mono text-foreground/90 leading-4">
+                {(detailState() as ToolDetail).summary}
               </Text>
-            )}
-          </View>
-        ) : null}
+            ) : null}
+            {(detailState() as ToolDetail).diff ? (
+              <View class="gap-0.5 min-w-0">
+                <Each of={parseDiffLines((detailState() as ToolDetail).diff!)} key={(_, i) => String(i)}>
+                  {(line) => (
+                    <View
+                      class={`px-1.5 py-0.5 rounded-sm ${
+                        line().kind === "add"
+                          ? "bg-emerald-500/12"
+                          : line().kind === "del"
+                            ? "bg-destructive/12"
+                            : ""
+                      }`}
+                    >
+                      <Text
+                        class={`text-[11px] font-mono leading-4 ${
+                          line().kind === "add"
+                            ? "text-emerald-700"
+                            : line().kind === "del"
+                              ? "text-destructive"
+                              : line().kind === "meta"
+                                ? "text-muted-foreground/75"
+                                : "text-foreground/80"
+                        }`}
+                      >
+                        {line().text}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            ) : null}
+            {(detailState() as ToolDetail).output ? (
+              <View class="pt-1 border-t border-border/45">
+                <Text class="text-[11px] font-mono text-muted-foreground leading-4">
+                  {(detailState() as ToolDetail).output}
+                </Text>
+              </View>
+            ) : null}
+          </>
+        ) : (
+          <Text class="text-xs text-muted-foreground">
+            {local("该操作详情仅保留在本次会话内存中。", "Detailed preview is kept in memory for the active session only.")}
+          </Text>
+        )}
       </View>
     );
   };
+
+  const renderRow = (row: () => ToolRecord) => {
+    const running = () => row().state === "running";
+    const failed = () => row().state === "failed";
+    const verb = () => actionVerb(row().name, running());
+    const rawTarget = () => cleanToolTarget(row().target) || row().name || local("操作", "Action");
+    const displayTarget = () => stripLeadingVerb(rawTarget());
+    const ext = () => fileTypeBadge(displayTarget());
+    const dur = () => formatToolDuration(row().elapsed_ms);
+    const size = () => formatByteSize(row().result_bytes);
+    const inspectable = () => !!row().has_detail;
+    const isExpanded = () => expandedTools().includes(row().id);
+    const hasDiffStats = () => (row().added ?? 0) > 0 || (row().removed ?? 0) > 0;
+
+    const rowInner = (
+      <View
+        style={inspectable() ? continuousSurface(7) : undefined}
+        class={`self-start max-w-full flex-row items-center gap-1.5 py-0.5 min-w-0 ${
+          inspectable() ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
+        }`}
+      >
+        {running() ? (
+          <View class="shrink-0 w-1.5 h-1.5 rounded-full bg-sky-500" />
+        ) : failed() ? (
+          <Icon name="close" size={11} tone="destructive" />
+        ) : null}
+        <Text class={`shrink-0 text-[13px] ${failed() ? "text-destructive font-medium" : "text-muted-foreground"}`}>
+          {verb().label}
+        </Text>
+        {ext() ? (
+          <Text class={`shrink-0 text-[10px] font-mono font-semibold ${fileBadgeColor(ext()!.tone)}`}>
+            {ext()!.label}
+          </Text>
+        ) : null}
+        <Text
+          class={`shrink min-w-0 text-[13px] font-medium line-clamp-1 ${
+            failed() ? "text-destructive" : "text-foreground/90"
+          }`}
+        >
+          {displayTarget()}
+        </Text>
+        {row().lines ? (
+          <Text class="shrink-0 text-xs font-mono text-muted-foreground/75">#{row().lines}</Text>
+        ) : null}
+        {hasDiffStats() ? (
+          <View class="shrink-0 flex-row items-center gap-1 pl-0.5">
+            {(row().added ?? 0) > 0 ? (
+              <Text class="text-xs font-mono font-medium text-emerald-600">+{row().added}</Text>
+            ) : null}
+            {(row().removed ?? 0) > 0 ? (
+              <Text class="text-xs font-mono font-medium text-destructive">-{row().removed}</Text>
+            ) : null}
+          </View>
+        ) : null}
+        {row().exit_code != null && row().exit_code !== 0 ? (
+          <View style={continuousSurface(4)} class="shrink-0 px-1 py-0.5 bg-destructive/12">
+            <Text class="text-[10px] font-mono text-destructive">exit {row().exit_code}</Text>
+          </View>
+        ) : null}
+        {running() ? (
+          <Text class="shrink-0 text-xs font-mono text-sky-600">
+            {runningElapsed(row().started) || local("运行中", "Running")}
+          </Text>
+        ) : open() && dur() && !hasDiffStats() ? (
+          <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/65">{dur()}</Text>
+        ) : null}
+        {open() && size() && !hasDiffStats() ? (
+          <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/55">{size()}</Text>
+        ) : null}
+        {inspectable() ? (
+          <Icon name={isExpanded() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
+        ) : null}
+      </View>
+    );
+
+    return (
+      <View class="min-w-0">
+        {inspectable() ? (
+          <View
+            role="button"
+            accessibilityLabel={local("查看工具详情 " + rawTarget(), "Inspect " + rawTarget())}
+            accessibilityState={{ expanded: isExpanded() }}
+            onPress={() => toggleToolDetail(row().id)}
+            class="self-start max-w-full min-w-0"
+          >
+            {rowInner}
+          </View>
+        ) : (
+          rowInner
+        )}
+        {isExpanded() ? renderDetailBox(() => row().id) : null}
+      </View>
+    );
+  };
+
   const renderThought = (entry: () => Extract<TimelineEntry, { type: "thought" }>) => {
     const isOpen = () => expandedThoughts().includes(entry().key);
     return (
-      <View class="gap-1 min-w-0">
+      <View class="min-w-0">
         <View
           role="button"
           accessibilityLabel={local("展开思考片段", "Expand reasoning step")}
           accessibilityState={{ expanded: isOpen() }}
           onPress={() => toggleThought(entry().key)}
-          class="flex-row items-center gap-2 py-0.5 min-w-0 active:opacity-70"
+          style={continuousSurface(7)}
+          class="self-start max-w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70"
         >
-          <View class="shrink-0 w-1.5 h-1.5 rounded-full bg-amber-500/80" />
-          <View style={continuousSurface(5)} class="shrink-0 px-1.5 py-0.5 bg-amber-500/10">
-            <Text class="text-[10px] font-medium text-amber-700">{local("思考", "Thought")}</Text>
-          </View>
-          <Text class="flex-1 min-w-0 text-xs text-muted-foreground line-clamp-1">
+          <Text class="shrink-0 text-[13px] text-muted-foreground">{local("思考", "Thought")}</Text>
+          <Text class="shrink min-w-0 text-xs text-muted-foreground/75 line-clamp-1">
             {entry().snippet}
           </Text>
           <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
         </View>
         {isOpen() ? (
-          <View style={continuousSurface(8)} class="ml-3 px-2.5 py-1.5 bg-amber-500/6 border border-amber-500/20">
-            <Text class="text-xs leading-5 text-foreground/85">
+          <View class="mt-1 pl-3 border-l border-border/65 max-w-[640px]">
+            <Text class="text-[13px] leading-[20px] text-muted-foreground/90">
               {entry().text}
             </Text>
           </View>
@@ -381,41 +406,31 @@ export function ExecutionDetails(props: { message: () => Message }) {
       </View>
     );
   };
+
   const renderRun = (run: () => ToolRun) => {
     const first = () => run().items[0];
-    const badge = () => actionLabel(first().name);
+    const verb = () => actionVerb(first().name, false);
     const count = () => run().items.length;
-    const totalMs = () => run().items.reduce((sum, item) => sum + (item.elapsed_ms ?? 0), 0);
+    const targets = () => summarizeRunTargets(run().items) || first().name;
     const isOpen = () => expandedRuns().includes(run().key);
     return (
-      <View class="gap-0.5 min-w-0">
+      <View class="min-w-0">
         <View
           role="button"
-          accessibilityLabel={local("展开连续" + badge().label + " " + count() + " 次", "Expand " + count() + " " + badge().label + " calls")}
+          accessibilityLabel={local("展开连续" + verb().groupLabel + " " + count() + " 次", "Expand " + count() + " " + verb().groupLabel + " calls")}
           onPress={() => toggleRun(run().key)}
-          class="flex-row items-center gap-2 py-0.5 min-w-0 active:opacity-70"
+          style={continuousSurface(7)}
+          class="self-start max-w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70"
         >
-          <View class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotClass("completed")}`} />
-          <View style={continuousSurface(5)} class={`shrink-0 px-1.5 py-0.5 ${badge().tone === "accent" ? "bg-foreground/8" : badge().tone === "warn" ? "bg-amber-500/12" : "bg-foreground/5"}`}>
-            <Text class={`text-[10px] font-medium ${badge().tone === "warn" ? "text-amber-600" : "text-muted-foreground"}`}>
-              {badge().label}
-            </Text>
-          </View>
-          <Text class="flex-1 min-w-0 text-xs font-mono line-clamp-1 text-foreground/90">
-            {summarizeRunTargets(run().items) || first().name}
+          <Text class="shrink-0 text-[13px] text-muted-foreground">{verb().label}</Text>
+          <Text class="shrink min-w-0 text-[13px] font-medium text-foreground/90 line-clamp-1">
+            {stripLeadingVerb(targets())}
           </Text>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <View style={continuousSurface(4)} class="px-1.5 py-0.5 bg-foreground/5">
-              <Text class="text-[10px] font-medium text-muted-foreground">{local(count() + " 次", "×" + count())}</Text>
-            </View>
-            {formatToolDuration(totalMs()) ? (
-              <Text class="text-[11px] font-mono text-muted-foreground">{formatToolDuration(totalMs())}</Text>
-            ) : null}
-            <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
-          </View>
+          <Text class="shrink-0 text-xs text-muted-foreground/75">{local(count() + " 次", "×" + count())}</Text>
+          <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
         </View>
         {isOpen() ? (
-          <View class="ml-0.5 pl-3 border-l border-border/50 gap-0.5">
+          <View class="mt-1 pl-3 border-l border-border/60 gap-1 min-w-0">
             <Each of={run().items} key={(item) => item.id}>
               {(item) => renderRow(item)}
             </Each>
@@ -424,11 +439,12 @@ export function ExecutionDetails(props: { message: () => Message }) {
       </View>
     );
   };
+
   const label = () =>
     total() ? local("工具调用 " + total() + " 次", total() + " tool calls") : local("请求详情", "Request details");
 
   return (
-    <View class="gap-1 min-w-0">
+    <>{visible() ? <View class="gap-2 min-w-0 max-w-[680px]">
       <View
         role="button"
         accessibilityLabel={local("查看执行记录", "Show activity")}
@@ -438,113 +454,111 @@ export function ExecutionDetails(props: { message: () => Message }) {
           open.update((v) => !v);
         }}
         style={continuousSurface(8)}
-        class="self-start max-w-full flex-row items-center gap-1.5 px-1.5 py-1 hover:bg-muted/70 active:bg-accent"
+        class="self-start max-w-full flex-row items-center gap-1.5 -ml-1.5 px-1.5 py-0.5 hover:bg-muted/65 active:bg-accent"
       >
-        <Icon name="terminal" size={13} tone="muted" />
-        <Text class="text-xs font-medium text-muted-foreground">{label()}</Text>
+        <Text class="text-[13px] font-medium text-muted-foreground">{label()}</Text>
         {duration() ? (
-          <Text class="text-[11px] font-mono text-muted-foreground/75">{duration()}</Text>
+          <Text class="text-xs font-mono text-muted-foreground/75">{duration()}</Text>
         ) : null}
         {planStats().total > 0 ? (
-          <View style={continuousSurface(5)} class="px-1.5 py-0.5 bg-foreground/6">
-            <Text class="text-[10px] font-mono text-muted-foreground">
-              {local("计划 ", "Plan ") + planStats().completed + "/" + planStats().total}
-            </Text>
-          </View>
+          <Text class="text-xs font-mono text-muted-foreground/80">
+            {local("计划 ", "Plan ") + planStats().completed + "/" + planStats().total}
+          </Text>
         ) : null}
         {live() && runningTool() ? (
           <View class="w-1.5 h-1.5 rounded-full bg-sky-500" />
         ) : null}
         {failedCount() > 0 ? (
-          <View style={continuousSurface(5)} class="px-1.5 py-0.5 bg-destructive/12">
-            <Text class="text-[10px] font-medium text-destructive">
-              {local("失败 " + failedCount(), failedCount() + " failed")}
-            </Text>
-          </View>
+          <Text class="text-xs font-medium text-destructive">
+            {local("失败 " + failedCount(), failedCount() + " failed")}
+          </Text>
         ) : null}
         <Icon name={open() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
       </View>
 
       {last()?.issue === "idle_timeout" ? (
-        <Text class="text-xs text-destructive px-1.5">
+        <Text class="text-xs text-destructive">
           {local("连续 5 分钟无活动 · ", "Idle for 5 min · ") + phase(last())}
         </Text>
       ) : null}
 
+      {plan().length > 0 && (open() || live()) ? (
+        <View
+          style={continuousSurface(12)}
+          class="px-3.5 py-2.5 bg-background/85 border border-border/75 gap-1.5 max-w-[640px]"
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-xs font-medium text-muted-foreground">
+              {local("执行计划", "Plan")}
+            </Text>
+            <Text class="text-[11px] font-mono text-muted-foreground/75">
+              {planStats().completed}/{planStats().total}
+            </Text>
+          </View>
+          <Each of={plan()} key={(_, i) => String(i)}>
+            {(step) => (
+              <View class="flex-row items-center gap-2 min-w-0">
+                {step().status === "completed" ? (
+                  <Icon name="check" size={12} tone="muted" />
+                ) : step().status === "in_progress" ? (
+                  <View class="w-3 items-center justify-center">
+                    <View class="w-1.5 h-1.5 rounded-full bg-foreground" />
+                  </View>
+                ) : (
+                  <View class="w-3 items-center justify-center">
+                    <View class="w-1.5 h-1.5 rounded-full bg-muted-foreground/35" />
+                  </View>
+                )}
+                <Text
+                  class={`flex-1 min-w-0 text-[13px] line-clamp-1 ${
+                    step().status === "completed"
+                      ? "text-muted-foreground"
+                      : step().status === "in_progress"
+                        ? "text-foreground font-medium"
+                        : "text-muted-foreground/75"
+                  }`}
+                >
+                  {step().label}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      ) : null}
+
       {open() || rows().length ? (
-        <View class="ml-3 pl-3.5 pr-1 py-1 border-l border-border gap-1.5 min-w-0">
-          {open() && (trace()?.dropped ?? 0) > 0 ? (
-            <Text class="text-[11px] text-muted-foreground">
+        <View class="pl-2.5 gap-1.5 min-w-0">
+          {open() && dropped() > 0 ? (
+            <Text class="text-[11px] text-muted-foreground/75">
               {local("只保留最近 512 条操作", "Latest 512 actions retained")}
             </Text>
           ) : null}
 
           {open() && tools().length > pageSize ? (
-            <View class="flex-row items-center justify-between pb-1 border-b border-border/45">
-              <Text class="text-[11px] text-muted-foreground">
+            <View class="flex-row items-center gap-3 pb-0.5">
+              <Text class="text-[11px] text-muted-foreground/75">
                 {local("最新记录", "Latest first")} · {page() + 1} / {Math.ceil(tools().length / pageSize)}
               </Text>
-              <View class="flex-row items-center gap-2">
-                {older() ? (
-                  <View
-                    role="button"
-                    onPress={() => page.update((n) => n + 1)}
-                    style={continuousSurface(6)}
-                    class="px-2 py-0.5 bg-background/80 hover:bg-muted"
-                  >
-                    <Text class="text-[11px] font-medium text-foreground">{local("更早", "Older")}</Text>
-                  </View>
-                ) : null}
-                {page() > 0 ? (
-                  <View
-                    role="button"
-                    onPress={() => page.update((n) => n - 1)}
-                    style={continuousSurface(6)}
-                    class="px-2 py-0.5 bg-background/80 hover:bg-muted"
-                  >
-                    <Text class="text-[11px] font-medium text-foreground">{local("更新", "Newer")}</Text>
-                  </View>
-                ) : null}
-              </View>
-            </View>
-          ) : null}
-
-          {open() && plan().length > 0 ? (
-            <View style={continuousSurface(8)} class="px-2.5 py-2 bg-muted/35 border border-border/50 gap-1">
-              <View class="flex-row items-center justify-between">
-                <Text class="text-[11px] font-semibold text-foreground/85">
-                  {local("执行计划", "Plan")}
-                </Text>
-                <Text class="text-[10px] font-mono text-muted-foreground">
-                  {planStats().completed}/{planStats().total}
-                </Text>
-              </View>
-              <Each of={plan()} key={(_, i) => String(i)}>
-                {(step) => (
-                  <View class="flex-row items-center gap-2 min-w-0">
-                    <View
-                      class={`shrink-0 w-1.5 h-1.5 rounded-full ${
-                        step().status === "completed"
-                          ? "bg-emerald-500"
-                          : step().status === "in_progress"
-                            ? "bg-sky-500"
-                            : "bg-muted-foreground/40"
-                      }`}
-                    />
-                    <Text
-                      class={`flex-1 min-w-0 text-xs line-clamp-1 ${
-                        step().status === "completed"
-                          ? "text-muted-foreground line-through"
-                          : step().status === "in_progress"
-                            ? "text-foreground font-medium"
-                            : "text-foreground/75"
-                      }`}
-                    >
-                      {step().label}
-                    </Text>
-                  </View>
-                )}
-              </Each>
+              {older() ? (
+                <View
+                  role="button"
+                  onPress={() => page.update((n) => n + 1)}
+                  style={continuousSurface(6)}
+                  class="px-2 py-0.5 bg-muted/60 hover:bg-muted"
+                >
+                  <Text class="text-[11px] font-medium text-foreground">{local("更早", "Older")}</Text>
+                </View>
+              ) : null}
+              {page() > 0 ? (
+                <View
+                  role="button"
+                  onPress={() => page.update((n) => n - 1)}
+                  style={continuousSurface(6)}
+                  class="px-2 py-0.5 bg-muted/60 hover:bg-muted"
+                >
+                  <Text class="text-[11px] font-medium text-foreground">{local("更新", "Newer")}</Text>
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -559,9 +573,9 @@ export function ExecutionDetails(props: { message: () => Message }) {
           </Each>
 
           {open() && requests().length ? (
-            <View class={tools().length ? "pt-2 mt-1 border-t border-border/50 gap-2" : "gap-2"}>
+            <View class={tools().length ? "pt-2 mt-1 border-t border-border/50 gap-1.5" : "gap-1.5"}>
               {tools().length || multiple() ? (
-                <Text class="text-[11px] font-semibold text-muted-foreground">
+                <Text class="text-[11px] font-medium text-muted-foreground/80">
                   {local("请求诊断", "Request diagnostics")}
                 </Text>
               ) : null}
@@ -569,29 +583,22 @@ export function ExecutionDetails(props: { message: () => Message }) {
                 {(r) => {
                   const info = () => diagnosticMeta(r(), multiple());
                   return (
-                    <View class="gap-1 min-w-0">
+                    <View class="gap-0.5 min-w-0">
                       <View class="flex-row items-center gap-2">
-                        <Text class="shrink min-w-0 text-xs leading-[18px] text-foreground/85">
+                        <Text class="shrink min-w-0 text-xs text-foreground/85">
                           {info().head}
                         </Text>
                         {r().status ? (
-                          <View
-                            style={continuousSurface(4)}
-                            class={`shrink-0 px-1.5 py-0.5 ${r().status! >= 400 ? "bg-destructive/12" : "bg-emerald-500/12"}`}
-                          >
-                            <Text
-                              class={`text-[10px] font-mono ${r().status! >= 400 ? "text-destructive" : "text-emerald-600"}`}
-                            >
-                              HTTP {r().status}
-                            </Text>
-                          </View>
+                          <Text class={`shrink-0 text-[11px] font-mono ${r().status! >= 400 ? "text-destructive" : "text-emerald-600"}`}>
+                            HTTP {r().status}
+                          </Text>
                         ) : null}
                       </View>
                       {info().timings ? (
-                        <Text class="text-[11px] font-mono text-muted-foreground">{info().timings}</Text>
+                        <Text class="text-[11px] font-mono text-muted-foreground/75">{info().timings}</Text>
                       ) : null}
                       {info().status ? (
-                        <Text class={`text-[11px] ${r().issue ? "text-destructive" : "text-muted-foreground"}`}>
+                        <Text class={`text-[11px] ${r().issue ? "text-destructive" : "text-muted-foreground/75"}`}>
                           {info().status}
                         </Text>
                       ) : null}
@@ -603,6 +610,73 @@ export function ExecutionDetails(props: { message: () => Message }) {
           ) : null}
         </View>
       ) : null}
-    </View>
+
+      {!live() && changedFiles().count > 0 ? (
+        <View
+          style={continuousSurface(12)}
+          class="px-3.5 py-2 bg-background/85 border border-border/75 gap-1.5 max-w-[640px]"
+        >
+          <View
+            role="button"
+            accessibilityLabel={local("查看已更改文件", "Show changed files")}
+            accessibilityState={{ expanded: filesOpen() }}
+            onPress={() => filesOpen.update((v) => !v)}
+            class="flex-row items-center gap-2 min-w-0"
+          >
+            <Text class="text-[13px] font-medium text-foreground/90">
+              {local("已更改 " + changedFiles().count + " 个文件", changedFiles().count + (changedFiles().count === 1 ? " file changed" : " files changed"))}
+            </Text>
+            {changedFiles().added > 0 ? (
+              <Text class="text-xs font-mono font-medium text-emerald-600">+{changedFiles().added}</Text>
+            ) : null}
+            {changedFiles().removed > 0 ? (
+              <Text class="text-xs font-mono font-medium text-destructive">-{changedFiles().removed}</Text>
+            ) : null}
+            <Icon name={filesOpen() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
+          </View>
+          {filesOpen() ? (
+            <View class="pt-1 border-t border-border/50 gap-1 min-w-0">
+              <Each of={changedFiles().files} key={(f) => f.target}>
+                {(f) => {
+                  const ext = () => fileTypeBadge(f().target);
+                  const isExp = () => expandedTools().includes(f().id);
+                  return (
+                    <View class="min-w-0">
+                      <View
+                        role={f().has_detail ? "button" : undefined}
+                        onPress={f().has_detail ? () => toggleToolDetail(f().id) : undefined}
+                        style={f().has_detail ? continuousSurface(6) : undefined}
+                        class={`self-start max-w-full flex-row items-center gap-1.5 py-0.5 ${
+                          f().has_detail ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
+                        }`}
+                      >
+                        {ext() ? (
+                          <Text class={`shrink-0 text-[10px] font-mono font-semibold ${fileBadgeColor(ext()!.tone)}`}>
+                            {ext()!.label}
+                          </Text>
+                        ) : null}
+                        <Text class="shrink min-w-0 text-[13px] font-medium text-foreground/90 line-clamp-1">
+                          {stripLeadingVerb(f().target)}
+                        </Text>
+                        {f().added > 0 ? (
+                          <Text class="shrink-0 text-xs font-mono text-emerald-600">+{f().added}</Text>
+                        ) : null}
+                        {f().removed > 0 ? (
+                          <Text class="shrink-0 text-xs font-mono text-destructive">-{f().removed}</Text>
+                        ) : null}
+                        {f().has_detail ? (
+                          <Icon name={isExp() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
+                        ) : null}
+                      </View>
+                      {isExp() ? renderDetailBox(() => f().id) : null}
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+    </View> : null}</>
   );
 }

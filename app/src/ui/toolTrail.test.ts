@@ -3,6 +3,7 @@ import {
   buildInterleavedTimeline,
   cleanToolTarget,
   describeLiveActivity,
+  fileTypeBadge,
   formatByteSize,
   formatCharCount,
   formatLiveMetrics,
@@ -10,6 +11,7 @@ import {
   formatToolDuration,
   foldToolRuns,
   parseDiffLines,
+  summarizeChangedFiles,
   summarizePlanProgress,
   summarizeRunTargets,
   thinkingHeaderSnippet,
@@ -150,5 +152,25 @@ describe("toolTrail formatting helpers", () => {
     expect(plan).toEqual({ completed: 1, total: 3, activeLabel: "Add UI" });
     const diff = parseDiffLines("@@ -1,2 +1,2 @@\n- old\n+ new\n  ctx");
     expect(diff.map((l) => l.kind)).toEqual(["meta", "del", "add", "ctx"]);
+  });
+
+  test("fileTypeBadge and summarizeChangedFiles aggregate edited files for the summary card", () => {
+    expect(fileTypeBadge("ExecutionDetails.tsx")).toEqual({ label: "TSX", tone: "sky" });
+    expect(fileTypeBadge("read bridge.go")).toEqual({ label: "GO", tone: "cyan" });
+    expect(fileTypeBadge("git status")).toBe(null);
+
+    const summary = summarizeChangedFiles([
+      { id: "r1", name: "read", target: "a.go", started: "", state: "completed" },
+      { id: "e1", name: "edit", target: "bridge.go", added: 10, removed: 2, has_detail: true, started: "", state: "completed" },
+      { id: "e2", name: "edit", target: "bridge.go", added: 5, removed: 1, has_detail: true, started: "", state: "completed" },
+      { id: "e3", name: "write", target: "ui.tsx", added: 20, removed: 0, has_detail: true, started: "", state: "completed" },
+    ]);
+    expect(summary.count).toBe(2);
+    expect(summary.added).toBe(35);
+    expect(summary.removed).toBe(3);
+    expect(summary.files.map((f) => [f.target, f.added, f.removed])).toEqual([
+      ["bridge.go", 15, 3],
+      ["ui.tsx", 20, 0],
+    ]);
   });
 });

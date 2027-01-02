@@ -236,9 +236,9 @@ export type ToolKind = "read" | "search" | "run" | "edit" | "other";
 export function toolKind(name: string): ToolKind {
   const n = (name || "").replace(/^mcp__tomo__/, "").toLowerCase();
   if (n === "read" || n === "tomo_files" || n === "view" || n === "list" || n === "ls") return "read";
-  if (n === "grep" || n === "search" || n === "find" || n === "glob") return "search";
-  if (n === "execute" || n === "bash" || n === "shell" || n === "tomo_terminal" || n === "run") return "run";
-  if (n === "edit" || n === "write" || n === "patch" || n === "replace") return "edit";
+  if (n === "grep" || n === "search" || n === "find" || n === "glob" || n === "websearch") return "search";
+  if (n === "execute" || n === "bash" || n === "shell" || n === "tomo_terminal" || n === "run" || n === "commandexecution") return "run";
+  if (n === "edit" || n === "write" || n === "patch" || n === "replace" || n === "filechange" || n === "edit_file" || n === "write_file" || n === "multiedit") return "edit";
   return "other";
 }
 
@@ -297,9 +297,10 @@ export function turnDurationLabel(
   if (msg.status === "waiting" || msg.status === "streaming") {
     const start = Date.parse(msg.created_at ?? "");
     if (!Number.isFinite(start)) return "";
-    const ms = Math.max(0, now - start);
-    if (ms < 1000) return "";
-    return (english ? "Working " : "已处理 ") + formatToolDuration(Math.floor(ms / 1000) * 1000);
+    const secs = Math.floor(Math.max(0, now - start) / 1000);
+    if (secs < 1) return "";
+    const fmt = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
+    return (english ? "Working " : "已处理 ") + fmt;
   }
   const took = formatToolDuration(msg.elapsed_ms && msg.elapsed_ms > 0 ? msg.elapsed_ms : undefined);
   if (!took) return "";
@@ -392,4 +393,107 @@ export function parseDiffLines(diff: string): DiffLine[] {
     if (line.startsWith("-")) return { kind: "del", text: line };
     return { kind: "ctx", text: line };
   });
+}
+
+export interface FileTypeBadge {
+  label: string;
+  tone: "blue" | "sky" | "cyan" | "amber" | "emerald" | "indigo" | "muted";
+}
+
+/**
+ * Extracts a compact file-type tag (TS / TSX / GO / JSON / SH / MD) from a
+ * tool target such as "read ExecutionDetails.tsx" or "bridge.go".
+ */
+export function fileTypeBadge(target?: string): FileTypeBadge | null {
+  const clean = cleanToolTarget(target);
+  if (!clean) return null;
+  const match = clean.match(/\.([a-zA-Z0-9]+)(?:\s|$)/);
+  if (!match) return null;
+  switch (match[1].toLowerCase()) {
+    case "ts":
+      return { label: "TS", tone: "blue" };
+    case "tsx":
+    case "jsx":
+      return { label: "TSX", tone: "sky" };
+    case "js":
+    case "mjs":
+    case "cjs":
+      return { label: "JS", tone: "amber" };
+    case "go":
+      return { label: "GO", tone: "cyan" };
+    case "json":
+    case "toml":
+    case "yaml":
+    case "yml":
+      return { label: match[1].toUpperCase().slice(0, 4), tone: "amber" };
+    case "sh":
+    case "zsh":
+    case "bash":
+      return { label: "SH", tone: "emerald" };
+    case "css":
+    case "scss":
+      return { label: "CSS", tone: "indigo" };
+    case "py":
+      return { label: "PY", tone: "amber" };
+    case "rs":
+      return { label: "RS", tone: "amber" };
+    case "md":
+      return { label: "MD", tone: "muted" };
+    default:
+      return null;
+  }
+}
+
+export interface ChangedFileItem {
+  id: string;
+  target: string;
+  added: number;
+  removed: number;
+  has_detail: boolean;
+}
+
+export interface ChangedFilesSummary {
+  count: number;
+  added: number;
+  removed: number;
+  files: ChangedFileItem[];
+}
+
+/**
+ * Aggregates all edited/written files across a turn for the bottom summary card
+ * ("已更改 N 个文件 +125 -99 ›").
+ */
+export function summarizeChangedFiles(tools?: ToolRecord[]): ChangedFilesSummary {
+  if (!tools?.length) return { count: 0, added: 0, removed: 0, files: [] };
+  const byFile = new Map<string, ChangedFileItem>();
+  for (const t of tools) {
+    if (toolKind(t.name) !== "edit" && (t.added ?? 0) === 0 && (t.removed ?? 0) === 0) continue;
+    const target = cleanToolTarget(t.target) || t.name;
+    if (!target) continue;
+    const prev = byFile.get(target);
+    if (prev) {
+      prev.added += t.added ?? 0;
+      prev.removed += t.removed ?? 0;
+      if (t.has_detail) {
+        prev.id = t.id;
+        prev.has_detail = true;
+      }
+    } else {
+      byFile.set(target, {
+        id: t.id,
+        target,
+        added: t.added ?? 0,
+        removed: t.removed ?? 0,
+        has_detail: !!t.has_detail,
+      });
+    }
+  }
+  const files = [...byFile.values()];
+  let added = 0;
+  let removed = 0;
+  for (const f of files) {
+    added += f.added;
+    removed += f.removed;
+  }
+  return { count: files.length, added, removed, files };
 }

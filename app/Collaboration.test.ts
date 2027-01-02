@@ -2651,6 +2651,7 @@ test("execution details render plan progress, interleaved thought steps, diff st
   const app = await openGroup(room("root"), 1180, [], [...messages, bot]);
   await app.waitFor("计划 1/2");
   expect(app.shows("用时 14.2s")).toBe(true);
+  expect(app.shows("已更改 1 个文件")).toBe(true);
   await app.press("查看执行记录");
   await app.waitFor("执行计划");
   const text = () => app.texts().join("\n");
@@ -2660,6 +2661,29 @@ test("execution details render plan progress, interleaved thought steps, diff st
   expect(text().includes("-3")).toBe(true);
   await app.press("查看工具详情 bridge.go");
   await app.waitFor("该操作详情仅保留在本次会话内存中。");
+});
+
+test("waiting turn hides empty request details chrome and avoids duplicating PendingPill elapsed timer", async () => {
+  const started = new Date(Date.now() - 8000).toISOString();
+  const waitingBot: Message = {
+    ...messages[0],
+    id: "wait-quiet",
+    author_kind: "bot",
+    author_name: "Lead",
+    status: "streaming",
+    stage: "思考中…",
+    content: "",
+    created_at: started,
+    trace: {
+      requests: [{ started, engine: "agy", model: "gemini", round: 1, attempt: 1, phase: "headers" }],
+      tools: [],
+    },
+  };
+  const app = await openGroup(room("root"), 1180, [], [...messages, waitingBot]);
+  await app.waitFor("Lead");
+  expect(app.texts().some((t) => t.startsWith("思考中…"))).toBe(true);
+  expect(app.shows("请求详情")).toBe(false);
+  expect(app.texts().some((t) => t.includes("已处理"))).toBe(false);
 });
 
 test("single request keeps completed thoughts and diagnostics compact", async () => {
