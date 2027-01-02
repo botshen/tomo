@@ -43,7 +43,7 @@ func providerFailure(err error) error {
 		if !strings.HasPrefix(err.Error(), "Codex 登录验证失败") && !strings.HasPrefix(err.Error(), "Antigravity 尚未登录") {
 			err = &publicProblem{err, IssueText(f.Issue)}
 		}
-	case "permission", "model", "catalog", "capacity", "transport", "timeout":
+	case "permission", "model", "catalog", "capacity", "balance", "transport", "timeout":
 		err = &publicProblem{err, IssueText(f.Issue)}
 	}
 	return &providerError{f, err}
@@ -126,6 +126,8 @@ func textIssue(text string) string {
 		return "auth"
 	case has("权限", "未授权", "拒绝", "permission", "denied", "forbidden", "not allowed", "read-only", "sandbox", "content_filter", "insufficient_scope"):
 		return "permission"
+	case has("余额不足", "额度不足", "insufficient_quota", "insufficient quota", "insufficient_balance", "insufficient balance", "pre_consume_token_quota_failed", "arrearage"):
+		return "balance"
 	case has("额度", "限流", "quota", "rate limit", "rate_limit", "too many requests", "usage limit", "resource_exhausted"):
 		return "capacity"
 	case has("30 分钟上限", "context length", "context_length", "context window", "上下文长度", "模型连续调用工具"):
@@ -147,23 +149,30 @@ func textIssue(text string) string {
 }
 
 func httpIssue(code int, text string) string {
+	// An exhausted account balance is reported as 402, 403 (new-api, one-api)
+	// or 429 (OpenAI insufficient_quota). It depends on the model's price, so
+	// a free model on the same account can still work and retrying cannot.
+	body := textIssue(strings.ToLower(text))
+	if body == "balance" && (code == http.StatusPaymentRequired || code == http.StatusForbidden || code == http.StatusTooManyRequests) {
+		return "balance"
+	}
 	switch code {
 	case http.StatusUnauthorized:
 		return "auth"
 	case http.StatusForbidden:
-		// OpenAI-compatible gateways (new-api, one-api) answer an exhausted
-		// balance with 403; that is a capacity problem, not a permission one.
-		if textIssue(strings.ToLower(text)) == "capacity" {
+		if body == "capacity" {
 			return "capacity"
 		}
 		return "permission"
-	case http.StatusTooManyRequests, http.StatusPaymentRequired:
+	case http.StatusPaymentRequired:
+		return "balance"
+	case http.StatusTooManyRequests:
 		return "capacity"
 	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
 		return "timeout"
 	}
 	issue := textIssue(text)
-	if issue == "auth" || issue == "permission" || issue == "capacity" || issue == "model" || issue == "limit" {
+	if issue == "auth" || issue == "permission" || issue == "capacity" || issue == "balance" || issue == "model" || issue == "limit" {
 		return issue
 	}
 	switch code {
@@ -205,6 +214,8 @@ func IssueText(issue string) string {
 		return "当前权限未允许该操作"
 	case "capacity":
 		return "已限流或额度不足，请稍后检查服务额度"
+	case "balance":
+		return "账户余额不足以调用该模型，可换用免费模型或充值后重试"
 	case "catalog":
 		return "模型列表暂不可用"
 	case "model":

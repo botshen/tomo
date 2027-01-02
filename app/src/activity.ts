@@ -107,6 +107,7 @@ export function issueLabel(issue?: string) {
     case "model": return zh ? "模型不可用" : "Model unavailable";
     case "provider": return zh ? "服务异常" : "Service error";
     case "capacity": return zh ? "用量受限" : "Rate or quota";
+    case "balance": return zh ? "余额不足" : "No balance";
     case "missing": return zh ? "缺少引擎" : "Missing engine";
     case "empty": return zh ? "无有效回复" : "No reply";
     default: return "";

@@ -36,7 +36,9 @@ func unavailableTarget(r *model.Run, old, target model.Member) bool {
 	switch r.Issue {
 	case "capacity", "catalog", "auth", "permission", "missing", "transport", "timeout", "empty":
 		return true
-	case "model":
+	case "model", "balance":
+		// Both depend on the chosen model: a free model on the same
+		// account stays usable after a paid one ran out of balance.
 		return old.Model == target.Model
 	case "provider":
 		return old.Engine == model.EngineACP || old.Engine == model.EngineAntigravity

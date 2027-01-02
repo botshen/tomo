@@ -145,12 +145,20 @@ func TestBridgeHostKeepsProviderQuirkDetection(t *testing.T) {
 	}
 }
 
-func TestForbiddenQuotaIsCapacity(t *testing.T) {
-	if got := httpIssue(403, `{"error":{"message":"令牌额度不足, 剩余额度: ¥0","code":"pre_consume_token_quota_failed"}}`); got != "capacity" {
-		t.Fatalf("exhausted gateway balance should be capacity, got %q", got)
-	}
-	if got := httpIssue(403, `{"error":"forbidden"}`); got != "permission" {
-		t.Fatalf("plain 403 should stay permission, got %q", got)
+func TestExhaustedBalanceIsNotPermissionOrRateLimit(t *testing.T) {
+	for _, c := range []struct {
+		code       int
+		body, want string
+	}{
+		{403, `{"error":{"message":"令牌额度不足, 剩余额度: ¥0","code":"pre_consume_token_quota_failed"}}`, "balance"},
+		{429, `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`, "balance"},
+		{402, `payment required`, "balance"},
+		{429, `rate limit reached`, "capacity"},
+		{403, `{"error":"forbidden"}`, "permission"},
+	} {
+		if got := httpIssue(c.code, c.body); got != c.want {
+			t.Fatalf("httpIssue(%d, %q) = %q, want %q", c.code, c.body, got, c.want)
+		}
 	}
 }
 

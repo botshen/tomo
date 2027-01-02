@@ -432,6 +432,7 @@ export function failureText(text = "", cause?: string) {
     case "auth": return zh ? "请检查模型服务的登录状态或 API 密钥。" : "Check the provider sign-in or API key.";
     case "permission": return zh ? "当前权限不允许此操作，请先检查授权。" : "Check permissions before trying this action again.";
     case "capacity": return zh ? "服务已限流或额度不足，请稍后检查用量。" : "The service reached a rate or quota limit. Check usage before retrying.";
+    case "balance": return zh ? "账户余额不足以调用这个模型，可换用免费模型或充值后重试。" : "The account balance cannot cover this model. Switch to a free model or top up.";
     case "transport": return zh ? "连接中断，未收到完整结果。" : "The connection closed before a complete result arrived.";
     case "timeout": return zh ? "请求超时，未收到完整结果。" : "The request timed out before a complete result arrived.";
     case "missing": return zh ? "找不到本地引擎，请检查安装和成员设置。" : "The local engine is unavailable. Check the installation and member settings.";
