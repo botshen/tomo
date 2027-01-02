@@ -182,6 +182,9 @@ export interface Message {
   tps?: number;
   task_activity?: string;
   task_activity_at?: string;
+  task_started_at?: string;
+  task_tool_calls?: number;
+  task_overview?: string;
   task_phase?: "review" | "revision";
   task_round?: number;
   task_forwarded?: boolean;

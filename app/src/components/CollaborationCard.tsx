@@ -1,12 +1,15 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { activityClock, eventLabel, quietLabel, quietMinutes, verdictLabel } from "../activity";
 import { plainPreview } from "../collaboration";
 import { failureText, legacyIssue, statusDotClass, word } from "../collabText";
+import { locale } from "../i18n";
 import type { Message, Room } from "../types";
 import { Avatar } from "./Avatar";
 import { hint } from "../ui/Actions";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
+import { motionInWindow, onElapsedSecond } from "../ui/motion";
+import { formatTaskCardTelemetry } from "../ui/toolTrail";
 import { engineShortBadge, isDirectApiEngine } from "../workflows";
 
 export type TimelineMessage = Message & { assignments?: Message[] };
@@ -159,6 +162,13 @@ export function CollaborationCard(props: {
   const returned = computed(() => tasks().filter((m) =>
     (m.subthread_status === "done" && !m.task_no_answer) || m.replacement_status === "done").length);
   const clock = activityClock(() => tasks().some((task) => !!task.task_activity_at && !finished(task)));
+  const hasWorking = computed(() => tasks().some((task) => task.subthread_status === "working"));
+  const motion = motionInWindow();
+  const liveNow = signal(Date.now());
+  effect(() => {
+    if (!motion.visible() || !hasWorking()) return;
+    return onElapsedSecond((ts) => liveNow.set(ts));
+  });
   const settled = computed(() => tasks().every((m) =>
     m.subthread_status === "done" && (!m.task_verdict || m.task_verdict === "pass" || m.task_forwarded)));
   const attention = computed(() => tasks()
@@ -241,6 +251,8 @@ export function CollaborationCard(props: {
               const branch = () => !item().run_id;
               const issue = () => problem(item());
               const preview = () => cardPreview(item());
+              const telemetry = () =>
+                branch() ? { elapsed: "", summary: "" } : formatTaskCardTelemetry(item(), liveNow(), locale() === "en");
               const quiet = () => {
                 const m = item();
                 return m.task_activity === "queued" || m.task_activity === "stopping"
@@ -334,10 +346,20 @@ export function CollaborationCard(props: {
                         {preview()}
                       </Text>
                     ) : null}
+                    {telemetry().summary && (item().subthread_status === "working" || !preview()) ? (
+                      <Text class="text-[11px] font-mono text-muted-foreground/80 line-clamp-1">
+                        {telemetry().summary}
+                      </Text>
+                    ) : null}
                   </View>
                   <View class="shrink-0 flex-row items-center gap-1.5">
                     {ordinary() ? (
-                      <Icon name="check" size={15} tone="emerald" strokeWidth={2.1} />
+                      <>
+                        {telemetry().elapsed ? (
+                          <Text class="text-[11px] font-mono text-muted-foreground/75">{telemetry().elapsed}</Text>
+                        ) : null}
+                        <Icon name="check" size={15} tone="emerald" strokeWidth={2.1} />
+                      </>
                     ) : (
                       <>
                         {!branch() ? (
@@ -346,6 +368,11 @@ export function CollaborationCard(props: {
                         <Text class={`text-xs font-medium ${issue() ? "text-destructive" : warm() ? "text-amber-600" : success() ? "text-emerald-600" : "text-muted-foreground"}`}>
                           {status()}
                         </Text>
+                        {telemetry().elapsed && !needsAnswer() && !issue() ? (
+                          <Text class="text-[11px] font-mono text-muted-foreground/80">
+                            {telemetry().elapsed}
+                          </Text>
+                        ) : null}
                       </>
                     )}
                     <Icon name="chevron-right" size={13} tone="muted" />

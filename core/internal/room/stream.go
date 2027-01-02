@@ -10,12 +10,16 @@ import (
 
 // Record every delta under Service.mu. The UI consumes replaceable snapshots,
 // so the first characters and final state can bypass intermediate frames.
-const streamInterval = 50 * time.Millisecond
+const (
+	streamInterval   = 50 * time.Millisecond
+	cardSyncInterval = 2 * time.Second
+)
 
 type streamBuffer struct {
 	answer, progress, thinking strings.Builder
 	timer                      *time.Timer
 	next                       time.Time
+	cardSync                   time.Time
 	preview                    bool
 	wrote                      bool
 }
@@ -120,12 +124,136 @@ func (s *Service) publishStreamLocked(e *execution, m *model.Message, now time.T
 	}
 	b.next = now.Add(streamInterval)
 	b.wrote = b.wrote || m.Content != ""
-	if b.preview {
+	syncCard := b.preview
+	if !syncCard && !now.Before(b.cardSync) && (m.CompletionTokens > 0 || (m.Trace != nil && len(m.Trace.Tools) > 0)) {
+		syncCard = true
+	}
+	if syncCard {
 		b.preview = false
+		b.cardSync = now.Add(cardSyncInterval)
 		if rm := s.rooms[m.RoomID]; rm.ParentID != "" || e.run.CallerRoomID != "" {
 			rm.LastRunID = e.run.ID
 			s.syncParentSubthreadCardLocked(rm, "working", truncateRunes(strings.TrimSpace(m.Content), 140))
 		}
 	}
 	s.emitMessageLocked(*m)
+}
+
+// subthreadLiveMetrics builds safe, compact live telemetry (elapsed anchor,
+// tokens, tool count, and latest safe action label) for the parent room's
+// CollaborationCard. Never exposes private reasoning text or raw tool output.
+func subthreadLiveMetrics(r *model.Run, m *model.Message) (started *time.Time, tokens int, elapsed int64, tps float64, tools int, overview string) {
+	if r == nil {
+		return
+	}
+	if m != nil && !m.CreatedAt.IsZero() {
+		ts := m.CreatedAt
+		started = &ts
+	} else if !r.CreatedAt.IsZero() {
+		ts := r.CreatedAt
+		started = &ts
+	}
+	if m != nil {
+		tokens = m.CompletionTokens
+		elapsed = m.ElapsedMS
+		tps = m.TPS
+		if m.Usage != nil && m.Usage.ToolCalls != nil {
+			tools = *m.Usage.ToolCalls
+		}
+		if m.Trace != nil {
+			if n := len(m.Trace.Tools) + m.Trace.Dropped; n > tools {
+				tools = n
+			}
+			if len(m.Trace.Tools) > 0 {
+				latest := m.Trace.Tools[len(m.Trace.Tools)-1]
+				for i := len(m.Trace.Tools) - 1; i >= 0; i-- {
+					if m.Trace.Tools[i].State == "running" {
+						latest = m.Trace.Tools[i]
+						break
+					}
+				}
+				overview = formatSafeToolOverview(latest)
+			}
+		}
+	}
+	if elapsed == 0 && r.ElapsedMS > 0 {
+		elapsed = r.ElapsedMS
+	}
+	if tokens == 0 && r.TokensUsed > 0 && r.Status.Terminal() {
+		tokens = r.TokensUsed
+	}
+	if overview == "" && strings.TrimSpace(r.Progress) != "" {
+		overview = truncateRunes(strings.TrimSpace(r.Progress), 72)
+	}
+	return
+}
+
+func formatSafeToolOverview(t model.ToolRecord) string {
+	n := strings.ToLower(strings.TrimPrefix(t.Name, "mcp__tomo__"))
+	target := strings.TrimSpace(t.Target)
+	for _, prefix := range []string{"read ", "search ", "grep ", "find ", "list ", "edit ", "write "} {
+		if strings.HasPrefix(strings.ToLower(target), prefix) {
+			target = strings.TrimSpace(target[len(prefix):])
+			break
+		}
+	}
+	if target == "" {
+		target = t.Name
+	}
+	running := t.State == "running"
+	var verb string
+	switch n {
+	case "read", "tomo_files", "view", "list", "ls":
+		if running {
+			verb = "正在查看"
+		} else {
+			verb = "已查看"
+		}
+	case "grep", "search", "find", "glob", "websearch":
+		if running {
+			verb = "正在搜索"
+		} else {
+			verb = "已搜索"
+		}
+	case "execute", "bash", "shell", "tomo_terminal", "run", "commandexecution":
+		if running {
+			verb = "正在执行"
+		} else {
+			verb = "已运行"
+		}
+	case "edit", "write", "patch", "replace", "filechange", "edit_file", "write_file", "multiedit":
+		if running {
+			verb = "正在修改"
+		} else {
+			verb = "已修改"
+		}
+	default:
+		if running {
+			verb = "正在调用"
+		} else {
+			verb = "已调用"
+		}
+	}
+	out := strings.TrimSpace(verb + " " + target)
+	if t.Added > 0 || t.Removed > 0 {
+		out += " +" + intToStr(t.Added)
+		if t.Removed > 0 {
+			out += " -" + intToStr(t.Removed)
+		}
+	}
+	return truncateRunes(out, 64)
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
 }

@@ -166,3 +166,27 @@ func TestTraceInterleavedThoughtsPlanAndToolDetails(t *testing.T) {
 		t.Fatalf("expected in-memory tool detail, got ok=%v det=%+v", ok, det)
 	}
 }
+
+func TestSubthreadLiveMetricsExtractsSafeOverview(t *testing.T) {
+	started := time.Now().Add(-30 * time.Second)
+	r := &model.Run{RunSummary: model.RunSummary{ID: "run_1", Status: model.RunRunning}, CreatedAt: started}
+	m := &model.Message{
+		ID:               "msg_1",
+		CreatedAt:        started,
+		CompletionTokens: 9100,
+		Thinking:         "private reasoning must never leak",
+		Trace: &model.TurnTrace{
+			Tools: []model.ToolRecord{
+				{ID: "1", Name: "read", Target: "read api.ts", State: "completed"},
+				{ID: "2", Name: "edit", Target: "bridge.go", Added: 12, Removed: 3, State: "running"},
+			},
+		},
+	}
+	ts, toks, _, _, tools, overview := subthreadLiveMetrics(r, m)
+	if ts == nil || toks != 9100 || tools != 2 {
+		t.Fatalf("unexpected live metrics: ts=%v toks=%d tools=%d", ts, toks, tools)
+	}
+	if overview != "正在修改 bridge.go +12 -3" || strings.Contains(overview, "private") {
+		t.Fatalf("unexpected overview: %q", overview)
+	}
+}

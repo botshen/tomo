@@ -202,6 +202,9 @@ type Message struct {
 	SubthreadTitle   string            `json:"subthread_title,omitempty"`
 	TaskActivity     string            `json:"task_activity,omitempty"`
 	TaskActivityAt   *time.Time        `json:"task_activity_at,omitempty"`
+	TaskStartedAt    *time.Time        `json:"task_started_at,omitempty"`
+	TaskToolCalls    int               `json:"task_tool_calls,omitempty"`
+	TaskOverview     string            `json:"task_overview,omitempty"`
 	TaskPhase        string            `json:"task_phase,omitempty"`
 	TaskRound        int               `json:"task_round,omitempty"`
 	TaskForwarded    bool              `json:"task_forwarded,omitempty"`

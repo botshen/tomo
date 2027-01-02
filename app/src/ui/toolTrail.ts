@@ -218,6 +218,69 @@ export function formatLiveMetrics(tokens?: number, elapsedMs?: number): string {
 }
 
 /**
+ * Compact elapsed timer ("68s", "1m12s") and live overview line
+ * ("工具 56 次 · 已查看 api.ts · 13.2k tok · 191.9 tok/s") for a child
+ * assignment row in CollaborationCard.
+ */
+export function formatTaskCardTelemetry(
+  msg: Pick<
+    Message,
+    | "subthread_status"
+    | "created_at"
+    | "task_started_at"
+    | "task_tool_calls"
+    | "task_overview"
+    | "completion_tokens"
+    | "elapsed_ms"
+    | "tps"
+  >,
+  now: number,
+  english: boolean,
+): { elapsed: string; summary: string } {
+  const working = msg.subthread_status === "working";
+  let elapsedMs = 0;
+  let elapsed = "";
+  if (working) {
+    const start = Date.parse(msg.task_started_at ?? msg.created_at ?? "");
+    if (Number.isFinite(start)) {
+      elapsedMs = Math.max(0, now - start);
+      const secs = Math.floor(elapsedMs / 1000);
+      if (secs >= 1) {
+        elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
+      }
+    }
+  } else if (msg.elapsed_ms && msg.elapsed_ms > 0) {
+    elapsedMs = msg.elapsed_ms;
+    elapsed = formatToolDuration(msg.elapsed_ms);
+  }
+
+  const parts: string[] = [];
+  if (msg.task_tool_calls && msg.task_tool_calls > 0) {
+    parts.push(english ? `${msg.task_tool_calls} tools` : `工具 ${msg.task_tool_calls} 次`);
+  }
+  if (working && msg.task_overview) {
+    parts.push(msg.task_overview);
+  }
+  if (working) {
+    const live = formatLiveMetrics(msg.completion_tokens, elapsedMs);
+    if (live) parts.push(live);
+  } else if (msg.completion_tokens && msg.completion_tokens > 0) {
+    const count =
+      msg.completion_tokens >= 1000
+        ? `${(msg.completion_tokens / 1000).toFixed(1)}k tok`
+        : `${msg.completion_tokens} tok`;
+    if (msg.tps && msg.tps >= 0.1) {
+      parts.push(`${count} · ${msg.tps.toFixed(1)} tok/s`);
+    } else if (elapsedMs >= 1000) {
+      parts.push(formatLiveMetrics(msg.completion_tokens, elapsedMs));
+    } else {
+      parts.push(count);
+    }
+  }
+  return { elapsed, summary: parts.join(" · ") };
+}
+
+/**
  * Produces a concise single-line snippet of the latest reasoning text for the
  * collapsed ThinkingBlock header row.
  */

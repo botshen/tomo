@@ -757,8 +757,17 @@ func (s *Service) syncParentSubthreadCardLocked(child model.Room, status, previe
 		}
 		changed := false
 		if r := s.runs[card.RunID]; r != nil {
-			changed = card.TaskActivityAt != r.ActivityAt || card.TaskVerdict != r.Verdict || card.TaskIssue != r.Issue || card.AuthorName != r.Alias || card.TaskForwarded != (r.NextPhaseID != "")
+			liveMsg := s.messageLocked(r.RoomID, r.MessageID)
+			startedAt, liveTokens, liveElapsed, liveTPS, toolCalls, overview := subthreadLiveMetrics(r, liveMsg)
+			changed = card.TaskActivityAt != r.ActivityAt || card.TaskVerdict != r.Verdict || card.TaskIssue != r.Issue ||
+				card.AuthorName != r.Alias || card.TaskForwarded != (r.NextPhaseID != "") ||
+				card.CompletionTokens != liveTokens || card.TaskToolCalls != toolCalls ||
+				card.TaskOverview != overview || card.ElapsedMS != liveElapsed
 			card.TaskActivity, card.TaskActivityAt = r.Activity, r.ActivityAt
+			card.TaskStartedAt = startedAt
+			card.CompletionTokens = liveTokens
+			card.ElapsedMS, card.TPS = liveElapsed, liveTPS
+			card.TaskToolCalls, card.TaskOverview = toolCalls, overview
 			card.TaskPhase, card.TaskRound, card.TaskVerdict = r.Phase, r.Round, r.Verdict
 			card.TaskIssue = r.Issue
 			card.TaskNoAnswer = r.Status == model.RunDone && strings.TrimSpace(r.Result) == ""

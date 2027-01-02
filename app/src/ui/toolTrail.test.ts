@@ -7,6 +7,7 @@ import {
   formatByteSize,
   formatCharCount,
   formatLiveMetrics,
+  formatTaskCardTelemetry,
   formatThinkingPreview,
   formatToolDuration,
   foldToolRuns,
@@ -172,5 +173,39 @@ describe("toolTrail formatting helpers", () => {
       ["bridge.go", 15, 3],
       ["ui.tsx", 20, 0],
     ]);
+  });
+
+  test("formatTaskCardTelemetry formats live elapsed, tok/s and activity overview for CollaborationCard", () => {
+    const start = "2027-01-02T11:24:00Z";
+    const now = Date.parse(start) + 68_000;
+    const live = formatTaskCardTelemetry(
+      {
+        subthread_status: "working",
+        created_at: start,
+        task_started_at: start,
+        task_tool_calls: 56,
+        task_overview: "已查看 api.ts",
+        completion_tokens: 13200,
+      },
+      now,
+      false,
+    );
+    expect(live.elapsed).toBe("1m8s");
+    expect(live.summary).toBe("工具 56 次 · 已查看 api.ts · 13.2k tok · 194.1 tok/s");
+
+    const done = formatTaskCardTelemetry(
+      {
+        subthread_status: "done",
+        created_at: start,
+        elapsed_ms: 27_300,
+        task_tool_calls: 34,
+        completion_tokens: 5460,
+        tps: 200.0,
+      },
+      now,
+      false,
+    );
+    expect(done.elapsed).toBe("27.3s");
+    expect(done.summary).toBe("工具 34 次 · 5.5k tok · 200.0 tok/s");
   });
 });
