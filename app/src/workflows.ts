@@ -1,5 +1,5 @@
 import type { WorkflowTemplate } from "./api";
-import type { EngineKind, Member, Message } from "./types";
+import type { EngineKind, Member, Message, OpenAIEndpoint } from "./types";
 
 export const OFFLINE_WORKFLOWS: WorkflowTemplate[] = [
   {
@@ -94,7 +94,8 @@ export function applyWorkflowPrompt(draft: string, tpl: WorkflowTemplate): strin
   return `${base}\n\n${existing}`;
 }
 
-export function engineShortBadge(engine?: EngineKind): string {
+export function engineShortBadge(engine?: EngineKind, inPi = false): string {
+  if (engine === "openai" && inPi) return "API · Pi";
   switch (engine) {
     case "agy":
       return "AGY";
@@ -121,13 +122,32 @@ export function isDirectApiEngine(engine?: EngineKind): boolean {
   return engine === "openai" || engine === "ollama";
 }
 
+/**
+ * Whether a saved OpenAI-compatible member runs inside the local Pi coding
+ * harness (through tomod's credential bridge) rather than the built-in loop.
+ * Mirrors useCodingHarness in core/internal/runtime/runner.go.
+ */
+export function runsInPi(
+  member: Pick<Member, "engine" | "endpoint_id"> | undefined,
+  endpoints: OpenAIEndpoint[],
+  piInstalled: boolean,
+  workDir: string | undefined,
+): boolean {
+  if (!member || member.engine !== "openai" || !piInstalled) return false;
+  const ep = member.endpoint_id ? endpoints.find((e) => e.id === member.endpoint_id) : endpoints[0];
+  const harness = ep?.harness ?? "";
+  if (harness === "chat") return false;
+  return harness === "pi" || !!workDir;
+}
+
 export function directApiWorkspaceWarning(
   recipients: Member[],
   workDir: string | undefined,
   english: boolean,
+  inPi: (m: Member) => boolean = () => false,
 ): string {
   if (!workDir || recipients.length === 0) return "";
-  const apiOnly = recipients.filter((m) => isDirectApiEngine(m.engine));
+  const apiOnly = recipients.filter((m) => isDirectApiEngine(m.engine) && !inPi(m));
   if (apiOnly.length === 0 || apiOnly.length !== recipients.length) return "";
   const label = engineShortBadge(apiOnly[0].engine);
   return english

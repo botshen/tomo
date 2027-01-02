@@ -205,3 +205,80 @@ export function thinkingHeaderSnippet(text: string, maxChars = 64): string {
   const body = ws >= 0 && ws <= 18 && tail.length - ws > 20 ? tail.slice(ws + 1).trimStart() : tail;
   return "…" + body;
 }
+
+export type ToolKind = "read" | "search" | "run" | "edit" | "other";
+
+export function toolKind(name: string): ToolKind {
+  const n = (name || "").replace(/^mcp__tomo__/, "").toLowerCase();
+  if (n === "read" || n === "tomo_files" || n === "view" || n === "list" || n === "ls") return "read";
+  if (n === "grep" || n === "search" || n === "find" || n === "glob") return "search";
+  if (n === "execute" || n === "bash" || n === "shell" || n === "tomo_terminal" || n === "run") return "run";
+  if (n === "edit" || n === "write" || n === "patch" || n === "replace") return "edit";
+  return "other";
+}
+
+export interface ToolRun {
+  key: string;
+  items: ToolRecord[];
+}
+
+/**
+ * Folds consecutive successful calls of the same tool into one run, so a long
+ * read or search sweep collapses to a single "读取 · 5 次" row. Running and
+ * failed calls always stay visible on their own, and order is preserved.
+ */
+export function foldToolRuns(rows: ToolRecord[], minRun = 3): ToolRun[] {
+  const out: ToolRun[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const head = rows[i];
+    let j = i + 1;
+    if (head.state === "completed") {
+      const name = (head.name || "").toLowerCase();
+      while (j < rows.length && rows[j].state === "completed" && (rows[j].name || "").toLowerCase() === name) j++;
+    }
+    const span = rows.slice(i, j);
+    if (span.length >= minRun) {
+      out.push({ key: "run:" + head.id, items: span });
+    } else {
+      for (const row of span) out.push({ key: row.id, items: [row] });
+    }
+    i = j;
+  }
+  return out;
+}
+
+/** "a.go, b.go +3" for a folded run, deduplicating repeated targets. */
+export function summarizeRunTargets(items: ToolRecord[], shown = 2): string {
+  const seen: string[] = [];
+  for (const item of items) {
+    const t = cleanToolTarget(item.target);
+    if (t && !seen.includes(t)) seen.push(t);
+  }
+  if (!seen.length) return "";
+  const head = seen.slice(0, shown).join(", ");
+  return seen.length > shown ? `${head} +${seen.length - shown}` : head;
+}
+
+/**
+ * The anchor above a turn's activity: how long the agent has been working, or
+ * how long the finished turn took, independent of the tool count.
+ */
+export function turnDurationLabel(
+  msg: Pick<Message, "status" | "created_at" | "elapsed_ms">,
+  now: number,
+  english: boolean,
+): string {
+  if (msg.status === "waiting" || msg.status === "streaming") {
+    const start = Date.parse(msg.created_at ?? "");
+    if (!Number.isFinite(start)) return "";
+    const ms = Math.max(0, now - start);
+    if (ms < 1000) return "";
+    return (english ? "Working " : "已处理 ") + formatToolDuration(Math.floor(ms / 1000) * 1000);
+  }
+  const took = formatToolDuration(msg.elapsed_ms && msg.elapsed_ms > 0 ? msg.elapsed_ms : undefined);
+  if (!took) return "";
+  if (msg.status === "cancelled") return (english ? "Stopped after " : "已停止 · ") + took;
+  if (msg.status === "error") return (english ? "Interrupted after " : "已中断 · ") + took;
+  return (english ? "Took " : "用时 ") + took;
+}

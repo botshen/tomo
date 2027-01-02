@@ -32,6 +32,8 @@ type OpenAIEndpoint struct {
 	BaseURL string   `json:"base_url"`
 	APIKey  string   `json:"api_key"`
 	Models  []string `json:"models"`
+	// Harness: "" = auto (Pi for workspace turns when installed), "pi", "chat".
+	Harness string `json:"harness,omitempty"`
 }
 
 // LocalConfig holds user-local daemon preferences (stored under ~/.tomo/config.json).

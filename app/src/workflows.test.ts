@@ -6,9 +6,10 @@ import {
   filterWorkflows,
   isDirectApiEngine,
   OFFLINE_WORKFLOWS,
+  runsInPi,
   summarizeRoomTraces,
 } from "./workflows";
-import type { Member, Message } from "./types";
+import type { Member, Message, OpenAIEndpoint } from "./types";
 
 const member = (engine: Member["engine"], alias: string): Member => ({
   id: "m_" + alias,
@@ -56,6 +57,21 @@ describe("workflows & engine visibility helpers", () => {
     expect(zh).toContain("Pi / Codex / AGY");
     const en = directApiWorkspaceWarning([member("openai", "deepseek")], "/repo", true);
     expect(en).toContain("Direct OpenAI API");
+    // A direct account bridged into Pi already has the full coding harness.
+    expect(directApiWorkspaceWarning([member("openai", "deepseek")], "/repo", false, () => true)).toBe("");
+  });
+
+  test("runsInPi mirrors the daemon's harness decision", () => {
+    const ep = (id: string, harness?: OpenAIEndpoint["harness"]): OpenAIEndpoint =>
+      ({ id, name: id, base_url: "https://gw/v1", api_key: "", models: ["m"], harness });
+    const ds = { engine: "openai" as const, endpoint_id: "gw" };
+    expect(runsInPi(ds, [ep("gw")], true, "/repo")).toBe(true);
+    expect(runsInPi(ds, [ep("gw")], true, undefined)).toBe(false);
+    expect(runsInPi(ds, [ep("gw")], false, "/repo")).toBe(false);
+    expect(runsInPi(ds, [ep("gw", "chat")], true, "/repo")).toBe(false);
+    expect(runsInPi(ds, [ep("gw", "pi")], true, undefined)).toBe(true);
+    expect(runsInPi({ engine: "pi" }, [ep("gw")], true, "/repo")).toBe(false);
+    expect(engineShortBadge("openai", true)).toBe("API · Pi");
   });
 
   test("summarizeRoomTraces aggregates tokens, tool calls, compactions and latest traced messages", () => {

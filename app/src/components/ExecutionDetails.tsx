@@ -1,13 +1,17 @@
 import { computed, effect, signal, Text, View } from "nsh";
-import { local } from "../i18n";
+import { local, locale } from "../i18n";
 import type { Message } from "../types";
 import { motionInWindow, onElapsedSecond } from "../ui/motion";
 import {
   cleanToolTarget,
+  foldToolRuns,
   formatByteSize,
   formatToolDuration,
+  summarizeRunTargets,
+  turnDurationLabel,
   type RequestTrace,
   type ToolRecord,
+  type ToolRun,
 } from "../ui/toolTrail";
 import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
@@ -109,20 +113,138 @@ export function ExecutionDetails(props: { message: () => Message }) {
     const end = Math.max(0, tools().length - page() * pageSize);
     return tools().slice(Math.max(0, end - pageSize), end);
   });
+  // Consecutive successful calls of one tool fold into a single row. The
+  // expanded set is keyed by the run's first call, so streaming updates never
+  // collapse a run the user opened.
+  const runs = computed(() => foldToolRuns(rows()));
+  const expandedRuns = signal<string[]>([]);
+  const toggleRun = (key: string) =>
+    expandedRuns.update((list) => (list.includes(key) ? list.filter((k) => k !== key) : [...list, key]));
   const total = computed(() => props.message().usage?.tool_calls ?? tools().length + (trace()?.dropped ?? 0));
   const failedCount = computed(() => tools().filter((t) => t.state === "failed").length);
   const runningTool = computed(() => tools().find((t) => t.state === "running"));
   const motion = motionInWindow();
   const now = signal(Date.now());
   effect(() => {
-    if (!motion.visible() || !runningTool()) return;
+    if (!motion.visible() || !live()) return;
     return onElapsedSecond((ts) => now.set(ts));
   });
+  const duration = computed(() => turnDurationLabel(props.message(), now(), locale() === "en"));
   const runningElapsed = (started?: string) => {
     const start = Date.parse(started ?? "");
     if (!Number.isFinite(start)) return "";
     const ms = Math.max(0, now() - start);
     return ms >= 1000 ? formatToolDuration(ms) : "";
+  };
+  const renderRow = (row: () => ToolRecord) => {
+    const badge = () => actionLabel(row().name);
+    const target = () => cleanToolTarget(row().target) || row().name || local("操作", "Action");
+    const dur = () => formatToolDuration(row().elapsed_ms);
+    const size = () => formatByteSize(row().result_bytes);
+    const failed = () => row().state === "failed";
+    return (
+      <View class="flex-row items-center gap-2 py-0.5 min-w-0">
+        <View class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotClass(row().state)}`} />
+        <View
+          style={continuousSurface(5)}
+          class={`shrink-0 px-1.5 py-0.5 ${
+            failed()
+              ? "bg-destructive/12"
+              : badge().tone === "accent"
+                ? "bg-foreground/8"
+                : badge().tone === "warn"
+                  ? "bg-amber-500/12"
+                  : "bg-foreground/5"
+          }`}
+        >
+          <Text
+            class={`text-[10px] font-medium ${
+              failed()
+                ? "text-destructive"
+                : badge().tone === "warn"
+                  ? "text-amber-600"
+                  : "text-muted-foreground"
+            }`}
+          >
+            {badge().label}
+          </Text>
+        </View>
+        <Text
+          class={`flex-1 min-w-0 text-xs font-mono line-clamp-1 ${
+            failed() ? "text-destructive" : "text-foreground/90"
+          }`}
+        >
+          {target()}
+        </Text>
+        <View class="shrink-0 flex-row items-center gap-2">
+          {row().exit_code != null && row().exit_code !== 0 ? (
+            <View style={continuousSurface(4)} class="px-1 py-0.5 bg-destructive/12">
+              <Text class="text-[10px] font-mono text-destructive">exit {row().exit_code}</Text>
+            </View>
+          ) : null}
+          {open() && size() ? (
+            <Text class="text-[11px] font-mono text-muted-foreground/80">{size()}</Text>
+          ) : null}
+          {dur() ? (
+            <Text class="text-[11px] font-mono text-muted-foreground">{dur()}</Text>
+          ) : row().state === "running" ? (
+            <Text class="text-[11px] font-mono text-sky-600">
+              {runningElapsed(row().started)
+                ? local("运行中 ", "Running ") + runningElapsed(row().started)
+                : local("运行中", "Running")}
+            </Text>
+          ) : null}
+          {open() && row().started ? (
+            <Text class="text-[10px] font-mono text-muted-foreground/65">
+              {row().started.slice(11, 19)}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+    );
+  };
+  const renderRun = (run: () => ToolRun) => {
+    const first = () => run().items[0];
+    const badge = () => actionLabel(first().name);
+    const count = () => run().items.length;
+    const totalMs = () => run().items.reduce((sum, item) => sum + (item.elapsed_ms ?? 0), 0);
+    const isOpen = () => expandedRuns().includes(run().key);
+    return (
+      <View class="gap-0.5 min-w-0">
+        <View
+          role="button"
+          accessibilityLabel={local("展开连续" + badge().label + " " + count() + " 次", "Expand " + count() + " " + badge().label + " calls")}
+          onPress={() => toggleRun(run().key)}
+          class="flex-row items-center gap-2 py-0.5 min-w-0 active:opacity-70"
+        >
+          <View class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotClass("completed")}`} />
+          <View style={continuousSurface(5)} class={`shrink-0 px-1.5 py-0.5 ${badge().tone === "accent" ? "bg-foreground/8" : badge().tone === "warn" ? "bg-amber-500/12" : "bg-foreground/5"}`}>
+            <Text class={`text-[10px] font-medium ${badge().tone === "warn" ? "text-amber-600" : "text-muted-foreground"}`}>
+              {badge().label}
+            </Text>
+          </View>
+          <Text class="flex-1 min-w-0 text-xs font-mono line-clamp-1 text-foreground/90">
+            {summarizeRunTargets(run().items) || first().name}
+          </Text>
+          <View class="shrink-0 flex-row items-center gap-2">
+            <View style={continuousSurface(4)} class="px-1.5 py-0.5 bg-foreground/5">
+              <Text class="text-[10px] font-medium text-muted-foreground">{local(count() + " 次", "×" + count())}</Text>
+            </View>
+            {formatToolDuration(totalMs()) ? (
+              <Text class="text-[11px] font-mono text-muted-foreground">{formatToolDuration(totalMs())}</Text>
+            ) : null}
+            <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
+          </View>
+        </View>
+        {isOpen() ? (
+          <View class="ml-0.5 pl-3 border-l border-border/50 gap-0.5">
+            <Each of={run().items} key={(item) => item.id}>
+              {(item) => renderRow(item)}
+            </Each>
+          </View>
+        ) : null}
+      </View>
+    );
   };
   const label = () =>
     total() ? local("工具调用 " + total() + " 次", total() + " tool calls") : local("请求详情", "Request details");
@@ -140,6 +262,9 @@ export function ExecutionDetails(props: { message: () => Message }) {
         class="self-start flex-row items-center gap-1.5 px-1.5 py-1 hover:bg-muted/70 active:bg-accent"
       >
         <Icon name="terminal" size={13} tone="muted" />
+        {duration() ? (
+          <Text class="text-xs font-medium text-foreground/80">{duration()} ·</Text>
+        ) : null}
         <Text class="text-xs font-medium text-muted-foreground">{label()}</Text>
         {live() && runningTool() ? (
           <View class="w-1.5 h-1.5 rounded-full bg-sky-500" />
@@ -201,74 +326,8 @@ export function ExecutionDetails(props: { message: () => Message }) {
             </View>
           ) : null}
 
-          <Each of={rows()} key={(row) => row.id}>
-            {(row) => {
-              const badge = () => actionLabel(row().name);
-              const target = () => cleanToolTarget(row().target) || row().name || local("操作", "Action");
-              const dur = () => formatToolDuration(row().elapsed_ms);
-              const size = () => formatByteSize(row().result_bytes);
-              const failed = () => row().state === "failed";
-              return (
-                <View class="flex-row items-center gap-2 py-0.5 min-w-0">
-                  <View class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotClass(row().state)}`} />
-                  <View
-                    style={continuousSurface(5)}
-                    class={`shrink-0 px-1.5 py-0.5 ${
-                      failed()
-                        ? "bg-destructive/12"
-                        : badge().tone === "accent"
-                          ? "bg-foreground/8"
-                          : badge().tone === "warn"
-                            ? "bg-amber-500/12"
-                            : "bg-foreground/5"
-                    }`}
-                  >
-                    <Text
-                      class={`text-[10px] font-medium ${
-                        failed()
-                          ? "text-destructive"
-                          : badge().tone === "warn"
-                            ? "text-amber-600"
-                            : "text-muted-foreground"
-                      }`}
-                    >
-                      {badge().label}
-                    </Text>
-                  </View>
-                  <Text
-                    class={`flex-1 min-w-0 text-xs font-mono line-clamp-1 ${
-                      failed() ? "text-destructive" : "text-foreground/90"
-                    }`}
-                  >
-                    {target()}
-                  </Text>
-                  <View class="shrink-0 flex-row items-center gap-2">
-                    {row().exit_code != null && row().exit_code !== 0 ? (
-                      <View style={continuousSurface(4)} class="px-1 py-0.5 bg-destructive/12">
-                        <Text class="text-[10px] font-mono text-destructive">exit {row().exit_code}</Text>
-                      </View>
-                    ) : null}
-                    {open() && size() ? (
-                      <Text class="text-[11px] font-mono text-muted-foreground/80">{size()}</Text>
-                    ) : null}
-                    {dur() ? (
-                      <Text class="text-[11px] font-mono text-muted-foreground">{dur()}</Text>
-                    ) : row().state === "running" ? (
-                      <Text class="text-[11px] font-mono text-sky-600">
-                        {runningElapsed(row().started)
-                          ? local("运行中 ", "Running ") + runningElapsed(row().started)
-                          : local("运行中", "Running")}
-                      </Text>
-                    ) : null}
-                    {open() && row().started ? (
-                      <Text class="text-[10px] font-mono text-muted-foreground/65">
-                        {row().started.slice(11, 19)}
-                      </Text>
-                    ) : null}
-                  </View>
-                </View>
-              );
-            }}
+          <Each of={runs()} key={(run) => run.key}>
+            {(run) => (run().key.startsWith("run:") ? renderRun(run) : renderRow(() => run().items[0]))}
           </Each>
 
           {open() && requests().length ? (

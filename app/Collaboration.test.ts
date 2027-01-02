@@ -2609,6 +2609,10 @@ test("persistent execution details reopen from history after an idle retry", asy
   expect(text().includes("gateway.test")).toBe(true);
   expect(text().includes("连续 5 分钟无新输出")).toBe(true);
   expect(text().includes("HTTP 200")).toBe(true);
+  // Eight consecutive successful reads fold into one expandable row.
+  expect(text().includes("8 次")).toBe(true);
+  expect(text().includes("file8.go")).toBe(false);
+  await app.press("展开连续读取 8 次");
   expect(text().includes("file8.go")).toBe(true);
   await app.press("更早");
   expect(text().includes("file0.go")).toBe(true);

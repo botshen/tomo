@@ -7,7 +7,12 @@ import {
   formatLiveMetrics,
   formatThinkingPreview,
   formatToolDuration,
+  foldToolRuns,
+  summarizeRunTargets,
   thinkingHeaderSnippet,
+  toolKind,
+  turnDurationLabel,
+  type ToolRecord,
 } from "./toolTrail";
 
 describe("toolTrail formatting helpers", () => {
@@ -85,5 +90,34 @@ describe("toolTrail formatting helpers", () => {
     expect(formatLiveMetrics(1200, 30_000)).toBe("1.2k tok · 40.0 tok/s");
     expect(thinkingHeaderSnippet("Checking policy.go\n  line 42")).toBe("Checking policy.go line 42");
     expect(thinkingHeaderSnippet("word ".repeat(30), 30).startsWith("…")).toBe(true);
+  });
+
+  test("foldToolRuns collapses consecutive successful calls of one tool, never failures or running calls", () => {
+    const t = (id: string, name: string, state = "completed", target = id + ".go"): ToolRecord =>
+      ({ id, name, state, target, started: "2027-01-02T01:54:00Z" });
+    const rows = [
+      t("1", "read"), t("2", "read"), t("3", "read"), t("4", "read"),
+      t("5", "grep"), t("6", "grep"),
+      t("7", "read"), t("8", "read", "failed"), t("9", "read"), t("10", "read"), t("11", "read", "running"),
+    ];
+    const runs = foldToolRuns(rows);
+    expect(runs.map((r) => r.items.length)).toEqual([4, 1, 1, 1, 1, 1, 1, 1]);
+    expect(runs[0].key).toBe("run:1");
+    expect(runs.flatMap((r) => r.items.map((i) => i.id))).toEqual(rows.map((r) => r.id));
+    expect(summarizeRunTargets(runs[0].items)).toBe("1.go, 2.go +2");
+    expect(summarizeRunTargets([t("a", "read", "completed", "x.go"), t("b", "read", "completed", "x.go")])).toBe("x.go");
+    expect(toolKind("mcp__tomo__tomo_files")).toBe("read");
+    expect(toolKind("bash")).toBe("run");
+  });
+
+  test("turnDurationLabel anchors live work and finished turns", () => {
+    const start = "2027-01-02T01:54:00Z";
+    const now = Date.parse(start) + 72_400;
+    expect(turnDurationLabel({ status: "streaming", created_at: start }, now, false)).toBe("已处理 1m12s");
+    expect(turnDurationLabel({ status: "waiting", created_at: start }, Date.parse(start) + 300, false)).toBe("");
+    expect(turnDurationLabel({ status: "done", created_at: start, elapsed_ms: 24_000 }, now, false)).toBe("用时 24.0s");
+    expect(turnDurationLabel({ status: "cancelled", created_at: start, elapsed_ms: 8_000 }, now, true)).toBe("Stopped after 8.0s");
+    expect(turnDurationLabel({ status: "error", created_at: start, elapsed_ms: 8_000 }, now, false)).toBe("已中断 · 8.0s");
+    expect(turnDurationLabel({ status: "done", created_at: start }, now, false)).toBe("");
   });
 });

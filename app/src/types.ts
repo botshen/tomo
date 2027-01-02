@@ -15,6 +15,8 @@ export interface OpenAIEndpoint {
   base_url: string;
   api_key: string;
   models: string[];
+  /** "" = auto (Pi for workspace turns when installed), "pi", "chat" */
+  harness?: "" | "pi" | "chat";
 }
 
 export interface LocalConfig {

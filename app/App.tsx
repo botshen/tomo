@@ -97,7 +97,7 @@ import { ThreadPanel } from "./src/components/ThreadPanel";
 import { createTerminalDeck, TerminalPanel } from "./src/components/TerminalPanel";
 import { TaskPanel } from "./src/components/TaskPanel";
 import { WorkflowPicker } from "./src/components/WorkflowPicker";
-import { applyWorkflowPrompt, directApiWorkspaceWarning, engineShortBadge, isDirectApiEngine } from "./src/workflows";
+import { applyWorkflowPrompt, directApiWorkspaceWarning, engineShortBadge, isDirectApiEngine, runsInPi } from "./src/workflows";
 import { createScrollAnchorState, evaluateChatScroll } from "./src/scrollGuard";
 import { local, locale, tr } from "./src/i18n";
 import { engineName, memberSubtitle } from "./src/components/AgentIdentity";
@@ -178,6 +178,7 @@ export function App() {
   };
   const catalog = signal<CatalogItem[]>(FALLBACK_CATALOG);
   const clis = signal<CLIStatus[]>([]);
+  const piInstalled = computed(() => clis().some((c) => c.engine === "pi" && c.available));
   let loadedConfig = false;
   let separateLocale = false;
   let configRevision = 0;
@@ -409,7 +410,8 @@ export function App() {
   const showPeekPanel = computed(() => activeView() === "chat" && !!peekRoom());
   const showStopAction = computed(() => !!currentRun() && !hasDraft(activeRoomId()));
   const directApiHintText = computed(() =>
-    directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en"),
+    directApiWorkspaceWarning(audience(), activeRoom()?.work_dir, locale() === "en", (m) =>
+      runsInPi(m, localConfig().openai_endpoints ?? [], piInstalled(), activeRoom()?.work_dir)),
   );
   const hasDirectApiHint = computed(() => !!directApiHintText());
   const showWaitingBanner = computed(
@@ -442,6 +444,8 @@ export function App() {
     return detail === conversationTitle(room) ? tr().membersCount(room.members.length) : detail;
   };
   const primaryMember = computed(() => audience().length === 1 ? audience()[0] : undefined);
+  const primaryInPi = computed(() =>
+    runsInPi(primaryMember(), localConfig().openai_endpoints ?? [], piInstalled(), activeRoom()?.work_dir));
   const modelLabel = computed(() => {
     const room = activeRoom();
     const member = primaryMember();
@@ -2222,12 +2226,12 @@ export function App() {
                           {primaryMember() && engineShortBadge(primaryMember()?.engine) ? (
                             <View
                               style={continuousSurface(5)}
-                              class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(primaryMember()?.engine) ? "bg-amber-500/12" : "bg-foreground/6"}`}
+                              class={`shrink-0 px-1.5 py-0.5 ${isDirectApiEngine(primaryMember()?.engine) && !primaryInPi() ? "bg-amber-500/12" : "bg-foreground/6"}`}
                             >
                               <Text
-                                class={`text-[10px] font-medium ${isDirectApiEngine(primaryMember()?.engine) ? "text-amber-600" : "text-muted-foreground"}`}
+                                class={`text-[10px] font-medium ${isDirectApiEngine(primaryMember()?.engine) && !primaryInPi() ? "text-amber-600" : "text-muted-foreground"}`}
                               >
-                                {engineShortBadge(primaryMember()?.engine)}
+                                {engineShortBadge(primaryMember()?.engine, primaryInPi())}
                               </Text>
                             </View>
                           ) : null}

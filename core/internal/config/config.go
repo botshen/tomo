@@ -50,6 +50,9 @@ func (s *Store) Save(next model.LocalConfig) error {
 		ep.Name = strings.TrimSpace(ep.Name)
 		ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
 		ep.APIKey = strings.TrimSpace(ep.APIKey)
+		if ep.Harness != "pi" && ep.Harness != "chat" {
+			ep.Harness = ""
+		}
 		if ep.BaseURL == "" {
 			continue
 		}

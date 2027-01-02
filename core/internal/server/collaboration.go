@@ -14,6 +14,7 @@ import (
 
 	"tomo.dev/core/internal/model"
 	"tomo.dev/core/internal/room"
+	"tomo.dev/core/internal/runtime"
 )
 
 // Native clients normally omit Origin. A website opened in a browser must
@@ -298,6 +299,11 @@ func (s *Server) collaborationRoutes() {
 		}
 		writeJSON(w, http.StatusOK, json.RawMessage(res))
 	})
+	// Loopback credential bridge for coding harnesses driving a saved
+	// OpenAI-compatible account. Each request carries a single-turn token.
+	bridge := runtime.BridgeHandler()
+	s.mux.Handle("POST /api/bridge/{host}/v1/chat/completions", bridge)
+	s.mux.Handle("GET /api/bridge/{host}/v1/models", bridge)
 }
 
 func runResponse(w http.ResponseWriter, x model.Run, err error) {

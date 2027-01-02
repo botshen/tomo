@@ -200,27 +200,54 @@ func attachTomoEnv(cmd *exec.Cmd, req Request) {
 //go:embed pi_team.js
 var piTeamExtension []byte
 
+//go:embed pi_bridge.js
+var piBridgeExtension []byte
+
+// piBridge routes a Pi turn through a saved OpenAI-compatible account via the
+// tomod credential bridge instead of Pi's own configured providers.
+type piBridge struct {
+	baseURL, token, model, name string
+	reasoning, images           bool
+}
+
 // runPi streams real NDJSON events from `pi --mode json --no-session -p`.
 func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
+	return r.runPiWith(ctx, req, emit, nil)
+}
+
+func (r *MultiRunner) runPiWith(ctx context.Context, req Request, emit func(Chunk), bridge *piBridge) (Result, error) {
 	bin := discover.FindBinary("pi")
 	if bin == "" {
 		return Result{}, SetupError(errors.New("未找到本地 pi CLI，请先安装或切换其他引擎"))
 	}
 	start := time.Now()
-	emit(Chunk{Stage: "正在连接 Pi…"})
+	if bridge != nil {
+		emit(Chunk{Stage: "正在通过 Pi 编码引擎连接 " + bridge.model + "…"})
+	} else {
+		emit(Chunk{Stage: "正在连接 Pi…"})
+	}
 
 	args := []string{"--mode", "json", "--no-session", "-p"}
-	if req.Team != nil {
+	if req.Team != nil || bridge != nil {
 		dir, err := os.MkdirTemp("", "tomo-pi-*")
 		if err != nil {
 			return Result{}, SetupError(err)
 		}
 		defer os.RemoveAll(dir)
-		file := filepath.Join(dir, "team.ts")
-		if err := os.WriteFile(file, piTeamExtension, 0600); err != nil {
-			return Result{}, SetupError(err)
+		if req.Team != nil {
+			file := filepath.Join(dir, "team.ts")
+			if err := os.WriteFile(file, piTeamExtension, 0600); err != nil {
+				return Result{}, SetupError(err)
+			}
+			args = append(args, "--extension", file)
 		}
-		args = append(args, "--extension", file)
+		if bridge != nil {
+			file := filepath.Join(dir, "bridge.ts")
+			if err := os.WriteFile(file, piBridgeExtension, 0600); err != nil {
+				return Result{}, SetupError(err)
+			}
+			args = append(args, "--extension", file)
+		}
 	}
 	if req.ObserverOnly {
 		args = append(args, "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files")
@@ -231,7 +258,14 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		}
 		args = append(args, "--tools", strings.Join(tools, ","), "--no-mcp")
 	}
-	if m := strings.TrimSpace(req.Member.Model); m != "" {
+	if bridge != nil {
+		// Model IDs of gateways often contain "/", so the provider is explicit
+		// and the thinking level is a flag instead of a ":level" suffix.
+		args = append(args, "--provider", bridgeProviderName, "--model", bridge.model)
+		if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
+			args = append(args, "--thinking", eff)
+		}
+	} else if m := strings.TrimSpace(req.Member.Model); m != "" {
 		if eff := strings.TrimSpace(req.Member.Effort); eff != "" {
 			args = append(args, "--model", m+":"+eff)
 		} else {
@@ -253,6 +287,14 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 		cmd.Stdin = strings.NewReader(req.Prompt)
 	}
 	attachTomoEnv(cmd, req)
+	if bridge != nil {
+		provider, _ := json.Marshal(map[string]any{
+			"baseUrl": bridge.baseURL, "model": bridge.model, "name": bridge.name,
+			"reasoning": bridge.reasoning, "images": bridge.images,
+		})
+		cmd.Env = append(cmd.Env, "TOMO_BRIDGE_TOKEN="+bridge.token, "TOMO_BRIDGE_PROVIDER="+string(provider))
+		cmd.Env = withLoopbackNoProxy(cmd.Env)
+	}
 	if req.Room.WorkDir != "" {
 		cmd.Dir = req.Room.WorkDir
 	}
@@ -270,6 +312,7 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 	scanner.Buffer(make([]byte, 0, 128*1024), 4*1024*1024)
 	tokens := 0
 	realTokens := 0
+	failure := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "{") {
@@ -288,8 +331,10 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 				Delta string `json:"delta"`
 			} `json:"assistantMessageEvent"`
 			Message *struct {
-				Role  string                                              `json:"role"`
-				Usage struct{ Input, Output, CacheRead, CacheWrite *int } `json:"usage"`
+				Role         string                                              `json:"role"`
+				Usage        struct{ Input, Output, CacheRead, CacheWrite *int } `json:"usage"`
+				StopReason   string                                              `json:"stopReason"`
+				ErrorMessage string                                              `json:"errorMessage"`
 			} `json:"message"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
@@ -310,7 +355,8 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 			switch ev.AssistantMessageEvent.Type {
 			case "thinking_delta":
 				if d := ev.AssistantMessageEvent.Delta; d != "" {
-					emit(Chunk{Stage: "思考中…", ThinkingDelta: d})
+					tokens += max(1, len([]rune(d))/2)
+					emit(Chunk{Stage: "思考中…", ThinkingDelta: d, CompletionTokens: tokens})
 				}
 			case "text_delta":
 				if d := ev.AssistantMessageEvent.Delta; d != "" {
@@ -324,12 +370,24 @@ func (r *MultiRunner) runPi(ctx context.Context, req Request, emit func(Chunk)) 
 			if u.Output != nil && *u.Output > 0 {
 				realTokens = *u.Output
 			}
+			// Pi ends a failed provider call with an error message and exit 0.
+			// Only the final assistant message decides; earlier ones were retried.
+			failure = ""
+			if ev.Message.StopReason == "error" {
+				failure = strings.TrimSpace(ev.Message.ErrorMessage)
+				if failure == "" {
+					failure = "模型请求失败"
+				}
+			}
 		} else if ev.Type == "compaction_end" && !ev.Aborted && len(ev.Result) > 0 && string(ev.Result) != "null" {
 			increment(&meter.compactions)
 		}
 	}
 	if err := cmd.Wait(); err != nil {
 		return meter.finish(finishMetrics(start, max(realTokens, tokens))), cliErr(err, stderr.String())
+	}
+	if failure != "" {
+		return meter.finish(finishMetrics(start, max(realTokens, tokens))), errors.New(truncate(failure, 260))
 	}
 	return meter.finish(finishMetrics(start, max(realTokens, tokens))), scanner.Err()
 }
@@ -533,25 +591,59 @@ func (r *MultiRunner) runAgy(ctx context.Context, req Request, emit func(Chunk))
 }
 
 func (r *MultiRunner) openAIEndpoint(m model.Member) (string, string, bool) {
+	base, apiKey, _, resolved := r.openAIAccount(m)
+	return base, apiKey, resolved
+}
+
+func (r *MultiRunner) openAIAccount(m model.Member) (string, string, string, bool) {
 	base := strings.TrimRight(os.Getenv("TOMO_OPENAI_BASE_URL"), "/")
 	apiKey := strings.TrimSpace(os.Getenv("TOMO_OPENAI_API_KEY"))
+	harness := ""
 	resolved := m.EndpointID == ""
 	if r.Config != nil {
 		if ep, ok := r.Config.FindOpenAIEndpoint(m.EndpointID); ok {
 			base = ep.BaseURL
 			apiKey = ep.APIKey
+			harness = ep.Harness
 			resolved = true
 		}
 	}
 	if base == "" {
 		base = "https://api.openai.com/v1"
 	}
-	return base, apiKey, resolved
+	return base, apiKey, harness, resolved
+}
+
+// Harness values of a saved OpenAI-compatible account.
+const (
+	HarnessAuto = ""     // Pi for workspace turns when Pi is installed, else built-in
+	HarnessPi   = "pi"   // always Pi when installed
+	HarnessChat = "chat" // always the built-in chat loop
+)
+
+// useCodingHarness decides whether a direct API turn runs inside Pi. Chat-only
+// turns stay on the fast built-in loop; anything bound to a workspace gets the
+// full coding harness (edit, bash, compaction, prompt caching) when available.
+func useCodingHarness(harness string, req Request, piInstalled bool) bool {
+	// TOMO_OPENAI_HARNESS=chat|pi|auto overrides every saved account (ops
+	// escape hatch and hermetic tests).
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TOMO_OPENAI_HARNESS"))) {
+	case "chat":
+		harness = HarnessChat
+	case "pi":
+		harness = HarnessPi
+	case "auto":
+		harness = HarnessAuto
+	}
+	if !piInstalled || req.ObserverOnly || harness == HarnessChat {
+		return false
+	}
+	return harness == HarnessPi || strings.TrimSpace(req.Room.WorkDir) != ""
 }
 
 // runOpenAI streams SSE from any OpenAI-compatible HTTP endpoint (env or saved local config).
 func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {
-	base, apiKey, resolved := r.openAIEndpoint(req.Member)
+	base, apiKey, harness, resolved := r.openAIAccount(req.Member)
 	if req.ObserverOnly && (!resolved || req.observerProvider != observer.Fingerprint(base)) {
 		return Result{}, SetupError(errors.New("observer endpoint unavailable"))
 	}
@@ -565,14 +657,81 @@ func (r *MultiRunner) runOpenAI(ctx context.Context, req Request, emit func(Chun
 	}
 
 	start := time.Now()
-	emit(Chunk{Stage: "正在连接 OpenAI 兼容接口…"})
-
 	modelID := req.Member.Model
 	if modelID == "" {
 		modelID = "gpt-4o-mini"
 	}
 
+	if useCodingHarness(harness, req, discover.FindBinary("pi") != "") {
+		res, err, fellBack := r.runOpenAIViaPi(ctx, req, emit, base, apiKey, modelID)
+		if !fellBack {
+			return res, err
+		}
+		emit(Chunk{Stage: "Pi 编码引擎未能启动，已切换内置引擎…"})
+		start = time.Now()
+	}
+
+	emit(Chunk{Stage: "正在连接 OpenAI 兼容接口…"})
 	return runHTTPChat(ctx, req, emit, start, base+"/chat/completions", modelID, apiKey, false)
+}
+
+// runOpenAIViaPi runs one turn of a saved account inside Pi through the
+// credential bridge. It reports fellBack when Pi never reached the bridge and
+// produced nothing (missing or outdated Pi, broken extension), so the caller
+// can answer with the built-in loop instead of failing the turn.
+func (r *MultiRunner) runOpenAIViaPi(ctx context.Context, req Request, emit func(Chunk), base, apiKey, modelID string) (Result, error, bool) {
+	var mu sync.Mutex
+	var produced atomic.Bool
+	safeEmit := func(ch Chunk) {
+		if ch.TextDelta != "" || ch.ThinkingDelta != "" || ch.Tool != nil {
+			produced.Store(true)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		emit(ch)
+	}
+	token, grant, revoke := issueBridgeGrant(base, apiKey, modelID, safeEmit)
+	defer revoke()
+	images := false
+	for _, a := range req.Attachments {
+		if a.Width > 0 {
+			images = true
+		}
+	}
+	res, err := r.runPiWith(ctx, req, safeEmit, &piBridge{
+		baseURL:   bridgeBaseURL(base),
+		token:     token,
+		model:     modelID,
+		name:      gatewayHost(base),
+		reasoning: strings.TrimSpace(req.Member.Effort) != "",
+		images:    images,
+	})
+	if err != nil && ctx.Err() == nil && !grant.used() && !produced.Load() {
+		return res, err, true
+	}
+	if err != nil && ctx.Err() == nil {
+		if status, raw, retryAfter := grant.lastFailure(); status >= 400 {
+			err = httpFailure(status, raw, retryAfter)
+		}
+	}
+	return res, err, false
+}
+
+// withLoopbackNoProxy keeps harness traffic to tomod off any system proxy.
+func withLoopbackNoProxy(env []string) []string {
+	noProxy := ""
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "NO_PROXY") && strings.TrimSpace(v) != "" {
+			noProxy = v
+		}
+	}
+	parts := []string{}
+	if noProxy != "" {
+		parts = append(parts, noProxy)
+	}
+	parts = append(parts, "127.0.0.1", "localhost", "::1")
+	value := strings.Join(parts, ",")
+	return append(env, "NO_PROXY="+value, "no_proxy="+value)
 }
 
 func (r *MultiRunner) runOllama(ctx context.Context, req Request, emit func(Chunk)) (Result, error) {

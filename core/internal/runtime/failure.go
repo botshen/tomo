@@ -151,6 +151,11 @@ func httpIssue(code int, text string) string {
 	case http.StatusUnauthorized:
 		return "auth"
 	case http.StatusForbidden:
+		// OpenAI-compatible gateways (new-api, one-api) answer an exhausted
+		// balance with 403; that is a capacity problem, not a permission one.
+		if textIssue(strings.ToLower(text)) == "capacity" {
+			return "capacity"
+		}
 		return "permission"
 	case http.StatusTooManyRequests, http.StatusPaymentRequired:
 		return "capacity"

@@ -10,6 +10,12 @@ import { Icon } from "../ui/Icon";
 const defaultBase = "https://api.openai.com/v1";
 const address = (value: string) => value.trim().replace(/\/+$/, "");
 const empty = (): OpenAIEndpoint => ({ id: "", name: "", base_url: defaultBase, api_key: "", models: [] });
+type Harness = NonNullable<OpenAIEndpoint["harness"]>;
+const harnessOptions: { id: Harness; zh: string; en: string }[] = [
+  { id: "", zh: "自动 · 工作区用 Pi", en: "Auto · Pi in workspaces" },
+  { id: "pi", zh: "始终用 Pi", en: "Always Pi" },
+  { id: "chat", zh: "仅内置", en: "Built-in only" },
+];
 
 interface ProviderProps {
   config: () => LocalConfig;
@@ -25,6 +31,7 @@ export function createProviderSettings(props: ProviderProps) {
   const baseUrl = signal(defaultBase);
   const apiKey = signal("");
   const modelsText = signal("");
+  const harness = signal<Harness>("");
   const probing = signal(false);
   const notice = signal("");
   const failure = signal("");
@@ -37,7 +44,7 @@ export function createProviderSettings(props: ProviderProps) {
   const dirty = () => {
     const ep = source();
     return !!ep && (name() !== ep.name || baseUrl() !== ep.base_url || !!apiKey() ||
-      modelsText() !== (ep.models ?? []).join(", "));
+      modelsText() !== (ep.models ?? []).join(", ") || harness() !== (ep.harness ?? ""));
   };
   let probe = 0;
   const clear = () => {
@@ -53,6 +60,7 @@ export function createProviderSettings(props: ProviderProps) {
     baseUrl.set(ep?.base_url ?? defaultBase);
     apiKey.set("");
     modelsText.set((ep?.models ?? []).join(", "));
+    harness.set(ep?.harness ?? "");
   };
 
   const handleProbe = async () => {
@@ -95,6 +103,7 @@ export function createProviderSettings(props: ProviderProps) {
       base_url: address(baseUrl()),
       api_key: key(),
       models: models.length ? models : ["gpt-4o-mini"],
+      ...(harness() ? { harness: harness() } : {}),
     };
     void save(isEdit() ? providers().map(p => p.id === ep.id ? ep : p) : [...providers(), ep]);
   };
@@ -196,6 +205,30 @@ export function createProviderSettings(props: ProviderProps) {
               multiline onChange={({value}) => { modelsText.set(value); clear(); }}
               class="text-[13px] text-foreground min-h-[68px] max-h-[118px]" />
           </View>
+        </View>
+        <View class="gap-1.5">
+          <Text class="text-[13px] font-medium text-foreground">{local("编码引擎", "Coding harness")}</Text>
+          <View class="flex-row flex-wrap gap-1.5">
+            <Each of={harnessOptions} key={opt => opt.id || "auto"}>
+              {opt => (
+                <View role="button" accessibilityLabel={local(opt().zh, opt().en)}
+                  accessibilityState={{ selected: harness() === opt().id }}
+                  onPress={() => harness.set(opt().id)} style={continuousSurface(9)}
+                  class={`px-3 h-8 justify-center border ${harness() === opt().id
+                    ? "bg-foreground/8 border-foreground/25" : "border-border hover:bg-muted active:bg-accent"}`}>
+                  <Text class={`text-[13px] ${harness() === opt().id ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                    {local(opt().zh, opt().en)}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+          <Text class="text-xs text-muted-foreground leading-5">
+            {harness() === "chat"
+              ? local("始终走 Tomo 内置对话循环，适合纯聊天或受限环境。", "Always use Tomo's built-in chat loop, for plain chat or locked-down machines.")
+              : local("绑定工作区时交给本机 Pi 编码引擎（改文件、跑命令、上下文压缩与缓存）。真实密钥只留在 Tomo，Pi 只拿到单轮临时令牌；未安装 Pi 时自动使用内置引擎。",
+                "Workspace turns run in the local Pi coding harness (edits, commands, compaction, caching). The real key stays in Tomo; Pi only gets a single-turn token. Falls back to built-in when Pi is not installed.")}
+          </Text>
         </View>
         {feedback()}
       </Scroll>
