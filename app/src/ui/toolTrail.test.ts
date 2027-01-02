@@ -16,6 +16,7 @@ import {
   summarizePlanProgress,
   summarizeRunTargets,
   thinkingHeaderSnippet,
+  thoughtStepHeadline,
   toolKind,
   turnDurationLabel,
   type ToolRecord,
@@ -207,5 +208,12 @@ describe("toolTrail formatting helpers", () => {
     );
     expect(done.elapsed).toBe("27.3s");
     expect(done.summary).toBe("工具 34 次 · 5.5k tok · 200.0 tok/s");
+  });
+
+  test("thoughtStepHeadline picks the clean opening phrase without mid-sentence ellipsis", () => {
+    expect(thoughtStepHeadline("\n## Checking `bridge.go` timeout\nMore details below")).toBe("Checking bridge.go timeout");
+    const long = thoughtStepHeadline("Investigating why ACP edits did not emit diff stats in ExecutionDetails and fixing the parser", 40);
+    expect(long.startsWith("Investigating")).toBe(true);
+    expect(long.endsWith("…")).toBe(true);
   });
 });

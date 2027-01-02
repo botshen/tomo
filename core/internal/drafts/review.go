@@ -80,3 +80,75 @@ func Inspect(ctx context.Context, state, key, work, sha string, withPatch bool) 
 	}
 	return result, nil
 }
+
+// InspectWorkspace inspects uncommitted git changes (including untracked files)
+// directly in any bound git workspace without touching its real git index.
+// When fileFilter is non-empty, only files whose path matches (exact or
+// basename suffix) are included in the returned patch.
+func InspectWorkspace(ctx context.Context, work string, withPatch bool, fileFilter string) (Review, error) {
+	if strings.TrimSpace(work) == "" {
+		return Review{}, ErrUnavailable
+	}
+	sha, err := Resolve(ctx, work)
+	if err != nil {
+		return Review{}, err
+	}
+	tmp, err := os.MkdirTemp("", "tomo-ws-diff-*")
+	if err != nil {
+		return Review{}, err
+	}
+	defer os.RemoveAll(tmp)
+	index := filepath.Join(tmp, "index")
+	run := func(args ...string) ([]byte, error) {
+		return git(ctx, work, index, 2<<20, args...)
+	}
+	if _, err := run("read-tree", sha); err != nil {
+		return Review{}, err
+	}
+	if _, err := run("add", "--intent-to-add", "--all", "--", "."); err != nil {
+		return Review{}, err
+	}
+	args := []string{"diff", "--ita-invisible-in-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all"}
+	stats, err := run(append(args, "--numstat", "-z", sha, "--")...)
+	if err != nil {
+		return Review{}, err
+	}
+	filter := strings.TrimSpace(fileFilter)
+	result := Review{Base: sha, Directory: work, Files: []File{}}
+	var matchedPaths []string
+	for _, row := range bytes.Split(stats, []byte{0}) {
+		if len(row) == 0 {
+			continue
+		}
+		fields := strings.SplitN(string(row), "\t", 3)
+		if len(fields) != 3 {
+			return Review{}, ErrUnavailable
+		}
+		p := fields[2]
+		if filter != "" && p != filter && !strings.HasSuffix(p, "/"+filter) && filepath.Base(p) != filter {
+			continue
+		}
+		if len(result.Files) >= 512 {
+			return Review{}, ErrLarge
+		}
+		plus, _ := strconv.Atoi(fields[0])
+		minus, _ := strconv.Atoi(fields[1])
+		result.Files = append(result.Files, File{Path: p, Added: plus, Removed: minus, Binary: fields[0] == "-"})
+		matchedPaths = append(matchedPaths, p)
+	}
+	if withPatch && len(result.Files) > 0 {
+		diffArgs := append(args, "--binary", "--full-index", sha, "--")
+		if filter != "" {
+			diffArgs = append(diffArgs, matchedPaths...)
+		}
+		patch, err := run(diffArgs...)
+		if err != nil {
+			return Review{}, err
+		}
+		if !utf8.Valid(patch) {
+			return Review{}, errors.New("non-UTF-8 patch; inspect the workspace directly")
+		}
+		result.Patch = string(patch)
+	}
+	return result, nil
+}

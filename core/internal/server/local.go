@@ -189,4 +189,17 @@ func (s *Server) localRoutes() {
 		}
 		writeJSON(w, http.StatusOK, diff)
 	})
+	route("GET /api/rooms/{id}/diff", func(w http.ResponseWriter, r *http.Request) {
+		diff, err := s.rooms.WorkspaceDiff(
+			r.Context(),
+			r.PathValue("id"),
+			r.URL.Query().Get("patch") != "false",
+			r.URL.Query().Get("file"),
+		)
+		if err != nil {
+			collaborationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, diff)
+	})
 }

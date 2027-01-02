@@ -4,7 +4,7 @@ import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
 import { readDiffQuote, type AddDiffQuote } from "../diffQuote";
 import { quoteOutput } from "../terminal";
-import { getChanges, setCopyAccess, type DiffReview } from "../api";
+import { getChanges, getWorkspaceDiff, setCopyAccess, type DiffReview } from "../api";
 import { isBusy } from "../collaboration";
 import { word } from "../collabText";
 import type { Room } from "../types";
@@ -108,8 +108,15 @@ export function ChangesButton(props: { room: () => Room | undefined; onQuote: Ad
   );
 }
 
-function ReviewDialog(props: { room: Room; close: () => void; onQuote: AddDiffQuote }) {
+export function ReviewDialog(props: {
+  room: Room;
+  close: () => void;
+  onQuote: AddDiffQuote;
+  workspace?: boolean;
+  file?: string;
+}) {
   const room = props.room;
+  const activeFile = signal(props.file ?? "");
   const loading = signal(true);
   const error = signal("");
   const copied = signal("");
@@ -147,13 +154,17 @@ function ReviewDialog(props: { room: Room; close: () => void; onQuote: AddDiffQu
   );
   effect(() => {
     revision();
+    const filter = activeFile();
     selected.set(false);
     snippet.set(null);
     const controller = new AbortController();
     loading.set(true);
     error.set("");
     copied.set("");
-    void getChanges(room.id, controller.signal)
+    const load = props.workspace
+      ? getWorkspaceDiff(room.id, filter || undefined, controller.signal)
+      : getChanges(room.id, controller.signal);
+    void load
       .then((data) => {
         if (!controller.signal.aborted) review.set(data);
       })
@@ -188,11 +199,25 @@ function ReviewDialog(props: { room: Room; close: () => void; onQuote: AddDiffQu
       <View style={continuousSurface(20)} class="flex-col w-[1040px] h-[760px] max-w-full max-h-full border border-border bg-card overflow-hidden shadow-xl">
         <View class="shrink-0 h-[56px] flex-row items-center gap-3 px-5 border-b border-border/70">
           <View class="flex-1 min-w-0 gap-0.5">
-            <Text class="text-[15px] text-foreground font-semibold line-clamp-1">{room.title}</Text>
+            <Text class="text-[15px] text-foreground font-semibold line-clamp-1">
+              {activeFile() ? activeFile() : room.title}
+            </Text>
             <Text class="text-xs font-mono text-muted-foreground line-clamp-1">
-              {word("copyMode")} · {room.copy_base?.slice(0, 8)}
+              {props.workspace
+                ? (room.work_dir || room.title) + (review()?.base ? " · " + review()!.base.slice(0, 8) : "")
+                : word("copyMode") + " · " + (room.copy_base?.slice(0, 8) ?? "")}
             </Text>
           </View>
+          {props.workspace && activeFile() ? (
+            <View
+              role="button"
+              onPress={() => activeFile.set("")}
+              style={continuousSurface(8)}
+              class="px-2.5 h-8 bg-muted justify-center active:bg-accent"
+            >
+              <Text class="text-xs font-medium text-foreground">{word("changedFiles")}</Text>
+            </View>
+          ) : null}
           <View
             role="button"
             accessibilityLabel={word("diffRefresh")}

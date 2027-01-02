@@ -282,6 +282,12 @@ export async function attachmentBlob(room: string, message: string, file: string
   return res.blob();
 }
 
+export async function resolveBudget(id: string, step: number, choice: string, action: string) {
+  return reqJSON(`/api/runs/${encodeURIComponent(id)}/budget`, {
+    method: "POST", body: JSON.stringify({ step, choice, action }),
+  });
+}
+
 export async function replyQuestion(id: string, step: number, content: string, files?: File[]) {
   return reqJSON<{ user_message: Message; bot_messages: Message[] }>(`/api/runs/${encodeURIComponent(id)}/reply`, {
     ...messagePost({ step, content }, files),
@@ -302,7 +308,7 @@ export async function sendMessage(
   );
 }
 
-export async function patchRoom(id: string, patch: Partial<Pick<Room, "title" | "handoff_budget" | "work_dir" | "steward_id">>): Promise<Room> {
+export async function patchRoom(id: string, patch: Partial<Pick<Room, "title" | "budget_profile" | "handoff_budget" | "work_dir" | "steward_id">>): Promise<Room> {
   const data = await reqJSON<{ room: Room }>(`/api/rooms/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
@@ -411,6 +417,13 @@ export const getChanges = (id:string,signal:AbortSignal) => reqJSON<DiffReview>(
   `/api/rooms/${encodeURIComponent(id)}/changes?patch=true`,
   {signal,headers:{"X-Tomo-Local":"interactive"}},
 );
+export const getWorkspaceDiff = (id:string,file:string|undefined,signal:AbortSignal) => {
+  const qs = file ? `?patch=true&file=${encodeURIComponent(file)}` : "?patch=true";
+  return reqJSON<DiffReview>(
+    `/api/rooms/${encodeURIComponent(id)}/diff${qs}`,
+    {signal,headers:{"X-Tomo-Local":"interactive"}},
+  );
+};
 
 export async function dangerMode(enabled?: boolean): Promise<boolean> {
   const data = await reqJSON<{ enabled: boolean }>("/api/danger-mode", {

@@ -106,3 +106,27 @@ func TestTwoSeparateCopiesAndReadOnlyReview(t *testing.T) {
 		t.Fatal("no cancellation")
 	}
 }
+
+func TestInspectWorkspaceAndFileFilter(t *testing.T) {
+	src, _ := fixture(t)
+	if err := os.WriteFile(filepath.Join(src, "source.txt"), []byte("uncommitted\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "extra.go"), []byte("package main\nfunc hi() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	all, err := InspectWorkspace(t.Context(), src, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Files) != 2 || !strings.Contains(all.Patch, "+uncommitted") || !strings.Contains(all.Patch, "+func hi()") {
+		t.Fatalf("expected both uncommitted & new files in workspace diff, got %+v", all)
+	}
+	only, err := InspectWorkspace(t.Context(), src, true, "extra.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(only.Files) != 1 || only.Files[0].Path != "extra.go" || strings.Contains(only.Patch, "+uncommitted") {
+		t.Fatalf("expected filtered diff for extra.go only, got %+v", only)
+	}
+}

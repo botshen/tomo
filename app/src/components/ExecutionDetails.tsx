@@ -8,12 +8,12 @@ import {
   cleanToolTarget,
   fileTypeBadge,
   foldToolRuns,
-  formatByteSize,
   formatToolDuration,
   parseDiffLines,
   summarizeChangedFiles,
   summarizePlanProgress,
   summarizeRunTargets,
+  toolKind,
   turnDurationLabel,
   type FileTypeBadge,
   type RequestTrace,
@@ -133,7 +133,10 @@ function diagnosticMeta(r: RequestTrace, multiple: boolean) {
 
 const pageSize = 8;
 
-export function ExecutionDetails(props: { message: () => Message }) {
+export function ExecutionDetails(props: {
+  message: () => Message;
+  onInspectDiff?: (file?: string) => void;
+}) {
   const trace = computed(() => props.message().trace);
   const tools = computed(() => trace()?.tools ?? []);
   const requests = computed(() => trace()?.requests ?? []);
@@ -143,6 +146,10 @@ export function ExecutionDetails(props: { message: () => Message }) {
   const open = signal(false);
   const page = signal(0);
   const filesOpen = signal(false);
+  const diagOpen = signal(false);
+  const diagAutoOpen = computed(
+    () => requests().length > 1 || requests().some((r) => !!r.issue || (r.status ?? 0) >= 400),
+  );
   const older = () => (page() + 1) * pageSize < tools().length;
   const dropped = computed(() => trace()?.dropped ?? 0);
   const plan = computed(() => trace()?.plan ?? []);
@@ -220,7 +227,7 @@ export function ExecutionDetails(props: { message: () => Message }) {
     return ms >= 1000 ? formatToolDuration(ms) : "";
   };
 
-  const renderDetailBox = (toolId: () => string) => {
+  const renderDetailBox = (toolId: () => string, diffFile?: () => string | undefined) => {
     const detailState = () => detailCache()[toolId()];
     return (
       <View
@@ -237,34 +244,51 @@ export function ExecutionDetails(props: { message: () => Message }) {
               </Text>
             ) : null}
             {(detailState() as ToolDetail).diff ? (
-              <View class="gap-0.5 min-w-0">
-                <Each of={parseDiffLines((detailState() as ToolDetail).diff!)} key={(_, i) => String(i)}>
-                  {(line) => (
+              <View class="gap-1 min-w-0">
+                {props.onInspectDiff ? (
+                  <View class="flex-row items-center justify-end">
                     <View
-                      class={`px-1.5 py-0.5 rounded-sm ${
-                        line().kind === "add"
-                          ? "bg-emerald-500/12"
-                          : line().kind === "del"
-                            ? "bg-destructive/12"
-                            : ""
-                      }`}
+                      role="button"
+                      onPress={() => props.onInspectDiff?.(diffFile?.())}
+                      style={continuousSurface(6)}
+                      class="px-2 py-0.5 flex-row items-center gap-1 hover:bg-muted active:bg-accent"
                     >
-                      <Text
-                        class={`text-[11px] font-mono leading-4 ${
-                          line().kind === "add"
-                            ? "text-emerald-700"
-                            : line().kind === "del"
-                              ? "text-destructive"
-                              : line().kind === "meta"
-                                ? "text-muted-foreground/75"
-                                : "text-foreground/80"
-                        }`}
-                      >
-                        {line().text}
+                      <Icon name="diff" size={11} tone="muted" />
+                      <Text class="text-[11px] font-medium text-muted-foreground">
+                        {local("完整对比", "Full diff")}
                       </Text>
                     </View>
-                  )}
-                </Each>
+                  </View>
+                ) : null}
+                <View class="gap-0.5 min-w-0">
+                  <Each of={parseDiffLines((detailState() as ToolDetail).diff!)} key={(_, i) => String(i)}>
+                    {(line) => (
+                      <View
+                        class={`px-1.5 py-0.5 rounded-sm ${
+                          line().kind === "add"
+                            ? "bg-emerald-500/12"
+                            : line().kind === "del"
+                              ? "bg-destructive/12"
+                              : ""
+                        }`}
+                      >
+                        <Text
+                          class={`text-[11px] font-mono leading-4 ${
+                            line().kind === "add"
+                              ? "text-emerald-700"
+                              : line().kind === "del"
+                                ? "text-destructive"
+                                : line().kind === "meta"
+                                  ? "text-muted-foreground/75"
+                                  : "text-foreground/80"
+                          }`}
+                        >
+                          {line().text}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </View>
             ) : null}
             {(detailState() as ToolDetail).output ? (
@@ -276,9 +300,21 @@ export function ExecutionDetails(props: { message: () => Message }) {
             ) : null}
           </>
         ) : (
-          <Text class="text-xs text-muted-foreground">
-            {local("该操作详情仅保留在本次会话内存中。", "Detailed preview is kept in memory for the active session only.")}
-          </Text>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-xs text-muted-foreground">
+              {local("该操作详情仅保留在本次会话内存中。", "Detailed preview is kept in memory for the active session only.")}
+            </Text>
+            {props.onInspectDiff && diffFile?.() ? (
+              <View
+                role="button"
+                onPress={() => props.onInspectDiff?.(diffFile?.())}
+                style={continuousSurface(6)}
+                class="shrink-0 px-2 py-0.5 bg-background/80 border border-border/60 hover:bg-muted"
+              >
+                <Text class="text-[11px] font-medium text-foreground">{local("查看文件 Diff", "View file diff")}</Text>
+              </View>
+            ) : null}
+          </View>
         )}
       </View>
     );
@@ -287,15 +323,24 @@ export function ExecutionDetails(props: { message: () => Message }) {
   const renderRow = (row: () => ToolRecord) => {
     const running = () => row().state === "running";
     const failed = () => row().state === "failed";
+    const kind = () => toolKind(row().name);
     const verb = () => actionVerb(row().name, running());
     const rawTarget = () => cleanToolTarget(row().target) || row().name || local("操作", "Action");
     const displayTarget = () => stripLeadingVerb(rawTarget());
     const ext = () => fileTypeBadge(displayTarget());
     const dur = () => formatToolDuration(row().elapsed_ms);
-    const size = () => formatByteSize(row().result_bytes);
-    const inspectable = () => !!row().has_detail;
+    const showSlowDuration = () => kind() === "run" && (row().elapsed_ms ?? 0) >= 1000;
+    const canOpenWorkspaceDiff = () => kind() === "edit" && !!props.onInspectDiff;
+    const inspectable = () => !!row().has_detail || canOpenWorkspaceDiff();
     const isExpanded = () => expandedTools().includes(row().id);
     const hasDiffStats = () => (row().added ?? 0) > 0 || (row().removed ?? 0) > 0;
+    const handleRowPress = () => {
+      if (row().has_detail) {
+        toggleToolDetail(row().id);
+      } else if (canOpenWorkspaceDiff()) {
+        props.onInspectDiff?.(displayTarget());
+      }
+    };
 
     const rowInner = (
       <View
@@ -346,11 +391,8 @@ export function ExecutionDetails(props: { message: () => Message }) {
           <Text class="shrink-0 text-xs font-mono text-sky-600">
             {runningElapsed(row().started) || local("运行中", "Running")}
           </Text>
-        ) : open() && dur() && !hasDiffStats() ? (
+        ) : showSlowDuration() ? (
           <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/65">{dur()}</Text>
-        ) : null}
-        {open() && size() && !hasDiffStats() ? (
-          <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/55">{size()}</Text>
         ) : null}
         {inspectable() ? (
           <Icon name={isExpanded() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
@@ -365,7 +407,7 @@ export function ExecutionDetails(props: { message: () => Message }) {
             role="button"
             accessibilityLabel={local("查看工具详情 " + rawTarget(), "Inspect " + rawTarget())}
             accessibilityState={{ expanded: isExpanded() }}
-            onPress={() => toggleToolDetail(row().id)}
+            onPress={handleRowPress}
             class="self-start max-w-full min-w-0"
           >
             {rowInner}
@@ -373,13 +415,20 @@ export function ExecutionDetails(props: { message: () => Message }) {
         ) : (
           rowInner
         )}
-        {isExpanded() ? renderDetailBox(() => row().id) : null}
+        {isExpanded() ? renderDetailBox(() => row().id, () => (kind() === "edit" ? displayTarget() : undefined)) : null}
       </View>
     );
   };
 
   const renderThought = (entry: () => Extract<TimelineEntry, { type: "thought" }>) => {
     const isOpen = () => expandedThoughts().includes(entry().key);
+    const title = () => {
+      const secs = entry().durationSec;
+      if (secs && secs >= 1) {
+        return local("思考了 " + secs + " 秒", "Thought for " + secs + "s");
+      }
+      return local("思考", "Thought");
+    };
     return (
       <View class="min-w-0">
         <View
@@ -390,10 +439,12 @@ export function ExecutionDetails(props: { message: () => Message }) {
           style={continuousSurface(7)}
           class="self-start max-w-full flex-row items-center gap-1.5 py-0.5 px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70"
         >
-          <Text class="shrink-0 text-[13px] text-muted-foreground">{local("思考", "Thought")}</Text>
-          <Text class="shrink min-w-0 text-xs text-muted-foreground/75 line-clamp-1">
-            {entry().snippet}
-          </Text>
+          <Text class="shrink-0 text-[13px] text-muted-foreground">{title()}</Text>
+          {!entry().durationSec && entry().snippet ? (
+            <Text class="shrink min-w-0 text-xs text-muted-foreground/75 line-clamp-1">
+              {entry().snippet}
+            </Text>
+          ) : null}
           <Icon name={isOpen() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
         </View>
         {isOpen() ? (
@@ -535,18 +586,18 @@ export function ExecutionDetails(props: { message: () => Message }) {
           ) : null}
 
           {open() && tools().length > pageSize ? (
-            <View class="flex-row items-center gap-3 pb-0.5">
-              <Text class="text-[11px] text-muted-foreground/75">
-                {local("最新记录", "Latest first")} · {page() + 1} / {Math.ceil(tools().length / pageSize)}
+            <View class="flex-row items-center gap-2.5 pb-0.5">
+              <Text class="text-[11px] text-muted-foreground/65">
+                {local("第 ", "") + (page() + 1) + "/" + Math.ceil(tools().length / pageSize) + local(" 页", "")}
               </Text>
               {older() ? (
                 <View
                   role="button"
                   onPress={() => page.update((n) => n + 1)}
                   style={continuousSurface(6)}
-                  class="px-2 py-0.5 bg-muted/60 hover:bg-muted"
+                  class="px-1.5 py-0.5 hover:bg-muted/70 active:bg-accent"
                 >
-                  <Text class="text-[11px] font-medium text-foreground">{local("更早", "Older")}</Text>
+                  <Text class="text-[11px] font-medium text-muted-foreground">{local("更早", "Older")}</Text>
                 </View>
               ) : null}
               {page() > 0 ? (
@@ -554,9 +605,9 @@ export function ExecutionDetails(props: { message: () => Message }) {
                   role="button"
                   onPress={() => page.update((n) => n - 1)}
                   style={continuousSurface(6)}
-                  class="px-2 py-0.5 bg-muted/60 hover:bg-muted"
+                  class="px-1.5 py-0.5 hover:bg-muted/70 active:bg-accent"
                 >
-                  <Text class="text-[11px] font-medium text-foreground">{local("更新", "Newer")}</Text>
+                  <Text class="text-[11px] font-medium text-muted-foreground">{local("更新", "Newer")}</Text>
                 </View>
               ) : null}
             </View>
@@ -573,81 +624,115 @@ export function ExecutionDetails(props: { message: () => Message }) {
           </Each>
 
           {open() && requests().length ? (
-            <View class={tools().length ? "pt-2 mt-1 border-t border-border/50 gap-1.5" : "gap-1.5"}>
-              {tools().length || multiple() ? (
+            <View class={tools().length ? "pt-1.5 mt-0.5 gap-1.5" : "gap-1.5"}>
+              {tools().length && !diagAutoOpen() ? (
+                <View
+                  role="button"
+                  onPress={() => diagOpen.update((v) => !v)}
+                  style={continuousSurface(6)}
+                  class="self-start flex-row items-center gap-1 px-1.5 -ml-1.5 py-0.5 hover:bg-muted/60"
+                >
+                  <Text class="text-[11px] text-muted-foreground/70">
+                    {local("请求诊断", "Request diagnostics")}
+                  </Text>
+                  <Icon name={diagOpen() ? "chevron-down" : "chevron-right"} size={10} tone="muted" />
+                </View>
+              ) : tools().length || multiple() ? (
                 <Text class="text-[11px] font-medium text-muted-foreground/80">
                   {local("请求诊断", "Request diagnostics")}
                 </Text>
               ) : null}
-              <Each of={requests()} key={(r) => r.attempt + "/" + r.round}>
-                {(r) => {
-                  const info = () => diagnosticMeta(r(), multiple());
-                  return (
-                    <View class="gap-0.5 min-w-0">
-                      <View class="flex-row items-center gap-2">
-                        <Text class="shrink min-w-0 text-xs text-foreground/85">
-                          {info().head}
-                        </Text>
-                        {r().status ? (
-                          <Text class={`shrink-0 text-[11px] font-mono ${r().status! >= 400 ? "text-destructive" : "text-emerald-600"}`}>
-                            HTTP {r().status}
+              {!tools().length || diagAutoOpen() || diagOpen() ? (
+                <Each of={requests()} key={(r) => r.attempt + "/" + r.round}>
+                  {(r) => {
+                    const info = () => diagnosticMeta(r(), multiple());
+                    return (
+                      <View class="gap-0.5 min-w-0">
+                        <View class="flex-row items-center gap-2">
+                          <Text class="shrink min-w-0 text-xs text-foreground/85">
+                            {info().head}
+                          </Text>
+                          {r().status ? (
+                            <Text class={`shrink-0 text-[11px] font-mono ${r().status! >= 400 ? "text-destructive" : "text-emerald-600"}`}>
+                              HTTP {r().status}
+                            </Text>
+                          ) : null}
+                        </View>
+                        {info().timings ? (
+                          <Text class="text-[11px] font-mono text-muted-foreground/75">{info().timings}</Text>
+                        ) : null}
+                        {info().status ? (
+                          <Text class={`text-[11px] ${r().issue ? "text-destructive" : "text-muted-foreground/75"}`}>
+                            {info().status}
                           </Text>
                         ) : null}
                       </View>
-                      {info().timings ? (
-                        <Text class="text-[11px] font-mono text-muted-foreground/75">{info().timings}</Text>
-                      ) : null}
-                      {info().status ? (
-                        <Text class={`text-[11px] ${r().issue ? "text-destructive" : "text-muted-foreground/75"}`}>
-                          {info().status}
-                        </Text>
-                      ) : null}
-                    </View>
-                  );
-                }}
-              </Each>
+                    );
+                  }}
+                </Each>
+              ) : null}
             </View>
           ) : null}
         </View>
       ) : null}
 
-      {!live() && changedFiles().count > 0 ? (
+      {changedFiles().count > 0 ? (
         <View
           style={continuousSurface(12)}
           class="px-3.5 py-2 bg-background/85 border border-border/75 gap-1.5 max-w-[640px]"
         >
-          <View
-            role="button"
-            accessibilityLabel={local("查看已更改文件", "Show changed files")}
-            accessibilityState={{ expanded: filesOpen() }}
-            onPress={() => filesOpen.update((v) => !v)}
-            class="flex-row items-center gap-2 min-w-0"
-          >
-            <Text class="text-[13px] font-medium text-foreground/90">
-              {local("已更改 " + changedFiles().count + " 个文件", changedFiles().count + (changedFiles().count === 1 ? " file changed" : " files changed"))}
-            </Text>
-            {changedFiles().added > 0 ? (
-              <Text class="text-xs font-mono font-medium text-emerald-600">+{changedFiles().added}</Text>
+          <View class="flex-row items-center gap-2 min-w-0">
+            <View
+              role="button"
+              accessibilityLabel={local("查看已更改文件", "Show changed files")}
+              accessibilityState={{ expanded: filesOpen() }}
+              onPress={() => filesOpen.update((v) => !v)}
+              class="flex-1 flex-row items-center gap-2 min-w-0"
+            >
+              <Text class="text-[13px] font-medium text-foreground/90">
+                {local("已更改 " + changedFiles().count + " 个文件", changedFiles().count + (changedFiles().count === 1 ? " file changed" : " files changed"))}
+              </Text>
+              {changedFiles().added > 0 ? (
+                <Text class="text-xs font-mono font-medium text-emerald-600">+{changedFiles().added}</Text>
+              ) : null}
+              {changedFiles().removed > 0 ? (
+                <Text class="text-xs font-mono font-medium text-destructive">-{changedFiles().removed}</Text>
+              ) : null}
+              <Icon name={filesOpen() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
+            </View>
+            {props.onInspectDiff ? (
+              <View
+                role="button"
+                accessibilityLabel={local("审查全部改动", "Review all changes")}
+                onPress={() => props.onInspectDiff?.()}
+                style={continuousSurface(8)}
+                class="shrink-0 flex-row items-center gap-1.5 px-2.5 h-7 border border-border/80 bg-muted/40 hover:bg-muted active:bg-accent"
+              >
+                <Icon name="diff" size={12} tone="foreground" />
+                <Text class="text-xs font-medium text-foreground">{local("审查", "Review")}</Text>
+              </View>
             ) : null}
-            {changedFiles().removed > 0 ? (
-              <Text class="text-xs font-mono font-medium text-destructive">-{changedFiles().removed}</Text>
-            ) : null}
-            <Icon name={filesOpen() ? "chevron-down" : "chevron-right"} size={12} tone="muted" />
           </View>
           {filesOpen() ? (
             <View class="pt-1 border-t border-border/50 gap-1 min-w-0">
               <Each of={changedFiles().files} key={(f) => f.target}>
                 {(f) => {
                   const ext = () => fileTypeBadge(f().target);
+                  const cleanName = () => stripLeadingVerb(f().target);
                   const isExp = () => expandedTools().includes(f().id);
+                  const clickable = () => f().has_detail || !!props.onInspectDiff;
                   return (
                     <View class="min-w-0">
                       <View
-                        role={f().has_detail ? "button" : undefined}
-                        onPress={f().has_detail ? () => toggleToolDetail(f().id) : undefined}
-                        style={f().has_detail ? continuousSurface(6) : undefined}
+                        role={clickable() ? "button" : undefined}
+                        onPress={
+                          clickable()
+                            ? () => (f().has_detail ? toggleToolDetail(f().id) : props.onInspectDiff?.(cleanName()))
+                            : undefined
+                        }
+                        style={clickable() ? continuousSurface(6) : undefined}
                         class={`self-start max-w-full flex-row items-center gap-1.5 py-0.5 ${
-                          f().has_detail ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
+                          clickable() ? "px-1.5 -mx-1.5 hover:bg-muted/60 active:bg-accent/70" : ""
                         }`}
                       >
                         {ext() ? (
@@ -656,7 +741,7 @@ export function ExecutionDetails(props: { message: () => Message }) {
                           </Text>
                         ) : null}
                         <Text class="shrink min-w-0 text-[13px] font-medium text-foreground/90 line-clamp-1">
-                          {stripLeadingVerb(f().target)}
+                          {cleanName()}
                         </Text>
                         {f().added > 0 ? (
                           <Text class="shrink-0 text-xs font-mono text-emerald-600">+{f().added}</Text>
@@ -664,11 +749,11 @@ export function ExecutionDetails(props: { message: () => Message }) {
                         {f().removed > 0 ? (
                           <Text class="shrink-0 text-xs font-mono text-destructive">-{f().removed}</Text>
                         ) : null}
-                        {f().has_detail ? (
+                        {clickable() ? (
                           <Icon name={isExp() ? "chevron-down" : "chevron-right"} size={11} tone="muted" />
                         ) : null}
                       </View>
-                      {isExp() ? renderDetailBox(() => f().id) : null}
+                      {isExp() ? renderDetailBox(() => f().id, cleanName) : null}
                     </View>
                   );
                 }}

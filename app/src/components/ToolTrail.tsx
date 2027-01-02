@@ -7,7 +7,10 @@ import { Icon } from "../ui/Icon";
 import { continuousSurface } from "../ui/glass";
 import { toolTrail } from "../ui/toolTrail";
 
-export function ToolTrail(props: { message: () => Message }) {
+export function ToolTrail(props: {
+  message: () => Message;
+  onInspectDiff?: (file?: string) => void;
+}) {
   const rows = computed(() => toolTrail.read(props.message()));
   const total = computed(() => props.message().usage?.tool_calls ?? 0);
   const live = computed(() => props.message().status === "streaming");
@@ -18,7 +21,7 @@ export function ToolTrail(props: { message: () => Message }) {
   const hasTrace = computed(() => !!props.message().trace);
   const hasFallback = computed(() => !hasTrace() && (rows().length > 0 || total() > 0));
   return (
-    <>{hasTrace() ? <ExecutionDetails message={props.message} /> : hasFallback() ? <View class="gap-1 min-w-0 max-w-[640px]">
+    <>{hasTrace() ? <ExecutionDetails message={props.message} onInspectDiff={props.onInspectDiff} /> : hasFallback() ? <View class="gap-1 min-w-0 max-w-[640px]">
       <View role="button" accessibilityLabel={rows().length ? local("查看执行记录", "Show activity") : local("查看调用统计", "Show usage")}
         accessibilityState={{ expanded: open() }}
         onPress={() => open.update(v => !v)}

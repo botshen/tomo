@@ -372,8 +372,25 @@ export function turnDurationLabel(
   return (english ? "Took " : "用时 ") + took;
 }
 
+/**
+ * Extracts a clean opening headline for a completed/interleaved thought step
+ * (never starting mid-sentence with "..."), stripping markdown markers.
+ */
+export function thoughtStepHeadline(text: string, maxChars = 64): string {
+  const firstLine = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s`]+/, "").replace(/[`*_]+/g, "").trim())
+    .find(Boolean) ?? "";
+  const clean = firstLine.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars);
+  const cut = slice.lastIndexOf(" ");
+  return (cut > maxChars * 0.55 ? slice.slice(0, cut) : slice).trimEnd() + "…";
+}
+
 export type TimelineEntry =
-  | { type: "thought"; key: string; text: string; snippet: string; started?: string }
+  | { type: "thought"; key: string; text: string; snippet: string; durationSec?: number; started?: string }
   | { type: "run"; key: string; run: ToolRun };
 
 /**
@@ -394,7 +411,7 @@ export function buildInterleavedTimeline(
   }
   const out: TimelineEntry[] = [];
   const emitted = new Set<number>();
-  const pushThoughtsUpTo = (pos: number, minPos: number) => {
+  const pushThoughtsUpTo = (pos: number, minPos: number, nextStarted?: string) => {
     for (let i = 0; i < thoughts.length; i++) {
       if (emitted.has(i)) continue;
       const sp = thoughts[i];
@@ -402,11 +419,21 @@ export function buildInterleavedTimeline(
       emitted.add(i);
       const raw = thinking.slice(sp.start, sp.end).trim();
       if (!raw) continue;
+      let durationSec: number | undefined;
+      if (sp.started && nextStarted) {
+        const a = Date.parse(sp.started);
+        const b = Date.parse(nextStarted);
+        if (Number.isFinite(a) && Number.isFinite(b) && b > a) {
+          const secs = Math.round((b - a) / 1000);
+          if (secs >= 1 && secs < 3600) durationSec = secs;
+        }
+      }
       out.push({
         type: "thought",
         key: `thought:${sp.after_tool}:${sp.start}`,
         text: raw,
-        snippet: thinkingHeaderSnippet(raw, 72),
+        snippet: thoughtStepHeadline(raw, 64),
+        durationSec,
         started: sp.started,
       });
     }
@@ -414,7 +441,7 @@ export function buildInterleavedTimeline(
 
   let cursor = windowStart;
   for (const run of runs) {
-    pushThoughtsUpTo(cursor, windowStart);
+    pushThoughtsUpTo(cursor, windowStart, run.items[0]?.started);
     out.push({ type: "run", key: run.key, run });
     cursor += run.items.length;
   }

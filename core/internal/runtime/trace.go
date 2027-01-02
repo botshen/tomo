@@ -270,35 +270,45 @@ func toolEvent(id, name, state string) *model.ToolRecord {
 }
 func (c *Chunk) toolInput(raw json.RawMessage) {
 	var args struct {
-		Path        string `json:"path"`
-		FilePath    string `json:"filePath"`
-		File_Path   string `json:"file_path"`
-		Action      string `json:"action"`
-		Command     string `json:"command"`
-		CommandLine string `json:"commandLine"`
-		Cmd         string `json:"cmd"`
-		Text        string `json:"text"`
-		OldText     string `json:"oldText"`
-		NewText     string `json:"newText"`
-		OldString   string `json:"old_string"`
-		NewString   string `json:"new_string"`
-		OldStr      string `json:"oldString"`
-		NewStr      string `json:"newString"`
-		Content     string `json:"content"`
-		Diff        string `json:"diff"`
-		Pattern     string `json:"pattern"`
-		Query       string `json:"query"`
-		Glob        string `json:"glob"`
-		Offset      int    `json:"offset"`
-		Limit       int    `json:"limit"`
-		StartLine   int    `json:"start_line"`
-		EndLine     int    `json:"end_line"`
-		Edits       []struct {
+		Path               string `json:"path"`
+		FilePath           string `json:"filePath"`
+		File_Path          string `json:"file_path"`
+		TargetFile         string `json:"TargetFile"`
+		Action             string `json:"action"`
+		Command            string `json:"command"`
+		CommandLine        string `json:"commandLine"`
+		Cmd                string `json:"cmd"`
+		Text               string `json:"text"`
+		OldText            string `json:"oldText"`
+		NewText            string `json:"newText"`
+		OldString          string `json:"old_string"`
+		NewString          string `json:"new_string"`
+		OldStr             string `json:"oldString"`
+		NewStr             string `json:"newString"`
+		TargetContent      string `json:"TargetContent"`
+		ReplacementContent string `json:"ReplacementContent"`
+		Content            string `json:"content"`
+		CodeContent        string `json:"CodeContent"`
+		Diff               string `json:"diff"`
+		Pattern            string `json:"pattern"`
+		Query              string `json:"query"`
+		Glob               string `json:"glob"`
+		Offset             int    `json:"offset"`
+		Limit              int    `json:"limit"`
+		StartLine          int    `json:"start_line"`
+		EndLine            int    `json:"end_line"`
+		Edits              []struct {
 			OldText   string `json:"oldText"`
 			NewText   string `json:"newText"`
 			OldString string `json:"old_string"`
 			NewString string `json:"new_string"`
+			Target    string `json:"Target"`
+			Replace   string `json:"Replacement"`
 		} `json:"edits"`
+		ReplacementChunks []struct {
+			TargetContent      string `json:"TargetContent"`
+			ReplacementContent string `json:"ReplacementContent"`
+		} `json:"ReplacementChunks"`
 		Todos []struct {
 			Content string `json:"content"`
 			Step    string `json:"step"`
@@ -328,7 +338,7 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 		}
 	}
 	rawPath := ""
-	for _, p := range []string{args.Path, args.FilePath, args.File_Path} {
+	for _, p := range []string{args.Path, args.FilePath, args.File_Path, args.TargetFile} {
 		if p == "" {
 			continue
 		}
@@ -375,6 +385,13 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 	if oldT == "" && newT == "" {
 		oldT, newT = args.OldStr, args.NewStr
 	}
+	if oldT == "" && newT == "" {
+		oldT, newT = args.TargetContent, args.ReplacementContent
+	}
+	writeBody := args.Content
+	if writeBody == "" {
+		writeBody = args.CodeContent
+	}
 	if args.Diff != "" {
 		add, rem, prev := parseUnifiedDiffStats(args.Diff)
 		c.Tool.Added, c.Tool.Removed = add, rem
@@ -389,7 +406,7 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 			c.Tool.HasDetail = true
 			c.ToolDetail = &model.ToolDetail{Kind: "diff", Diff: prev}
 		}
-	} else if len(args.Edits) > 0 {
+	} else if len(args.Edits) > 0 || len(args.ReplacementChunks) > 0 {
 		var totalAdd, totalRem int
 		var previews []string
 		for _, ed := range args.Edits {
@@ -397,7 +414,18 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 			if o == "" && n == "" {
 				o, n = ed.OldString, ed.NewString
 			}
+			if o == "" && n == "" {
+				o, n = ed.Target, ed.Replace
+			}
 			add, rem, prev := computeDiffPreview(o, n)
+			totalAdd += add
+			totalRem += rem
+			if prev != "" && len(previews) < 3 {
+				previews = append(previews, prev)
+			}
+		}
+		for _, rc := range args.ReplacementChunks {
+			add, rem, prev := computeDiffPreview(rc.TargetContent, rc.ReplacementContent)
 			totalAdd += add
 			totalRem += rem
 			if prev != "" && len(previews) < 3 {
@@ -409,8 +437,8 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 			c.Tool.HasDetail = true
 			c.ToolDetail = &model.ToolDetail{Kind: "diff", Diff: redactTraceText(strings.Join(previews, "\n---\n"), 1200, 24, false)}
 		}
-	} else if args.Content != "" && isEditToolName(c.Tool.Name) {
-		lines := splitCleanLines(args.Content)
+	} else if writeBody != "" && (isEditToolName(c.Tool.Name) || args.CodeContent != "") {
+		lines := splitCleanLines(writeBody)
 		c.Tool.Added = len(lines)
 		var out []string
 		for i, l := range lines {
@@ -453,6 +481,76 @@ func (c *Chunk) toolInput(raw json.RawMessage) {
 			c.Tool.Lines = fmt.Sprintf("L%d-L%d", start, end)
 		} else if start > 0 {
 			c.Tool.Lines = fmt.Sprintf("L%d+", start)
+		}
+	}
+}
+
+// toolContent parses ACP tool_call/tool_call_update content entries such as
+// [{"type":"diff","path":"...","oldText":"...","newText":"..."}].
+func (c *Chunk) toolContent(raw json.RawMessage) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return
+	}
+	type diffBlock struct {
+		Type    string `json:"type"`
+		Path    string `json:"path"`
+		OldText string `json:"oldText"`
+		NewText string `json:"newText"`
+	}
+	var blocks []diffBlock
+	if strings.HasPrefix(trimmed, "[") {
+		_ = json.Unmarshal(raw, &blocks)
+	} else if strings.HasPrefix(trimmed, "{") {
+		var single diffBlock
+		if json.Unmarshal(raw, &single) == nil {
+			blocks = []diffBlock{single}
+		}
+	}
+	var totalAdd, totalRem int
+	var previews []string
+	for _, b := range blocks {
+		if b.Type != "diff" {
+			continue
+		}
+		if b.Path != "" && c.Tool.Target == "" {
+			if name := traceName(filepath.Base(b.Path)); name != "" && !strings.HasPrefix(name, ".") {
+				c.Tool.Target = name
+			}
+		}
+		add, rem, prev := computeDiffPreview(b.OldText, b.NewText)
+		totalAdd += add
+		totalRem += rem
+		if prev != "" && len(previews) < 3 {
+			previews = append(previews, prev)
+		}
+	}
+	if totalAdd > 0 || totalRem > 0 {
+		c.Tool.Added, c.Tool.Removed = totalAdd, totalRem
+	}
+	if len(previews) > 0 {
+		c.Tool.HasDetail = true
+		c.ToolDetail = &model.ToolDetail{Kind: "diff", Diff: redactTraceText(strings.Join(previews, "\n---\n"), 1200, 26, false)}
+	}
+}
+
+// attachOutputDetail adds redacted command/error output tail to an existing
+// tool Chunk without touching read-only file outputs.
+func attachOutputDetail(ch *Chunk, name string, failed bool, raw []byte) {
+	if ch == nil || ch.Tool == nil || (!failed && !isCommandToolName(name)) {
+		return
+	}
+	if txt := extractToolOutputText(raw); txt != "" {
+		if out := redactTraceText(txt, 1200, 18, true); out != "" {
+			ch.Tool.HasDetail = true
+			if ch.ToolDetail == nil {
+				kind := "other"
+				if isCommandToolName(name) {
+					kind = "command"
+				}
+				ch.ToolDetail = &model.ToolDetail{Kind: kind}
+			}
+			ch.ToolDetail.Output = out
 		}
 	}
 }

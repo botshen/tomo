@@ -2,6 +2,7 @@ import { computed, effect, signal, Text, View } from "nsh";
 import { stageLabel } from "../activity";
 import { locale } from "../i18n";
 import type { Message } from "../types";
+import { continuousSurface } from "../ui/glass";
 import { motionInWindow, onElapsedSecond, pendingDot } from "../ui/motion";
 import { describeLiveActivity, formatLiveMetrics, formatToolDuration } from "../ui/toolTrail";
 
@@ -41,13 +42,16 @@ export function PendingPill(props: PendingPillProps) {
   });
 
   return (
-    <View class="flex-row items-center gap-2 py-0.5 min-w-0">
+    <View
+      style={continuousSurface(9)}
+      class="self-start max-w-full flex-row items-center gap-2 px-2.5 py-1 bg-muted/65 border border-border/75 min-w-0"
+    >
       <View class="shrink-0 flex-row items-center gap-1">
         <View style={{ opacity: opacity(0) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
         <View style={{ opacity: opacity(1) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
         <View style={{ opacity: opacity(2) }} class="w-1.5 h-1.5 rounded-full bg-foreground" />
       </View>
-      <Text class="shrink text-xs text-muted-foreground line-clamp-1">
+      <Text class="shrink text-[13px] font-medium text-foreground/90 line-clamp-1">
         {summary()}
       </Text>
     </View>
@@ -92,7 +96,7 @@ export function LiveActivityBar(props: { message: () => Message }) {
       case "thinking":
         return "bg-amber-500";
       case "connecting":
-        return "bg-muted-foreground";
+        return "bg-foreground/70";
       default:
         return "bg-indigo-500";
     }
@@ -101,18 +105,21 @@ export function LiveActivityBar(props: { message: () => Message }) {
   const dotOpacity = () => pendingDot(0, Math.floor(now() / 1000), motion.active());
 
   return (
-    <View class="flex-row items-center gap-1.5 py-0.5 min-w-0">
-      <View style={{ opacity: dotOpacity() }} class={`shrink-0 w-1.5 h-1.5 rounded-full ${dotColor()}`} />
-      <Text class="shrink text-[11px] font-medium text-muted-foreground line-clamp-1">
+    <View
+      style={continuousSurface(9)}
+      class="self-start max-w-full flex-row items-center gap-2 px-2.5 py-1 bg-muted/70 border border-border/80 min-w-0"
+    >
+      <View style={{ opacity: dotOpacity() }} class={`shrink-0 w-[7px] h-[7px] rounded-full ${dotColor()}`} />
+      <Text class="shrink text-[12.5px] font-medium text-foreground line-clamp-1">
         {activity().label}
       </Text>
       {elapsed() ? (
-        <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/80">
+        <Text class="shrink-0 text-[12.5px] font-mono font-semibold text-foreground/90">
           · {elapsed()}
         </Text>
       ) : null}
       {metrics() ? (
-        <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/80">
+        <Text class="shrink-0 text-[12.5px] font-mono font-medium text-foreground/80">
           · {metrics()}
         </Text>
       ) : null}

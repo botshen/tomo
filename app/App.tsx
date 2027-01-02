@@ -86,7 +86,7 @@ import { terminalAPI, type LocalTerminal } from "./src/terminal";
 import { initialConversation, sidebarSections, sidebarTree } from "./src/sidebar";
 import { eventLabel } from "./src/activity";
 import { createInbox, InboxDialog } from "./src/components/InboxDialog";
-import { ChangesButton } from "./src/components/Changes";
+import { ChangesButton, ReviewDialog } from "./src/components/Changes";
 import { createMentionMenu, Recipients, MentionSuggestions } from "./src/components/Recipients";
 import { createDraftRouting } from "./src/draftRouting";
 import { createObserver, noteCommand } from "./src/observer";
@@ -318,6 +318,7 @@ export function App() {
   const editingMember = signal<Member | null>(null);
   const expandedThinking = signal<Record<string, boolean>>({});
   const fullThinking = signal<Record<string, boolean>>({});
+  const workspaceDiff = signal<{ room: Room; file?: string } | null>(null);
   const pinnedToBottom = signal(true);
 
   let chatListRef: ListRef | null = null;
@@ -2012,7 +2013,17 @@ export function App() {
                             />
                           ) : null}
 
-                          <ToolTrail message={msg} />
+                          <ToolTrail
+                            message={msg}
+                            onInspectDiff={
+                              activeRoom()?.work_dir
+                                ? (file) => {
+                                    const r = activeRoom();
+                                    if (r?.work_dir) workspaceDiff.set({ room: r, file });
+                                  }
+                                : undefined
+                            }
+                          />
                           {shape.progress() ? <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} /> : null}
                           {shape.thinking() ? (
                             <ThinkingBlock
@@ -2425,6 +2436,16 @@ export function App() {
           rooms.update((list) => list.map((r) => (r.id === id ? updated : r)));
         }}
       />
+
+      {workspaceDiff() ? (
+        <ReviewDialog
+          room={workspaceDiff()!.room}
+          file={workspaceDiff()!.file}
+          workspace
+          onQuote={addDiff}
+          close={() => workspaceDiff.set(null)}
+        />
+      ) : null}
 
       {settingsEntry() ? (
         <SettingsDialog

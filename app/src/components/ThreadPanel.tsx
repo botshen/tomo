@@ -20,7 +20,7 @@ import { tr } from "../i18n";
 import { resultLabel, resultStatus } from "../activity";
 import type { Message, Room } from "../types";
 import type { DraftRouting } from "../draftRouting";
-import { ChangesButton } from "./Changes";
+import { ChangesButton, ReviewDialog } from "./Changes";
 import { createMentionMenu, Recipients, MentionSuggestions } from "./Recipients";
 import { chatTimeline, messageShape, CollaborationCard } from "./CollaborationCard";
 import { Avatar, ConversationAvatar } from "./Avatar";
@@ -79,6 +79,7 @@ export function ThreadPanel(props: {
   const issue = signal("");
   const expandedThinking = signal<Record<string, boolean>>({});
   const fullThinking = signal<Record<string, boolean>>({});
+  const workspaceDiff = signal<string | null>(null);
   const chosen = computed(() => addressedRun(room(), target(), props.draft()));
 
   const label = () => props.label?.() ?? room()?.title ?? "";
@@ -370,7 +371,12 @@ export function ThreadPanel(props: {
                       <CitationButton message={msg} actions={props.actions} />
                     </View>
                     {shape.kind() === "relay" ? <MessageAttachments message={msg} viewer={viewer} /> : null}
-                    <ToolTrail message={msg} />
+                    <ToolTrail
+                      message={msg}
+                      onInspectDiff={
+                        room()?.work_dir ? (file) => workspaceDiff.set(file ?? "") : undefined
+                      }
+                    />
                     {shape.progress() ? (
                       <ProgressNote text={() => msg().progress!} live={() => shape.status() === "streaming"} />
                     ) : null}
@@ -545,6 +551,15 @@ export function ThreadPanel(props: {
         ) : null}
       </View>
       <AttachmentViewer viewer={viewer} />
+      {workspaceDiff() !== null && room() ? (
+        <ReviewDialog
+          room={room()!}
+          file={workspaceDiff() || undefined}
+          workspace
+          onQuote={props.onQuote}
+          close={() => workspaceDiff.set(null)}
+        />
+      ) : null}
     </View>
   );
 }

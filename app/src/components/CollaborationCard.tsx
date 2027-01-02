@@ -347,7 +347,7 @@ export function CollaborationCard(props: {
                       </Text>
                     ) : null}
                     {telemetry().summary && (item().subthread_status === "working" || !preview()) ? (
-                      <Text class="text-[11px] font-mono text-muted-foreground/80 line-clamp-1">
+                      <Text class="text-xs font-mono text-foreground/75 line-clamp-1">
                         {telemetry().summary}
                       </Text>
                     ) : null}
@@ -356,7 +356,7 @@ export function CollaborationCard(props: {
                     {ordinary() ? (
                       <>
                         {telemetry().elapsed ? (
-                          <Text class="text-[11px] font-mono text-muted-foreground/75">{telemetry().elapsed}</Text>
+                          <Text class="text-xs font-mono text-muted-foreground">{telemetry().elapsed}</Text>
                         ) : null}
                         <Icon name="check" size={15} tone="emerald" strokeWidth={2.1} />
                       </>
@@ -369,7 +369,7 @@ export function CollaborationCard(props: {
                           {status()}
                         </Text>
                         {telemetry().elapsed && !needsAnswer() && !issue() ? (
-                          <Text class="text-[11px] font-mono text-muted-foreground/80">
+                          <Text class="text-xs font-mono font-medium text-foreground/85">
                             {telemetry().elapsed}
                           </Text>
                         ) : null}

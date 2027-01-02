@@ -650,7 +650,11 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 	switch upd.SessionUpdate {
 	case "agent_thought_chunk":
 		if txt := extractACPText(upd.Content); txt != "" {
-			turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: txt})
+			turn.mu.Lock()
+			turn.estTokens += max(1, len([]rune(txt))/2)
+			tok := turn.estTokens
+			turn.mu.Unlock()
+			turn.emit(Chunk{Stage: "思考中…", ThinkingDelta: txt, CompletionTokens: tok})
 		}
 	case "agent_message_chunk":
 		if txt := extractACPText(upd.Content); txt != "" {
@@ -680,6 +684,7 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			}
 		}
 		ch.toolInput(upd.RawInput)
+		ch.toolContent(upd.Content)
 		if ch.Tool.Target == "" {
 			ch.Tool.Target = commandLabel(upd.Title)
 		}
@@ -687,13 +692,18 @@ func (c *acpClient) handleSessionUpdate(raw json.RawMessage) {
 			raw, _ := json.Marshal(upd.Locations[0])
 			ch.toolInput(raw)
 		}
+		if upd.Status == "completed" || upd.Status == "failed" {
+			attachOutputDetail(&ch, upd.Kind, upd.Status == "failed", upd.RawOutput)
+		}
 		if upd.Status == "" || upd.Status == "pending" || upd.Status == "in_progress" || upd.Status == "running" {
 			title := strings.TrimSpace(upd.Title)
 			stage := "正在调用工具…"
 			if title != "" {
 				stage = "正在执行 " + truncate(title, 36) + "…"
 			}
-			turn.emit(Chunk{Stage: stage, Tool: ch.Tool, ExternalAction: upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)})
+			ch.Stage = stage
+			ch.ExternalAction = upd.SessionUpdate == "tool_call" && uncertainTool(upd.Kind)
+			turn.emit(ch)
 		} else {
 			turn.emit(ch)
 		}

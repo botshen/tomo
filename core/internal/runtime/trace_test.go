@@ -118,4 +118,18 @@ func TestToolDiffRedactionAndPlanExtraction(t *testing.T) {
 	if len(planCh.Plan) != 2 || planCh.Plan[0].Status != "completed" || planCh.Plan[1].Status != "in_progress" {
 		t.Fatalf("unexpected plan steps: %+v", planCh.Plan)
 	}
+
+	// ACP diff content & TargetContent/ReplacementContent formats extract +/- and diff preview.
+	var acpChunks []Chunk
+	a := newACPClient("fake")
+	a.turns["t1"] = &acpTurnState{emit: func(ch Chunk) { acpChunks = append(acpChunks, ch) }}
+	a.handleSessionUpdate([]byte(`{"sessionId":"t1","update":{"sessionUpdate":"tool_call_update","kind":"edit","toolCallId":"id1","status":"completed","locations":[{"path":"/repo/checkpoint.go"}],"content":[{"type":"diff","path":"/repo/checkpoint.go","oldText":"a\nb","newText":"a\nc\nd"}]}}`))
+	if len(acpChunks) != 1 || acpChunks[0].Tool.Added != 2 || acpChunks[0].Tool.Removed != 1 || !acpChunks[0].Tool.HasDetail || acpChunks[0].ToolDetail == nil || !strings.Contains(acpChunks[0].ToolDetail.Diff, "+ c") {
+		t.Fatalf("ACP diff content not extracted: %+v", acpChunks)
+	}
+	acpRaw := Chunk{Tool: toolEvent("id2", "edit", "running")}
+	acpRaw.toolInput(json.RawMessage(`{"TargetFile":"/repo/verify.go","ReplacementChunks":[{"TargetContent":"oldLine","ReplacementContent":"newLine1\nnewLine2"}]}`))
+	if acpRaw.Tool.Target != "verify.go" || acpRaw.Tool.Added != 2 || acpRaw.Tool.Removed != 1 || acpRaw.ToolDetail == nil {
+		t.Fatalf("ACP ReplacementChunks not extracted: tool=%+v det=%+v", acpRaw.Tool, acpRaw.ToolDetail)
+	}
 }

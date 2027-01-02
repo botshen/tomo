@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"tomo.dev/core/internal/drafts"
 	"tomo.dev/core/internal/model"
@@ -100,4 +101,20 @@ func (s *Service) Changes(ctx context.Context, id string, patch bool) (drafts.Re
 		return drafts.Review{}, drafts.ErrUnavailable
 	}
 	return drafts.Inspect(ctx, s.stateDir, id, rm.WorkDir, rm.CopyBase, patch)
+}
+
+// WorkspaceDiff inspects live git changes in any workspace-bound room (using
+// CopyBase when it is an isolated copy, or HEAD for a normal bound repository).
+func (s *Service) WorkspaceDiff(ctx context.Context, id string, patch bool, fileFilter string) (drafts.Review, error) {
+	rm, ok := s.GetRoom(id)
+	if !ok {
+		return drafts.Review{}, ErrRoomNotFound
+	}
+	if rm.CopyBase != "" && rm.CopyReady && strings.TrimSpace(fileFilter) == "" {
+		return drafts.Inspect(ctx, s.stateDir, id, rm.WorkDir, rm.CopyBase, patch)
+	}
+	if strings.TrimSpace(rm.WorkDir) == "" {
+		return drafts.Review{}, drafts.ErrUnavailable
+	}
+	return drafts.InspectWorkspace(ctx, rm.WorkDir, patch, fileFilter)
 }
